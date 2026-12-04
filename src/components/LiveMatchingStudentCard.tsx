@@ -304,18 +304,43 @@ export default function LiveMatchingStudentCard({
     );
   }
 
-  const playCardAudio = (rawUrl: string, e: React.MouseEvent) => {
+  const speakFallbackText = (text?: string) => {
+    const clean = String(text || '').trim();
+    if (!clean || typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = /[\u0600-\u06FF]/.test(clean) ? 'ar-SA' : 'en-US';
+      utter.rate = 0.92;
+      window.speechSynthesis.speak(utter);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const playCardAudio = (rawUrl: string, e: React.SyntheticEvent, fallbackText?: string) => {
     e.stopPropagation();
-    const resolved = normalizeSpokeMediaUrl(rawUrl, 'audio');
-    if (!resolved) return;
+    e.preventDefault();
     if (audioRef.current) {
       try {
         audioRef.current.pause();
       } catch {}
     }
+    const resolved = normalizeSpokeMediaUrl(rawUrl, 'audio');
+    if (!resolved) {
+      speakFallbackText(fallbackText);
+      return;
+    }
     const audio = new Audio(resolved);
+    audio.preload = 'auto';
     audioRef.current = audio;
-    audio.play().catch(() => {});
+    audio.onerror = () => {
+      speakFallbackText(fallbackText);
+    };
+    audio.play().catch(() => {
+      speakFallbackText(fallbackText);
+    });
   };
 
   const finalizeAndSubmit = async (
@@ -632,11 +657,11 @@ export default function LiveMatchingStudentCard({
                   <button
                     key={bIdx}
                     type="button"
-                    onClick={(e) => playCardAudio(block.value, e)}
+                    onClick={(e) => playCardAudio(block.value, e, block.label || getMatchingQuestionPlainText(activeExercise.questionText))}
                     className="px-3 py-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Volume2 className="w-4 h-4" />
-                    <span>استماع للسؤال</span>
+                    <span>{block.label ? `استماع: ${block.label}` : 'استماع للسؤال'}</span>
                   </button>
                 );
               }
@@ -797,8 +822,10 @@ export default function LiveMatchingStudentCard({
                       {item.parsed.type === 'audio' && (
                         <span
                           role="button"
-                          onClick={(e) => playCardAudio(item.parsed.mediaUrl, e)}
-                          className="p-1.5 rounded-lg bg-indigo-500/25 text-indigo-300 hover:bg-indigo-500/40 shrink-0"
+                          tabIndex={0}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => playCardAudio(item.parsed.mediaUrl, e, item.parsed.text)}
+                          className="p-1.5 rounded-lg bg-indigo-500/25 text-indigo-300 hover:bg-indigo-500/40 shrink-0 cursor-pointer"
                           title="تشغيل الصوت"
                         >
                           <Volume2 className="w-4 h-4" />
@@ -852,8 +879,10 @@ export default function LiveMatchingStudentCard({
                       {item.parsed.type === 'audio' && (
                         <span
                           role="button"
-                          onClick={(e) => playCardAudio(item.parsed.mediaUrl, e)}
-                          className="p-1.5 rounded-lg bg-indigo-500/25 text-indigo-300 hover:bg-indigo-500/40 shrink-0"
+                          tabIndex={0}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => playCardAudio(item.parsed.mediaUrl, e, item.parsed.text)}
+                          className="p-1.5 rounded-lg bg-indigo-500/25 text-indigo-300 hover:bg-indigo-500/40 shrink-0 cursor-pointer"
                           title="تشغيل الصوت"
                         >
                           <Volume2 className="w-4 h-4" />

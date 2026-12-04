@@ -784,6 +784,102 @@ async function startServer() {
 
       const contentType = response.headers.get('content-type') || '';
       
+      const detectMediaContentType = (buf: Buffer, fallbackType: string | null): string | null => {
+        if (buf.length >= 4) {
+          // WebM / Matroska: 1A 45 DF A3
+          if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+            return 'audio/webm';
+          }
+          // OGG: "OggS"
+          if (buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
+            return 'audio/ogg';
+          }
+          // WAV: "RIFF"...."WAVE"
+          if (
+            buf.length >= 12 &&
+            buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+            buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45
+          ) {
+            return 'audio/wav';
+          }
+          // MP4 / M4A: ...."ftyp"
+          if (
+            buf.length >= 8 &&
+            buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70
+          ) {
+            return 'audio/mp4';
+          }
+          // MP3 ID3 or MPEG sync frame
+          if (
+            (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) ||
+            (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+          ) {
+            return 'audio/mpeg';
+          }
+        }
+        return fallbackType;
+      };
+
+      const streamUpstreamWithSniff = async (upstream: Response) => {
+        const sContentType = upstream.headers.get('content-type');
+        const sContentLength = upstream.headers.get('content-length');
+        const sContentRange = upstream.headers.get('content-range');
+        const sAcceptRanges = upstream.headers.get('accept-ranges');
+
+        if (sContentLength) res.setHeader('content-length', sContentLength);
+        if (sContentRange) res.setHeader('content-range', sContentRange);
+        if (sAcceptRanges) res.setHeader('accept-ranges', sAcceptRanges);
+        res.setHeader('cache-control', 'public, max-age=3600');
+
+        if (!upstream.body) {
+          if (sContentType) res.setHeader('content-type', sContentType);
+          res.status(upstream.status).end();
+          return;
+        }
+
+        const reader = upstream.body.getReader();
+        const firstRead = await reader.read();
+        const firstBuf = firstRead.value ? Buffer.from(firstRead.value) : Buffer.alloc(0);
+        const isGenericOrAudio =
+          !sContentType ||
+          sContentType.startsWith('audio/') ||
+          sContentType.includes('octet-stream') ||
+          sContentType.includes('video/webm');
+        const sniffedType = isGenericOrAudio
+          ? detectMediaContentType(firstBuf, sContentType)
+          : sContentType;
+
+        if (sniffedType) res.setHeader('content-type', sniffedType);
+        res.status(upstream.status);
+
+        if (firstBuf.length > 0) {
+          res.write(firstBuf);
+        }
+        if (firstRead.done) {
+          res.end();
+          return;
+        }
+
+        const restStream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) {
+                controller.close();
+              } else {
+                controller.enqueue(value);
+              }
+            } catch (err) {
+              controller.error(err);
+            }
+          },
+          cancel() {
+            reader.cancel().catch(() => {});
+          },
+        });
+        Readable.fromWeb(restStream as any).pipe(res);
+      };
+
       // If Google Drive returns HTML, it means a virus confirmation page is shown!
       if (contentType.includes('text/html')) {
         const html = await response.text();
@@ -825,44 +921,13 @@ async function startServer() {
             break;
           }
 
-          // Forward headers
-          const sContentType = confirmResponse.headers.get('content-type');
-          const sContentLength = confirmResponse.headers.get('content-length');
-          const sContentRange = confirmResponse.headers.get('content-range');
-          const sAcceptRanges = confirmResponse.headers.get('accept-ranges');
-
-          if (sContentType) res.setHeader('content-type', sContentType);
-          if (sContentLength) res.setHeader('content-length', sContentLength);
-          if (sContentRange) res.setHeader('content-range', sContentRange);
-          if (sAcceptRanges) res.setHeader('accept-ranges', sAcceptRanges);
-
-          res.status(confirmResponse.status);
-          if (confirmResponse.body) {
-            Readable.fromWeb(confirmResponse.body as any).pipe(res);
-          } else {
-            res.end();
-          }
+          await streamUpstreamWithSniff(confirmResponse);
           return;
         }
       }
 
       // Direct download worked (no virus confirmation screen)
-      const fContentType = response.headers.get('content-type');
-      const fContentLength = response.headers.get('content-length');
-      const fContentRange = response.headers.get('content-range');
-      const fAcceptRanges = response.headers.get('accept-ranges');
-
-      if (fContentType) res.setHeader('content-type', fContentType);
-      if (fContentLength) res.setHeader('content-length', fContentLength);
-      if (fContentRange) res.setHeader('content-range', fContentRange);
-      if (fAcceptRanges) res.setHeader('accept-ranges', fAcceptRanges);
-
-      res.status(response.status);
-      if (response.body) {
-        Readable.fromWeb(response.body as any).pipe(res);
-      } else {
-        res.end();
-      }
+      await streamUpstreamWithSniff(response);
 
     } catch (error: any) {
       console.error("Error in proxy-drive server endpoint:", error.message);

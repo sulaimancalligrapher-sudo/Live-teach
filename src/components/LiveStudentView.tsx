@@ -18,13 +18,20 @@ import {
   getLiveSessionState, joinLiveSession, pingLiveSession, leaveLiveSession, submitLiveAnswer, 
   formatDriveImageUrl, subscribeToLiveSession, sendStudentMessage, replyToStudentMessage, deleteStudentMessage, clearAllStudentMessages, toggleShowChatInRoom,
   joinQuizLobby, verifyStudentInSettings, fetchHeaderConfig,
-  subscribeToVotingConfig, subscribeToVotingRoundActivity, registerVoteParticipant, submitVoteChoice, submitVoteExtraDetails, getStudentVoterId, defaultVotingConfigState
+  subscribeToVotingConfig, subscribeToVotingRoundActivity, registerVoteParticipant, submitVoteChoice, submitVoteExtraDetails, getStudentVoterId, defaultVotingConfigState,
+  SPOKE2_DEFAULT_WEBHOOK_URL, fetchSpokeRegistrantsApi, fetchSpokeScheduleApi, fetchSpokeTelegramUsersApi, sendSpokeTelegramNotificationApi
 } from '../api';
 import {
   defaultLiveExerciseConfigState,
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
 } from '../lib/firebaseLiveService';
+import {
+  DEFAULT_TELEGRAM_TEMPLATES,
+  formatTelegramTemplate,
+  isRegistrantActiveStatus,
+  matchRegistrantToSelection,
+} from '../lib/attendanceTelegramUtils';
 import { computeVoteAnalytics, isExtraDetailsComplete } from '../lib/voteAnalytics';
 import { getLocalizedVoteText } from '../lib/voteTranslations';
 import VoteChartRenderer from './VoteChartRenderer';
@@ -802,6 +809,141 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     }, 250);
   };
 
+  const verifyStudentWithActiveRoster = async (
+    cleanUser: string,
+    cleanSheet: string,
+    devId: string,
+    coords: { lat: number | null; lng: number | null },
+    stateForCheck: LiveSessionState | null
+  ): Promise<{ success: boolean; errorMsg?: string }> => {
+    const attCfg = stateForCheck?.attendanceConfig;
+    const rosterSource = attCfg?.rosterSource === 'spoke_registrants' ? 'spoke_registrants' : 'settings';
+
+    if (rosterSource === 'spoke_registrants') {
+      const webhook = attCfg?.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
+      const [regRes, schedRes] = await Promise.all([
+        fetchSpokeRegistrantsApi(webhook),
+        fetchSpokeScheduleApi(webhook),
+      ]);
+
+      if (!regRes.success) {
+        return {
+          success: false,
+          errorMsg: regRes.error || t('student_not_in_settings_error', 'تعذر التحقق من قائمة المسجلين حالياً'),
+        };
+      }
+
+      const normInputName = normalizeArabicText(cleanUser);
+      const matched = regRes.registrants.find((r) => {
+        const nameOk = normalizeArabicText(r.name) === normInputName;
+        if (cleanSheet) {
+          return r.id === cleanSheet && nameOk;
+        }
+        return nameOk && !r.id;
+      });
+
+      if (!matched) {
+        return {
+          success: false,
+          errorMsg: t(
+            'student_not_in_settings_error',
+            'خطأ في الاسم أو رقم التسجيل غير مطابق لقائمة spoke-2، يرجى التواصل مع الإدارة'
+          ),
+        };
+      }
+
+      if (!isRegistrantActiveStatus(matched.status)) {
+        return {
+          success: false,
+          errorMsg: t('student_account_disabled_error', 'تم تعطيل دخول هذا الحساب، يرجى التواصل مع الإدارة'),
+        };
+      }
+
+      const selProgId = attCfg?.programId || 'ALL';
+      const selClassId = attCfg?.classroomId || 'ALL';
+      const progObj = schedRes.schedule?.programs.find((p) => p.id === selProgId);
+      const clsObj = schedRes.schedule?.classrooms.find((c) => c.id === selClassId);
+
+      const fitsProgramClass = matchRegistrantToSelection(
+        matched,
+        selProgId,
+        progObj?.name || attCfg?.programName || '',
+        selClassId,
+        clsObj?.name || attCfg?.classroomName || ''
+      );
+
+      if (!fitsProgramClass) {
+        return {
+          success: false,
+          errorMsg: 'هذا الطالب مسجل في برنامج أو فصل آخر غير المحدد للحصة المباشرة الحالية.',
+        };
+      }
+
+      return { success: true };
+    }
+
+    const verifyRes = await verifyStudentInSettings(cleanUser, cleanSheet, devId, coords);
+    if (!verifyRes.success) {
+      const isBlocked = (verifyRes.message || '').includes('تعطيل') || (verifyRes.message || '').includes('منع');
+      return {
+        success: false,
+        errorMsg: isBlocked
+          ? t('student_account_disabled_error', 'تم تعطيل دخول هذا الحساب، يرجى التواصل مع الإدارة')
+          : t('student_not_in_settings_error', 'خطأ في الاسم ورقم التسجيل، يجب التواصل مع الإدارة'),
+      };
+    }
+
+    return { success: true };
+  };
+
+  const triggerStudentLoginTelegram = async (
+    cleanUser: string,
+    cleanSheet: string,
+    stateAfterJoin: LiveSessionState
+  ) => {
+    try {
+      const attCfg = stateAfterJoin.attendanceConfig;
+      const tg = attCfg?.telegram;
+      if (!tg?.enabled || !tg?.sendOnStudentLogin) return;
+
+      const guardKey = `tg_login_sent_${stateAfterJoin.sessionId || 'live'}_${cleanSheet || normalizeArabicText(cleanUser)}`;
+      try {
+        if (sessionStorage.getItem(guardKey)) return;
+        sessionStorage.setItem(guardKey, '1');
+      } catch {}
+
+      const webhook = attCfg?.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
+      const tgRes = await fetchSpokeTelegramUsersApi(webhook);
+      if (!tgRes.success || tgRes.users.length === 0) return;
+
+      const normName = normalizeArabicText(cleanUser);
+      const matchedTg = tgRes.users.find(
+        (u) =>
+          (cleanSheet && u.studentId === cleanSheet) ||
+          (normName && normalizeArabicText(u.studentName) === normName)
+      );
+      if (!matchedTg || !matchedTg.chatId || matchedTg.notificationsEnabled === false) return;
+
+      const msg = formatTelegramTemplate(
+        tg.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
+        {
+          name: cleanUser,
+          program: attCfg?.programName || 'البرنامج المباشر',
+          classroom: attCfg?.classroomName || 'الفصل',
+        }
+      );
+
+      await sendSpokeTelegramNotificationApi(webhook, {
+        studentId: matchedTg.studentId || cleanSheet || undefined,
+        studentName: cleanUser,
+        chatId: matchedTg.chatId,
+        message: msg,
+      });
+    } catch (tgErr) {
+      console.warn('Telegram login confirm skipped:', tgErr);
+    }
+  };
+
   // Step 1: Verify & Save Student Identity (Name + Sheet Number) locally
   const handleSaveStudentIdentity = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -813,18 +955,16 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     }
     setJoinError(null);
 
-    let currentAccessMode = sessionState?.accessMode;
-    if (!currentAccessMode) {
-      try {
-        const freshState = await getLiveSessionState();
-        if (freshState) {
-          setSessionState(freshState);
-          currentAccessMode = freshState.accessMode;
-        }
-      } catch {}
-    }
+    let effectiveState = sessionState;
+    try {
+      const freshState = await getLiveSessionState();
+      if (freshState) {
+        setSessionState(freshState);
+        effectiveState = freshState;
+      }
+    } catch {}
 
-    if (currentAccessMode !== 'open') {
+    if (effectiveState?.accessMode !== 'open') {
       setIsVerifyingRoster(true);
       try {
         let devId = '';
@@ -837,13 +977,15 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
         } catch {
           devId = 'dev_' + Date.now();
         }
-        const verifyRes = await verifyStudentInSettings(cleanUser, cleanSheet, devId, { lat: null, lng: null });
-        if (!verifyRes.success) {
-          const isBlocked = (verifyRes.message || '').includes('تعطيل') || (verifyRes.message || '').includes('منع');
-          const errorMsg = isBlocked
-            ? t('student_account_disabled_error', 'تم تعطيل دخول هذا الحساب، يرجى التواصل مع الإدارة')
-            : t('student_not_in_settings_error', 'خطأ في الاسم ورقم التسجيل، يجب التواصل مع الإدارة');
-          setJoinError(errorMsg);
+        const check = await verifyStudentWithActiveRoster(
+          cleanUser,
+          cleanSheet,
+          devId,
+          { lat: null, lng: null },
+          effectiveState
+        );
+        if (!check.success) {
+          setJoinError(check.errorMsg || t('student_not_in_settings_error', 'خطأ في الاسم ورقم التسجيل، يجب التواصل مع الإدارة'));
           setIsVerifyingRoster(false);
           return;
         }
@@ -910,23 +1052,20 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
 
     setJoinError(null);
 
-    // Check access mode: fetch fresh state from Firebase if not yet cached
-    let currentAccessMode = sessionState?.accessMode;
-    if (!currentAccessMode) {
-      try {
-        const freshState = await getLiveSessionState();
-        if (freshState) {
-          setSessionState(freshState);
-          currentAccessMode = freshState.accessMode;
-        }
-      } catch {}
-    }
+    // Always pull latest attendance/access settings before verifying
+    let effectiveState = sessionState;
+    try {
+      const freshState = await getLiveSessionState();
+      if (freshState) {
+        setSessionState(freshState);
+        effectiveState = freshState;
+      }
+    } catch {}
 
-    // If access mode is restricted (default), verify student name & registration against Settings sheet
-    if (currentAccessMode !== 'open') {
+    // If access mode is restricted (default), verify student name & registration against selected source
+    if (effectiveState?.accessMode !== 'open') {
       setIsVerifyingRoster(true);
       try {
-        // Retrieve or generate persistent deviceId for attendance tracking in Settings sheet (AE..AX)
         let devId = '';
         try {
           devId = localStorage.getItem('deviceId') || '';
@@ -938,9 +1077,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
           devId = 'dev_' + Date.now();
         }
 
-        // Query geolocation coords (with quick fallback to not block student if denied or slow)
         let coords: { lat: number | null; lng: number | null } = { lat: null, lng: null };
-        if (typeof navigator !== 'undefined' && navigator.geolocation) {
+        if (
+          effectiveState?.attendanceConfig?.rosterSource !== 'spoke_registrants' &&
+          typeof navigator !== 'undefined' &&
+          navigator.geolocation
+        ) {
           try {
             coords = await new Promise((resolve) => {
               const timer = setTimeout(() => resolve({ lat: null, lng: null }), 2500);
@@ -959,13 +1101,15 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
           } catch {}
         }
 
-        const verifyRes = await verifyStudentInSettings(cleanUser, cleanSheet, devId, coords);
-        if (!verifyRes.success) {
-          const isBlocked = (verifyRes.message || '').includes('تعطيل') || (verifyRes.message || '').includes('منع');
-          const errorMsg = isBlocked 
-            ? t('student_account_disabled_error', 'تم تعطيل دخول هذا الحساب، يرجى التواصل مع الإدارة')
-            : t('student_not_in_settings_error', 'خطأ في الاسم ورقم التسجيل، يجب التواصل مع الإدارة');
-          setJoinError(errorMsg);
+        const check = await verifyStudentWithActiveRoster(
+          cleanUser,
+          cleanSheet,
+          devId,
+          coords,
+          effectiveState
+        );
+        if (!check.success) {
+          setJoinError(check.errorMsg || t('student_not_in_settings_error', 'خطأ في الاسم ورقم التسجيل، يجب التواصل مع الإدارة'));
           setIsVerifyingRoster(false);
           return;
         }
@@ -1001,6 +1145,9 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
         localStorage.setItem('liveStudentSheet', cleanSheet);
         localStorage.setItem('loggedInUsername', cleanUser);
         localStorage.setItem('loggedInSheetNumber', cleanSheet);
+
+        // Fire automatic Telegram #2 confirmation if enabled
+        void triggerStudentLoginTelegram(cleanUser, cleanSheet, res.state);
       } else {
         // REJECT AND DO NOT ENTER!
         setIsJoined(false);

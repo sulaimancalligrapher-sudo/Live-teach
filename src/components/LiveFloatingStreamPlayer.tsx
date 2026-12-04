@@ -130,9 +130,16 @@ export default function LiveFloatingStreamPlayer({
   // 2. &closedcaptions: Always included! When subtitles are toggled, the student iframe URL NEVER changes,
   //    preventing black screen reloads and WebRTC teardown.
   // 3. &cleanoutput &playsinline &webautoplay: Pristine distraction-free playback on mobile.
+  const qualityMaxBitrateParam =
+    !isAudioModeEffective && streamState.quality === 'low'
+      ? '&maxbitrate=500'
+      : !isAudioModeEffective && streamState.quality === 'medium'
+        ? '&maxbitrate=900'
+        : '';
+
   const viewUrl = `https://vdo.ninja/?view=${encodeURIComponent(streamState.streamId)}&cleanoutput&autostart&playsinline&webautoplay&transparent=0&cover&scale=100&closedcaptions${
     streamState.password ? `&password=${encodeURIComponent(streamState.password)}` : ''
-  }${isAudioModeEffective ? '&novideo' : ''}${streamState.useMeshcast ? '&meshcast' : ''}${
+  }${isAudioModeEffective ? '&novideo' : ''}${qualityMaxBitrateParam}${streamState.useMeshcast ? '&meshcast' : ''}${
     reloadKey > 0 ? `&_r=${reloadKey}` : ''
   }`;
 

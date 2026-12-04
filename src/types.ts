@@ -272,11 +272,14 @@ export interface LiveSessionChannelState {
   videoPlaying?: boolean;
 }
 
+export type LiveStreamQuality = 'low' | 'medium' | 'high';
+
 export interface LiveStreamConfig {
   isActive: boolean;
   streamId: string;
   password?: string;
   mode: 'video' | 'audio';
+  quality?: LiveStreamQuality;
   useMeshcast?: boolean;
   enableSubtitles?: boolean;
   liveCaption?: string;
@@ -309,13 +312,53 @@ export interface LiveSubtitleState {
   updatedAt?: number;
 }
 
+export interface LiveAttendanceTelegramSettings {
+  enabled: boolean;
+  sendOnProgramStart: boolean;
+  sendOnStudentLogin: boolean;
+  absenceWarningEnabled: boolean;
+  absenceIntervalMinutes: number;
+  absenceMaxWarnings: number;
+  sendAbsentSummaryOnEnd: boolean;
+  customStartTemplate?: string;
+  customLoginTemplate?: string;
+  customWarningTemplate?: string;
+  customEndAbsentTemplate?: string;
+}
+
+export interface LiveAttendanceConfig {
+  rosterSource: 'spoke_registrants' | 'settings';
+  spokeWebhookUrl: string;
+  programFilterQuery: string;
+  programId: string;
+  programName: string;
+  classroomId: string;
+  classroomName: string;
+  telegram: LiveAttendanceTelegramSettings;
+  warningTracker?: {
+    sessionId: string;
+    wavesSent: number;
+    lastWaveAt: number;
+    perStudentCounts: Record<string, number>;
+  };
+}
+
+export interface SpokeTelegramUser {
+  studentId: string;
+  studentName: string;
+  chatId: string;
+  telegramUsername?: string;
+  notificationsEnabled: boolean;
+}
+
 export interface LiveSessionState {
   sessionId: string;
   sessionPin?: string;
   isProgramActive?: boolean;
   streamState?: LiveStreamConfig; // Live Camera & WebRTC Audio/Video Stream (VDO.Ninja integration)
   subtitleState?: LiveSubtitleState; // Independent Script-Followed Multilingual Subtitles (PDF-linked + TTS)
-  accessMode?: 'restricted' | 'open'; // 'restricted' (default) = verifies student against Settings sheet, 'open' = unrestricted guest entry
+  accessMode?: 'restricted' | 'open'; // 'restricted' (default) = verifies student against chosen roster, 'open' = unrestricted guest entry
+  attendanceConfig?: LiveAttendanceConfig; // Unified Attendance & spoke-2 Telegram automation config
   showLessonsListInRoom?: boolean; // Controls whether lessons list dropdown/button appears on projector display screen
   showPinInRoom?: boolean; // Controls whether attendance PIN badge appears on projector display screen
   showQrInRoom?: boolean; // Controls whether join QR code appears on projector display screen

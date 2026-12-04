@@ -102,11 +102,13 @@ export default function LiveExerciseManagerPanel({
   const [openSelectorSection, setOpenSelectorSection] = useState<boolean>(true);
   const [openSettingsDrawer, setOpenSettingsDrawer] = useState<boolean>(false);
   const [openResultsSection, setOpenResultsSection] = useState<boolean>(true);
-  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'absent' | 'sheet'>('solved');
+  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'absent' | 'sheet' | null>(null);
 
   // Sheet history, duplicate-save guard & snapshot lightbox
   const autoSavedRoundsRef = useRef<Set<string>>(new Set());
   const [sheetHistory, setSheetHistory] = useState<LiveExerciseSheetRecord[]>([]);
+  const [sheetError, setSheetError] = useState<string | null>(null);
+  const [sheetNeedsUpdate, setSheetNeedsUpdate] = useState<boolean>(false);
   const [isLoadingSheet, setIsLoadingSheet] = useState(false);
   const [isSavingSheet, setIsSavingSheet] = useState(false);
   const [isSending, setIsSending] = useState(false);
@@ -134,16 +136,17 @@ export default function LiveExerciseManagerPanel({
     return () => unsub();
   }, []);
 
-  // Subscribe to submissions for active roundId (always clear immediately on round change)
+  // Subscribe to submissions for active roundId (and clear immediately when round is idle/exited)
   useEffect(() => {
     const roundId = config.activeExercise?.roundId;
+    const status = config.activeExercise?.status;
     setSubmissions([]);
-    if (!roundId) return;
+    if (!roundId || status === 'idle' || status === 'exited') return;
     const unsub = subscribeToLiveExerciseSubmissions(roundId, (list) => {
       setSubmissions(list);
     });
     return () => unsub();
-  }, [config.activeExercise?.roundId]);
+  }, [config.activeExercise?.roundId, config.activeExercise?.status]);
 
   const loadSettingsStudents = async () => {
     setIsLoadingRoster(true);
@@ -749,10 +752,16 @@ export default function LiveExerciseManagerPanel({
 
   const loadSheetHistory = async () => {
     setIsLoadingSheet(true);
+    setSheetError(null);
+    setSheetNeedsUpdate(false);
     try {
       const res = await fetchLiveExerciseResultsFromSheet();
       if (res.success) {
         setSheetHistory(res.data || []);
+      } else {
+        setSheetHistory([]);
+        setSheetError(res.message || 'تعذر قراءة سجل الشيت');
+        setSheetNeedsUpdate(Boolean(res.needsScriptUpdate));
       }
     } finally {
       setIsLoadingSheet(false);
@@ -1229,7 +1238,7 @@ export default function LiveExerciseManagerPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setResultsTab('solved')}
+                  onClick={() => setResultsTab((prev) => (prev === 'solved' ? null : 'solved'))}
                   className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
                     resultsTab === 'solved'
                       ? 'bg-emerald-600 text-white'
@@ -1241,7 +1250,7 @@ export default function LiveExerciseManagerPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setResultsTab('pending')}
+                  onClick={() => setResultsTab((prev) => (prev === 'pending' ? null : 'pending'))}
                   className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
                     resultsTab === 'pending'
                       ? 'bg-amber-500 text-slate-950'
@@ -1253,7 +1262,7 @@ export default function LiveExerciseManagerPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setResultsTab('absent')}
+                  onClick={() => setResultsTab((prev) => (prev === 'absent' ? null : 'absent'))}
                   className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
                     resultsTab === 'absent'
                       ? 'bg-rose-600 text-white'
@@ -1267,8 +1276,12 @@ export default function LiveExerciseManagerPanel({
                   <button
                     type="button"
                     onClick={() => {
-                      setResultsTab('sheet');
-                      loadSheetHistory();
+                      if (resultsTab === 'sheet') {
+                        setResultsTab(null);
+                      } else {
+                        setResultsTab('sheet');
+                        loadSheetHistory();
+                      }
                     }}
                     className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
                       resultsTab === 'sheet'
@@ -1469,13 +1482,31 @@ export default function LiveExerciseManagerPanel({
               </div>
             )}
 
-            {/* Tab 3: Saved Google Sheet History */}
+            {/* Tab 4: Saved Google Sheet History */}
             {resultsTab === 'sheet' && (
               <div className="space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
                 {isLoadingSheet ? (
                   <div className="p-6 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>جاري تحميل سجل ورقة Live-Exercises-Results...</span>
+                  </div>
+                ) : sheetError ? (
+                  <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs space-y-2">
+                    <div className="font-black text-amber-300">
+                      {sheetNeedsUpdate
+                        ? '⚠️ رابط Google Apps Script الحالي يحتاج إلى إعادة نشر بإصدار جديد'
+                        : '⚠️ تعذر تحميل سجل الشيت'}
+                    </div>
+                    <p className="leading-relaxed opacity-90">{sheetError}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={loadSheetHistory}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer"
+                      >
+                        إعادة المحاولة الآن
+                      </button>
+                    </div>
                   </div>
                 ) : sheetHistory.length === 0 ? (
                   <div className="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">

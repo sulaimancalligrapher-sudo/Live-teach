@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Video, Mic, Radio, Copy, Check, ExternalLink, 
   ShieldCheck, Sliders, Play, Square, Users, Sparkles, 
-  Eye, VolumeX, AlertCircle
+  Eye, VolumeX, AlertCircle, Gauge, AlertTriangle
 } from 'lucide-react';
-import { LiveSessionState, LiveStreamConfig } from '../types';
+import { LiveSessionState, LiveStreamConfig, LiveStreamQuality } from '../types';
 import { 
   updateLiveStreamState, 
   toggleLiveStream, 
@@ -30,8 +30,16 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
   const [elapsedTime, setElapsedTime] = useState('00:00');
   const [liveTranscriptPreview, setLiveTranscriptPreview] = useState<string>('');
   const [liveTranslations, setLiveTranslations] = useState<{ th: string; en: string }>({ th: '', en: '' });
+  const [lagDetectedWarning, setLagDetectedWarning] = useState(false);
   const speechRecognitionRef = useRef<any>(null);
   const isSpeechActiveRef = useRef<boolean>(false);
+
+  const isModestHardware = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    const cores = navigator.hardwareConcurrency || 8;
+    const mem = (navigator as any).deviceMemory || 8;
+    return cores <= 4 || mem <= 4;
+  }, []);
 
   // Sync with Firestore sessionState
   useEffect(() => {
@@ -60,6 +68,45 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
 
     return () => clearInterval(interval);
   }, [streamConfig.isActive, streamConfig.startedAt]);
+
+  // Lightweight live frame-drop monitor when broadcasting in High (720p) mode
+  useEffect(() => {
+    const activeQuality = streamConfig.quality || 'medium';
+    if (!streamConfig.isActive || streamConfig.mode === 'audio' || activeQuality !== 'high') {
+      setLagDetectedWarning(false);
+      return;
+    }
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let windowStart = lastTs;
+    let slowFrames = 0;
+    let cancelled = false;
+
+    const tick = (now: number) => {
+      if (cancelled) return;
+      const delta = now - lastTs;
+      lastTs = now;
+      // Only count genuine frame stalls (>95ms, ~<10fps) while document is visible
+      if (document.visibilityState === 'visible' && delta > 95 && delta < 2000) {
+        slowFrames += 1;
+      }
+      if (now - windowStart >= 6000) {
+        if (slowFrames >= 12) {
+          setLagDetectedWarning(true);
+        }
+        slowFrames = 0;
+        windowStart = now;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [streamConfig.isActive, streamConfig.mode, streamConfig.quality]);
 
   // Continuous Arabic Speech Recognition Engine with Auto-Restart Loop
   // Directly bypasses Chrome's 60-second limit and silence timeout!
@@ -180,7 +227,7 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
         isActive: nextActive,
         startedAt: nextActive ? Date.now() : 0,
       }));
-      if (nextActive) {
+      if (nextActive && (streamConfig.quality || 'medium') === 'high') {
         setShowInPagePreview(true);
       }
     } catch (err: any) {
@@ -197,6 +244,19 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
       setStreamConfig(prev => ({ ...prev, mode }));
     } catch (err: any) {
       console.error('فشل تغيير نوع البث:', err);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  const handleQualityChange = async (quality: LiveStreamQuality) => {
+    setIsUpdating(true);
+    setLagDetectedWarning(false);
+    try {
+      await updateLiveStreamState({ quality });
+      setStreamConfig(prev => ({ ...prev, quality }));
+    } catch (err: any) {
+      console.error('فشل تغيير جودة البث:', err);
     } finally {
       setIsUpdating(false);
     }
@@ -261,11 +321,21 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
     }
   };
 
+  const activeQuality: LiveStreamQuality = streamConfig.quality || 'medium';
+  const qualityQueryParams =
+    streamConfig.mode === 'audio'
+      ? ''
+      : activeQuality === 'low'
+        ? '&quality=2&width=640&height=360&framerate=15&videobitrate=350&maxbitrate=450'
+        : activeQuality === 'high'
+          ? '&width=1280&height=720&framerate=30&videobitrate=1500'
+          : '&width=854&height=480&framerate=24&videobitrate=700';
+
   // Base VDO.Ninja Push Link for Teacher
   // Using &transcribe=ar-SA to activate Chrome Speech Recognition in Arabic
   const teacherPushUrl = `https://vdo.ninja/?push=${encodeURIComponent(streamConfig.streamId)}&autostart&webcam${
     streamConfig.password ? `&password=${encodeURIComponent(streamConfig.password)}` : ''
-  }${streamConfig.mode === 'audio' ? '&novideo' : ''}${streamConfig.enableSubtitles ? '&transcribe=ar-SA' : ''}`;
+  }${streamConfig.mode === 'audio' ? '&novideo' : qualityQueryParams}${streamConfig.enableSubtitles ? '&transcribe=ar-SA' : ''}`;
 
   // Teacher In-Page Preview URL (Crucial: Muted to prevent echo / hearing own voice!)
   const teacherMutedPreviewUrl = `${teacherPushUrl}&mute=1&noaudio=1`;
@@ -273,7 +343,7 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
   // VDO.Ninja View Link for Students (includes &cover for zero margins and &closedcaptions for subtitles)
   const studentViewUrl = `https://vdo.ninja/?view=${encodeURIComponent(streamConfig.streamId)}&cleanoutput&autostart&playsinline&transparent=0&cover&scale=100&closedcaptions${
     streamConfig.password ? `&password=${encodeURIComponent(streamConfig.password)}` : ''
-  }${streamConfig.mode === 'audio' ? '&novideo' : ''}${streamConfig.useMeshcast ? '&meshcast' : ''}`;
+  }${streamConfig.mode === 'audio' ? '&novideo' : activeQuality === 'low' ? '&maxbitrate=500' : activeQuality === 'medium' ? '&maxbitrate=900' : ''}${streamConfig.useMeshcast ? '&meshcast' : ''}`;
 
   const connectedStudentsCount = sessionState?.connectedStudents?.length || 0;
 
@@ -399,6 +469,92 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
               <div className="text-[10px] text-slate-400">بدقة عالية وتوفير كامل لبيانات النت</div>
             </button>
           </div>
+
+          {/* 3-Tier Video Quality Control (Low-Spec / Balanced / High) */}
+          {streamConfig.mode !== 'audio' && (
+            <div className="pt-2 border-t border-slate-800/60 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  <Gauge className="w-3.5 h-3.5 text-sky-400" />
+                  <span>جودة دقة الكاميرا واستهلاك الجهاز</span>
+                </div>
+                <span className="text-[10px] text-slate-400">
+                  {activeQuality === 'low' ? '360p • 15fps' : activeQuality === 'high' ? '720p • 30fps' : '480p • 24fps'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleQualityChange('low')}
+                  disabled={isUpdating}
+                  className={`p-2 rounded-xl border text-center transition cursor-pointer ${
+                    activeQuality === 'low'
+                      ? 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300'
+                      : 'bg-slate-950/50 border-slate-800 text-slate-400 hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="text-[11px] font-black">خفيفة 360p</div>
+                  <div className="text-[9px] text-slate-400 mt-0.5">للأجهزة المتواضعة</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQualityChange('medium')}
+                  disabled={isUpdating}
+                  className={`p-2 rounded-xl border text-center transition cursor-pointer ${
+                    activeQuality === 'medium'
+                      ? 'bg-sky-500/15 border-sky-500/60 text-sky-300'
+                      : 'bg-slate-950/50 border-slate-800 text-slate-400 hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="text-[11px] font-black">متوازنة 480p</div>
+                  <div className="text-[9px] text-slate-400 mt-0.5">موصى بها دائماً</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQualityChange('high')}
+                  disabled={isUpdating}
+                  className={`p-2 rounded-xl border text-center transition cursor-pointer ${
+                    activeQuality === 'high'
+                      ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                      : 'bg-slate-950/50 border-slate-800 text-slate-400 hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="text-[11px] font-black">عالية 720p</div>
+                  <div className="text-[9px] text-slate-400 mt-0.5">تتطلب جهازاً قوياً</div>
+                </button>
+              </div>
+
+              {(lagDetectedWarning || (isModestHardware && activeQuality === 'high')) && (
+                <div className="bg-amber-950/40 border border-amber-500/40 rounded-xl p-2.5 text-[11px] text-amber-200 flex flex-col gap-2">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {lagDetectedWarning
+                        ? 'تم رصد تباطؤ في إطارات الجهاز أثناء البث بدقة 720p! يُنصح بخفض الجودة الآن لمنع تقطّع الصورة.'
+                        : 'تنبيه الجهاز: معالج أو ذاكرة جهازك متواضعة لدقة 720p — يُفضّل اختيار «متوازنة 480p» أو «خفيفة 360p» لسلاسة أفضل.'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleQualityChange('medium')}
+                      className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      تخفيض إلى 480p
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQualityChange('low')}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      بث خفيف 360p
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Meshcast Relay Distribution Switch */}
           <div className="pt-2 border-t border-slate-800/60 flex items-center justify-between">

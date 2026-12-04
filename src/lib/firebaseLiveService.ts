@@ -23,6 +23,8 @@ import {
   QuizStudentProgress,
   QuizStudentAnswerDetail,
   LiveStreamConfig,
+  LiveStreamQuality,
+  LiveAttendanceConfig,
   ScriptSubtitleLine,
   LiveSubtitleState,
   AdminSheetUser,
@@ -57,6 +59,7 @@ export const defaultLiveStreamConfig: LiveStreamConfig = {
   streamId: 'room_live_teacher',
   password: '',
   mode: 'video',
+  quality: 'medium',
   useMeshcast: true,
   enableSubtitles: false,
   liveCaption: '',
@@ -65,6 +68,79 @@ export const defaultLiveStreamConfig: LiveStreamConfig = {
   liveCaptionUpdatedAt: 0,
   startedAt: 0,
 };
+
+export const defaultLiveAttendanceConfig: LiveAttendanceConfig = {
+  rosterSource: 'spoke_registrants',
+  spokeWebhookUrl:
+    'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec',
+  programFilterQuery: '',
+  programId: 'ALL',
+  programName: '',
+  classroomId: 'ALL',
+  classroomName: '',
+  telegram: {
+    enabled: true,
+    sendOnProgramStart: false,
+    sendOnStudentLogin: false,
+    absenceWarningEnabled: false,
+    absenceIntervalMinutes: 10,
+    absenceMaxWarnings: 2,
+    sendAbsentSummaryOnEnd: false,
+    customStartTemplate: '',
+    customLoginTemplate: '',
+    customWarningTemplate: '',
+    customEndAbsentTemplate: '',
+  },
+  warningTracker: {
+    sessionId: '',
+    wavesSent: 0,
+    lastWaveAt: 0,
+    perStudentCounts: {},
+  },
+};
+
+function sanitizeStreamQuality(q: any): LiveStreamQuality {
+  return q === 'low' || q === 'high' ? q : 'medium';
+}
+
+function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
+  const tg = raw?.telegram || {};
+  const wt = raw?.warningTracker || {};
+  return {
+    rosterSource: raw?.rosterSource === 'settings' ? 'settings' : 'spoke_registrants',
+    spokeWebhookUrl:
+      typeof raw?.spokeWebhookUrl === 'string' && raw.spokeWebhookUrl.trim().startsWith('http')
+        ? raw.spokeWebhookUrl.trim()
+        : defaultLiveAttendanceConfig.spokeWebhookUrl,
+    programFilterQuery: String(raw?.programFilterQuery || ''),
+    programId: String(raw?.programId || 'ALL') || 'ALL',
+    programName: String(raw?.programName || ''),
+    classroomId: String(raw?.classroomId || 'ALL') || 'ALL',
+    classroomName: String(raw?.classroomName || ''),
+    telegram: {
+      enabled: tg.enabled !== false,
+      sendOnProgramStart: Boolean(tg.sendOnProgramStart),
+      sendOnStudentLogin: Boolean(tg.sendOnStudentLogin),
+      absenceWarningEnabled: Boolean(tg.absenceWarningEnabled),
+      absenceIntervalMinutes: Math.max(1, Number(tg.absenceIntervalMinutes || 10)),
+      absenceMaxWarnings: Math.max(1, Number(tg.absenceMaxWarnings || 2)),
+      sendAbsentSummaryOnEnd: Boolean(tg.sendAbsentSummaryOnEnd),
+      customStartTemplate: String(tg.customStartTemplate || ''),
+      customLoginTemplate: String(tg.customLoginTemplate || ''),
+      customWarningTemplate: String(tg.customWarningTemplate || ''),
+      customEndAbsentTemplate: String(tg.customEndAbsentTemplate || ''),
+    },
+    warningTracker: {
+      sessionId: String(wt.sessionId || ''),
+      wavesSent: Number(wt.wavesSent || 0),
+      lastWaveAt: Number(wt.lastWaveAt || 0),
+      perStudentCounts:
+        wt.perStudentCounts && typeof wt.perStudentCounts === 'object'
+          ? wt.perStudentCounts
+          : {},
+    },
+  };
+}
 
 export const defaultSubtitleState: LiveSubtitleState = {
   showToStudents: false,
@@ -86,6 +162,7 @@ export const defaultLiveSessionState: LiveSessionState = {
   streamState: defaultLiveStreamConfig,
   subtitleState: defaultSubtitleState,
   accessMode: 'restricted',
+  attendanceConfig: defaultLiveAttendanceConfig,
   showLessonsListInRoom: false,
   showPinInRoom: false,
   showQrInRoom: false,
@@ -162,6 +239,7 @@ export function subscribeToLiveSession(
           sessionPin: data.sessionPin || '1234',
           isProgramActive: Boolean(data.isProgramActive),
           accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
+          attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
           showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
           showPinInRoom: Boolean(data.showPinInRoom),
           showQrInRoom: Boolean(data.showQrInRoom),
@@ -211,6 +289,7 @@ export function subscribeToLiveSession(
             streamId: data.streamState.streamId || 'room_live_teacher',
             password: data.streamState.password || '',
             mode: data.streamState.mode === 'audio' ? 'audio' : 'video',
+            quality: sanitizeStreamQuality(data.streamState.quality),
             useMeshcast: data.streamState.useMeshcast !== false,
             enableSubtitles: Boolean(data.streamState.enableSubtitles),
             liveCaption: data.streamState.liveCaption || '',
@@ -271,6 +350,8 @@ export async function getLiveSessionState(): Promise<LiveSessionState | null> {
         sessionId: data.sessionId || 'live-main',
         sessionPin: data.sessionPin || '1234',
         isProgramActive: Boolean(data.isProgramActive),
+        accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
+        attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
         showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
         showPinInRoom: Boolean(data.showPinInRoom),
         showQrInRoom: Boolean(data.showQrInRoom),
@@ -319,6 +400,7 @@ export async function getLiveSessionState(): Promise<LiveSessionState | null> {
           streamId: data.streamState.streamId || 'room_live_teacher',
           password: data.streamState.password || '',
           mode: data.streamState.mode === 'audio' ? 'audio' : 'video',
+          quality: sanitizeStreamQuality(data.streamState.quality),
           useMeshcast: data.streamState.useMeshcast !== false,
           enableSubtitles: Boolean(data.streamState.enableSubtitles),
           liveCaption: data.streamState.liveCaption || '',
@@ -356,12 +438,23 @@ export async function getLiveSessionState(): Promise<LiveSessionState | null> {
   }
 }
 
-// Teacher starts program session (Generates PIN, activates program, resets students)
+// Teacher starts program session (Generates PIN, activates program, resets students & warning tracker)
 export async function startLiveProgram(): Promise<{ success: boolean; pin?: string; state?: LiveSessionState }> {
   try {
     const pin = generatePinCode();
+    const newSessionId = 'live-' + Date.now();
+    const curAttendance = sanitizeAttendanceConfig(cachedState.attendanceConfig);
+    const nextAttendance: LiveAttendanceConfig = {
+      ...curAttendance,
+      warningTracker: {
+        sessionId: newSessionId,
+        wavesSent: 0,
+        lastWaveAt: 0,
+        perStudentCounts: {},
+      },
+    };
     const updatedState: Partial<LiveSessionState> = {
-      sessionId: 'live-' + Date.now(),
+      sessionId: newSessionId,
       sessionPin: pin,
       isProgramActive: true,
       status: 'idle',
@@ -371,6 +464,7 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
       currentQuestion: null,
       currentQuestionIndex: null,
       questionTriggeredAt: null,
+      attendanceConfig: nextAttendance,
     };
 
     await setDoc(LIVE_DOC_REF, {
@@ -386,13 +480,12 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
   }
 }
 
-// Teacher ends program session (Kicks out students, marks program_ended)
+// Teacher ends program session (Kicks out students, marks program_ended, and resets active live exercise)
 export async function endLiveProgram(): Promise<{ success: boolean; state?: LiveSessionState }> {
   try {
     const updatedState: Partial<LiveSessionState> = {
       isProgramActive: false,
       status: 'program_ended',
-      accessMode: 'restricted',
       videoPlaying: false,
       connectedStudents: [],
       answersForCurrentQuestion: {},
@@ -409,6 +502,30 @@ export async function endLiveProgram(): Promise<{ success: boolean; state?: Live
       ...updatedState,
       updatedAt: serverTimestamp(),
     }, { merge: true });
+
+    // Also clear any active/closed live exercise so student cards and monitor results start fresh next session
+    try {
+      const existingEx = await getLiveExerciseConfig();
+      const freshRoundId = `ex_idle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      await setDoc(LIVE_EXERCISE_DOC_REF, {
+        ...existingEx,
+        activeExercise: {
+          ...existingEx.activeExercise,
+          roundId: freshRoundId,
+          status: 'idle',
+          subjectName: '',
+          questionText: '',
+          pairs: [],
+          startedAt: null,
+          closedAt: null,
+          exitedAt: null,
+        },
+        updatedAt: Date.now(),
+        serverUpdatedAt: serverTimestamp(),
+      });
+    } catch (exErr) {
+      console.warn('Reset live_exercise on endLiveProgram warning:', exErr);
+    }
 
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, state: cachedState };
@@ -1236,7 +1353,7 @@ export async function restoreLiveBackup(backupSession: any): Promise<{ success: 
   }
 }
 
-// Toggle student access mode between 'restricted' (verifies Settings sheet) and 'open' (free entry)
+// Toggle student access mode between 'restricted' (verifies Settings or ID registrants) and 'open' (free entry)
 export async function toggleLiveAccessMode(mode: 'restricted' | 'open'): Promise<{ success: boolean; state?: LiveSessionState }> {
   try {
     await setDoc(LIVE_DOC_REF, {
@@ -1247,6 +1364,72 @@ export async function toggleLiveAccessMode(mode: 'restricted' | 'open'): Promise
     return { success: true, state: cachedState };
   } catch (error: any) {
     console.error('Failed to toggle accessMode in Firebase:', error);
+    return { success: false };
+  }
+}
+
+// Update unified Attendance & Telegram automation settings in Firebase (and optionally accessMode)
+export async function updateLiveAttendanceConfig(
+  partial: Partial<LiveAttendanceConfig>,
+  accessModeOverride?: 'restricted' | 'open'
+): Promise<{ success: boolean; state?: LiveSessionState }> {
+  try {
+    const snap = await getDoc(LIVE_DOC_REF);
+    const currentRaw = snap.exists() ? (snap.data() as any)?.attendanceConfig : cachedState.attendanceConfig;
+    const current = sanitizeAttendanceConfig(currentRaw);
+
+    const merged: LiveAttendanceConfig = {
+      ...current,
+      ...partial,
+      telegram: {
+        ...current.telegram,
+        ...(partial.telegram || {}),
+      },
+      warningTracker: partial.warningTracker
+        ? {
+            ...(current.warningTracker || { sessionId: '', wavesSent: 0, lastWaveAt: 0, perStudentCounts: {} }),
+            ...partial.warningTracker,
+            perStudentCounts: {
+              ...(current.warningTracker?.perStudentCounts || {}),
+              ...(partial.warningTracker.perStudentCounts || {}),
+            },
+          }
+        : current.warningTracker,
+    };
+
+    const payload: Record<string, any> = {
+      attendanceConfig: merged,
+      updatedAt: serverTimestamp(),
+    };
+    if (accessModeOverride) {
+      payload.accessMode = accessModeOverride;
+    }
+
+    await setDoc(LIVE_DOC_REF, payload, { merge: true });
+
+    // Keep live_exercise rosterSource / spokeWebhookUrl in sync too
+    try {
+      const existingEx = await getLiveExerciseConfig();
+      await setDoc(
+        LIVE_EXERCISE_DOC_REF,
+        {
+          ...existingEx,
+          rosterSource: merged.rosterSource,
+          spokeWebhookUrl: merged.spokeWebhookUrl || existingEx.spokeWebhookUrl,
+          updatedAt: Date.now(),
+        },
+        { merge: true }
+      );
+    } catch {}
+
+    cachedState = {
+      ...cachedState,
+      attendanceConfig: merged,
+      ...(accessModeOverride ? { accessMode: accessModeOverride } : {}),
+    };
+    return { success: true, state: cachedState };
+  } catch (error: any) {
+    console.error('Failed to update attendanceConfig in Firebase:', error);
     return { success: false };
   }
 }

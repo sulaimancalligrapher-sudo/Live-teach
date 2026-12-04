@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokeRegistrant, LiveExerciseSheetRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -3661,6 +3661,84 @@ export async function fetchSpokeRegistrantsApi(webhookUrl?: string): Promise<{
   }
 }
 
+export async function fetchSpokeTelegramUsersApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  users: SpokeTelegramUser[];
+  error?: string;
+}> {
+  try {
+    const json = await fetchSpokePostJson(webhookUrl || '', {
+      action: 'get_telegram_users',
+      sheetName: 'تيليغرام_الطلاب',
+    });
+    const list = json?.data?.users || json?.users;
+    if (json && json.success !== false && Array.isArray(list)) {
+      const users: SpokeTelegramUser[] = list
+        .filter((u: any) => u && (u.chatId || u.studentId || u.studentName))
+        .map((u: any) => ({
+          studentId: String(u.studentId || '').trim(),
+          studentName: String(u.studentName || '').trim(),
+          chatId: String(u.chatId || '').trim(),
+          telegramUsername: String(u.telegramUsername || '').trim() || undefined,
+          notificationsEnabled: u.notificationsEnabled !== false,
+        }));
+      return { success: true, users };
+    }
+    return {
+      success: false,
+      users: [],
+      error: json?.error || json?.message || 'تعذر قراءة قائمة تيليغرام_الطلاب من spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      users: [],
+      error: err?.message || 'خطأ في الاتصال بقائمة تيليغرام_الطلاب في spoke-2',
+    };
+  }
+}
+
+export async function sendSpokeTelegramNotificationApi(
+  webhookUrl: string,
+  params: {
+    studentId?: string;
+    studentIds?: string[];
+    studentName?: string;
+    chatId?: string;
+    message: string;
+    photoUrl?: string;
+    broadcastAll?: boolean;
+  }
+): Promise<{ success: boolean; sentCount?: number; message?: string }> {
+  try {
+    const res = await fetchSpokePostJson(webhookUrl || '', {
+      action: 'send_telegram_notification',
+      sheetName: 'تيليغرام_الطلاب',
+      configSheetName: 'تيليغرام_الإعدادات',
+      ...params,
+    });
+    const sentCount =
+      typeof res?.data?.sentCount === 'number'
+        ? res.data.sentCount
+        : typeof res?.sentCount === 'number'
+        ? res.sentCount
+        : undefined;
+    return {
+      success: Boolean(res && res.success !== false),
+      sentCount,
+      message:
+        res?.message ||
+        res?.error ||
+        (res?.success !== false ? 'تم إرسال إشعار تيليغرام بنجاح' : 'تعذر إرسال إشعار تيليغرام'),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'خطأ أثناء إرسال إشعار تيليغرام إلى spoke-2',
+    };
+  }
+}
+
 export async function fetchSpokeMatchingApi(webhookUrl?: string): Promise<{
   success: boolean;
   subjects: SpokeMatchingSubject[];
@@ -3809,19 +3887,46 @@ export async function saveLiveExerciseResultToSheetApi(record: LiveExerciseSheet
 export async function fetchLiveExerciseResultsFromSheet(): Promise<{
   success: boolean;
   data: LiveExerciseSheetRecord[];
+  needsScriptUpdate?: boolean;
   message?: string;
 }> {
   if (!isApiConfigured()) {
     return { success: false, data: [], message: 'لم يتم تكوين رابط Google Sheets' };
   }
   try {
-    const res = await fetchGas({ action: 'getLiveExerciseResults' }, 'GET');
+    let res = await fetchGas({ action: 'getLiveExerciseResults' }, 'GET');
+    if (!res || res.success !== true) {
+      // Try POST fallback in case GET handler lacks getLiveExerciseResults
+      try {
+        const postRes = await fetchGas({ action: 'getLiveExerciseResults' }, 'POST', {
+          action: 'getLiveExerciseResults',
+        });
+        if (postRes && postRes.success === true) {
+          res = postRes;
+        }
+      } catch {}
+    }
     if (res && res.success && Array.isArray(res.data)) {
       return { success: true, data: res.data };
     }
-    return { success: false, data: [], message: res?.message };
+    const looksOutdatedScript =
+      res &&
+      typeof res === 'object' &&
+      ('profile' in res ||
+        res.message === 'الإجراء المطلوب غير معروف' ||
+        res.success === undefined);
+    if (looksOutdatedScript) {
+      return {
+        success: false,
+        data: [],
+        needsScriptUpdate: true,
+        message:
+          'رابط Google Apps Script المنشور حالياً قديم ولا يدعم قراءة/حفظ ورقة Live-Exercises-Results. يرجى نسخ الكود المحدث من الإعدادات ⚙️ ثم إعادة النشر (إصدار جديد).',
+      };
+    }
+    return { success: false, data: [], message: res?.message || 'تعذر قراءة سجل الشيت' };
   } catch (err: any) {
-    return { success: false, data: [], message: err?.message };
+    return { success: false, data: [], message: err?.message || 'تعذر الاتصال بالشيت' };
   }
 }
 

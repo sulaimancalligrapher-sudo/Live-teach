@@ -6,7 +6,7 @@ import {
   Sun, Moon, Users, 
   Copy, ArrowLeft, Monitor,
   Radio, LayoutGrid, Film, Power, QrCode, Link as LinkIcon,
-  X, Clock, CheckCircle2, Check,
+  X, CheckCircle2, Check,
   BookOpen, Video, Captions, MessageSquare, ExternalLink,
   LogOut, KeyRound, Eye, EyeOff, Loader2, User, Hash, AlertCircle,
   Facebook, Instagram, Youtube, Vote, Link2
@@ -32,7 +32,12 @@ import {
   matchAdminUserFromList,
   defaultAdminAccessConfig,
   fetchAdminUsersFromSheet,
-  subscribeToVotingConfig
+  subscribeToVotingConfig,
+  SPOKE2_DEFAULT_WEBHOOK_URL,
+  fetchSettingsStudentsFromSheet,
+  fetchSpokeRegistrantsApi,
+  fetchSpokeScheduleApi,
+  fetchSpokeTelegramUsersApi
 } from './api';
 import { showAppConfirm } from './components/AppDialog';
 import AdminPanel from './components/AdminPanel';
@@ -53,7 +58,19 @@ import LiveChatModal from './components/LiveChatModal';
 import VotingManagerPanel from './components/VotingManagerPanel';
 import GuestVoteView from './components/GuestVoteView';
 import LiveExerciseManagerPanel from './components/LiveExerciseManagerPanel';
-import { subscribeToLiveExerciseConfig } from './lib/firebaseLiveService';
+import LiveAttendanceTelegramPanel from './components/LiveAttendanceTelegramPanel';
+import {
+  defaultLiveAttendanceConfig,
+  subscribeToLiveExerciseConfig,
+  updateLiveAttendanceConfig,
+} from './lib/firebaseLiveService';
+import {
+  DEFAULT_TELEGRAM_TEMPLATES,
+  computePresentAndAbsentRoster,
+  dispatchSpokeTelegramToRecipients,
+  getProgramAndClassroomLabels,
+  resolveExpectedAttendanceRoster,
+} from './lib/attendanceTelegramUtils';
 import { useLanguage } from './translations';
 
 export default function App() {
@@ -140,9 +157,10 @@ export default function App() {
   // Master Quick-Control Bar & Stackable Open Cards (ordered by opening)
   type QuickPanelId = 'screen' | 'start' | 'login' | 'video-questions' | 'live-direct' | 'quiz' | 'pdf' | 'camera' | 'translation' | 'voting' | 'exercises' | 'chat';
   const [openPanels, setOpenPanels] = useState<QuickPanelId[]>([]);
-  const [loginFilterView, setLoginFilterView] = useState<'live' | 'unanswered' | 'answers'>('live');
   const [votingConfig, setVotingConfig] = useState<VotingConfigState | null>(null);
   const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState | null>(null);
+  const [programTelegramNotice, setProgramTelegramNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const telegramWarningBusyRef = useRef(false);
 
   // Unread student chat notifications (highlights Chat button & shows top alert banner)
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -229,8 +247,154 @@ export default function App() {
       unsub();
       unsubAdmin();
       unsubVoting();
+      unsubLiveEx();
     };
   }, [webAppUrl, isConfigured]);
+
+  const showProgramNotice = (text: string, type: 'success' | 'error' = 'success') => {
+    setProgramTelegramNotice({ text, type });
+    setTimeout(() => {
+      setProgramTelegramNotice((curr) => (curr?.text === text ? null : curr));
+    }, 6000);
+  };
+
+  // Helper to resolve current expected roster and send automated Telegram event (#1 start / #3 warning / #4 end)
+  const triggerAutomatedRosterTelegram = async (params: {
+    eventType: 'start' | 'warning' | 'end';
+    stateSnapshot: LiveSessionState;
+    pinOverride?: string;
+    waveNumber?: number;
+  }) => {
+    const { eventType, stateSnapshot, pinOverride, waveNumber } = params;
+    const attCfg = stateSnapshot.attendanceConfig || defaultLiveAttendanceConfig;
+    const tg = attCfg.telegram;
+    if (!tg?.enabled) return null;
+
+    const webhook = attCfg.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
+    const [schedRes, regRes, tgRes, setRes] = await Promise.all([
+      fetchSpokeScheduleApi(webhook),
+      attCfg.rosterSource === 'spoke_registrants'
+        ? fetchSpokeRegistrantsApi(webhook)
+        : Promise.resolve({ success: true, registrants: [] }),
+      fetchSpokeTelegramUsersApi(webhook),
+      attCfg.rosterSource === 'settings'
+        ? fetchSettingsStudentsFromSheet()
+        : Promise.resolve({ success: true, students: [] }),
+    ]);
+
+    if (!tgRes.success || tgRes.users.length === 0) return null;
+
+    const expected = resolveExpectedAttendanceRoster({
+      rosterSource: attCfg.rosterSource,
+      registrants: regRes.registrants || [],
+      settingsStudents: setRes.students || [],
+      telegramUsers: tgRes.users,
+      schedule: schedRes.schedule,
+      selectedProgramId: attCfg.programId,
+      selectedClassroomId: attCfg.classroomId,
+    });
+
+    const { absentRoster } = computePresentAndAbsentRoster(
+      expected,
+      stateSnapshot.connectedStudents || []
+    );
+
+    const { programLabel, classroomLabel } = getProgramAndClassroomLabels(attCfg, schedRes.schedule);
+    const activePin = pinOverride || stateSnapshot.sessionPin || '';
+    const linkWithPin =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/?page=live-student${activePin ? `&pin=${encodeURIComponent(activePin)}` : ''}`
+        : '';
+
+    const recipients = eventType === 'start' ? expected : absentRoster;
+    const template =
+      eventType === 'start'
+        ? tg.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start
+        : eventType === 'warning'
+          ? tg.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning
+          : tg.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent;
+
+    if (recipients.length === 0) {
+      return { attempted: 0, succeeded: 0, failed: 0 };
+    }
+
+    return dispatchSpokeTelegramToRecipients({
+      webhookUrl: webhook,
+      recipients,
+      template,
+      vars: {
+        program: programLabel,
+        classroom: classroomLabel,
+        link: linkWithPin,
+        pin: activePin || '---',
+        wave: waveNumber || 1,
+        maxWaves: tg.absenceMaxWarnings || 2,
+      },
+    });
+  };
+
+  // Automatic Absence Warning Timer (#3) while program is running
+  useEffect(() => {
+    if (!liveSession?.isProgramActive) return;
+    const attCfg = liveSession.attendanceConfig || defaultLiveAttendanceConfig;
+    const tg = attCfg.telegram;
+    if (!tg?.enabled || !tg?.absenceWarningEnabled) return;
+
+    const intervalMs = Math.max(1, tg.absenceIntervalMinutes || 10) * 60_000;
+    const maxWaves = Math.max(1, tg.absenceMaxWarnings || 2);
+
+    const checkAndDispatchWarning = async () => {
+      if (telegramWarningBusyRef.current) return;
+      const tracker = attCfg.warningTracker;
+      const activeSessionId = liveSession.sessionId || '';
+      const isSameSession = tracker?.sessionId === activeSessionId;
+      const wavesSent = isSameSession ? tracker?.wavesSent || 0 : 0;
+      if (wavesSent >= maxWaves) return;
+
+      const baselineTs =
+        isSameSession && tracker?.lastWaveAt
+          ? tracker.lastWaveAt
+          : liveSession.streamState?.startedAt || liveSession.questionTriggeredAt || Date.now();
+
+      if (Date.now() - baselineTs < intervalMs) return;
+
+      telegramWarningBusyRef.current = true;
+      try {
+        const nextWave = wavesSent + 1;
+        await updateLiveAttendanceConfig({
+          warningTracker: {
+            sessionId: activeSessionId,
+            wavesSent: nextWave,
+            lastWaveAt: Date.now(),
+            perStudentCounts: tracker?.perStudentCounts || {},
+          },
+        });
+        const res = await triggerAutomatedRosterTelegram({
+          eventType: 'warning',
+          stateSnapshot: liveSession,
+          waveNumber: nextWave,
+        });
+        if (res && res.attempted > 0) {
+          showProgramNotice(
+            `تحذير غياب تلقائي (${nextWave}/${maxWaves}): تم إرسال تنبيه تيليغرام إلى ${res.succeeded} طالب غائب.`
+          );
+        }
+      } catch (warnErr) {
+        console.warn('Auto Telegram warning timer error:', warnErr);
+      } finally {
+        telegramWarningBusyRef.current = false;
+      }
+    };
+
+    const timerId = setInterval(checkAndDispatchWarning, 20_000);
+    return () => clearInterval(timerId);
+  }, [
+    liveSession?.isProgramActive,
+    liveSession?.sessionId,
+    liveSession?.streamState?.startedAt,
+    liveSession?.attendanceConfig,
+    liveSession?.connectedStudents,
+  ]);
 
   // Auto-revalidate cached Home/Admin sessions when ورقة أدمن user list updates
   useEffect(() => {
@@ -345,7 +509,7 @@ export default function App() {
     const running = Boolean(liveSession?.isProgramActive);
     if (running) {
       const ok = await showAppConfirm(
-        'هل تريد إنهاء البرنامج المباشر وإغلاق دخول الطلاب؟',
+        'هل تريد إنهاء البرنامج المباشر وتصفير التمارين وإغلاق دخول الطلاب؟',
         'إنهاء البرنامج',
         'warning',
         'نعم، إنهاء'
@@ -355,9 +519,49 @@ export default function App() {
     setIsTogglingProgram(true);
     try {
       if (running) {
+        // Trigger Telegram #4 (Absent summary notice) before clearing live session
+        if (
+          liveSession &&
+          liveSession.attendanceConfig?.telegram?.enabled &&
+          liveSession.attendanceConfig?.telegram?.sendAbsentSummaryOnEnd
+        ) {
+          try {
+            const tgEndRes = await triggerAutomatedRosterTelegram({
+              eventType: 'end',
+              stateSnapshot: liveSession,
+            });
+            if (tgEndRes && tgEndRes.attempted > 0) {
+              showProgramNotice(
+                `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} طالب في تيليغرام.`
+              );
+            }
+          } catch (tgErr) {
+            console.warn('Telegram end absence summary error:', tgErr);
+          }
+        }
         await endLiveProgram();
       } else {
-        await startLiveProgram();
+        const res = await startLiveProgram();
+        if (
+          res.success &&
+          res.state &&
+          res.state.attendanceConfig?.telegram?.enabled &&
+          res.state.attendanceConfig?.telegram?.sendOnProgramStart
+        ) {
+          triggerAutomatedRosterTelegram({
+            eventType: 'start',
+            stateSnapshot: res.state,
+            pinOverride: res.pin,
+          })
+            .then((tgStartRes) => {
+              if (tgStartRes && tgStartRes.attempted > 0) {
+                showProgramNotice(
+                  `تم بدء البرنامج وإرسال دعوة البث لـ ${tgStartRes.succeeded} طالب عبر تيليغرام ✅`
+                );
+              }
+            })
+            .catch(() => {});
+        }
       }
     } catch (err) {
       console.warn('Program toggle failed:', err);
@@ -1104,7 +1308,7 @@ export default function App() {
             },
             {
               id: 'login',
-              label: 'تسجيل',
+              label: 'الدخول والحضور',
               renderIcon: (isOpen) => <Users className={`w-4 h-4 ${isOpen ? 'text-white' : 'text-blue-500'}`} />,
               activeClass: 'bg-blue-600 text-white border-blue-500 shadow-md shadow-blue-600/20',
               badge: (
@@ -1286,6 +1490,25 @@ export default function App() {
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              {programTelegramNotice && (
+                <div
+                  className={`px-4 py-2.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                    programTelegramNotice.type === 'error'
+                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-600 dark:text-rose-300'
+                      : 'bg-sky-500/15 border-sky-500/40 text-sky-700 dark:text-sky-200'
+                  }`}
+                >
+                  <span>✈️ {programTelegramNotice.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setProgramTelegramNotice(null)}
+                    className="p-1 hover:opacity-75 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* ========== MASTER CARD: TOP QUICK-CONTROL BUTTON BAR ========== */}
               <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm p-3.5 sm:p-4">
@@ -1548,7 +1771,7 @@ export default function App() {
                             <Users className="w-4 h-4" />
                           </div>
                           <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                            تسجيل الدخول
+                            تسجيل الدخول والحضور وتيليغرام
                           </span>
                           <span className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[11px] font-bold">
                             {connectedList.length}
@@ -1564,117 +1787,16 @@ export default function App() {
                         </button>
                       </div>
 
-                      <div className="p-4 space-y-3">
-                        {/* Clean Direct Metrics without sub-tabs: عدد المتصلون / الذين لم يجاوبوا / إجابات الطلاب */}
-                        <div className="grid grid-cols-3 gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setLoginFilterView('live')}
-                            className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
-                              loginFilterView === 'live'
-                                ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400/60'
-                                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                            }`}
-                          >
-                            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                              عدد المتصلون
-                            </div>
-                            <div className="text-base font-black text-indigo-600 dark:text-indigo-400 font-mono">
-                              {connectedList.length}
-                            </div>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setLoginFilterView('unanswered')}
-                            className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
-                              loginFilterView === 'unanswered'
-                                ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-400/60'
-                                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                            }`}
-                          >
-                            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                              <Clock className="w-3 h-3 text-amber-500" />
-                              <span>الذين لم يجاوبوا</span>
-                            </div>
-                            <div className="text-base font-black text-amber-600 dark:text-amber-400 font-mono">
-                              {unansweredList.length}
-                            </div>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setLoginFilterView('answers')}
-                            className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
-                              loginFilterView === 'answers'
-                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-400/60'
-                                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
-                            }`}
-                          >
-                            <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                              <span>إجابات الطلاب</span>
-                            </div>
-                            <div className="text-base font-black text-emerald-600 dark:text-emerald-400 font-mono">
-                              {answerEntries.length}
-                            </div>
-                          </button>
-                        </div>
-
-                        {/* Active Roster / Data List */}
-                        <div className="max-h-56 overflow-y-auto rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1.5 text-xs">
-                          {loginFilterView === 'live' && (
-                            connectedList.length === 0 ? (
-                              <div className="text-center text-slate-400 py-3">لا يوجد طلاب متصلون حالياً</div>
-                            ) : (
-                              connectedList.map((s, idx) => (
-                                <div
-                                  key={`${s.username}_${s.sheetNumber}_${idx}`}
-                                  className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800"
-                                >
-                                  <span className="font-bold text-slate-800 dark:text-slate-100">{s.username}</span>
-                                  {s.sheetNumber && (
-                                    <span className="font-mono text-[11px] text-slate-500">#{s.sheetNumber}</span>
-                                  )}
-                                </div>
-                              ))
-                            )
-                          )}
-
-                          {loginFilterView === 'unanswered' && (
-                            unansweredList.length === 0 ? (
-                              <div className="text-center text-slate-400 py-3">لا يوجد طلاب منتظرون للإجابة</div>
-                            ) : (
-                              unansweredList.map((s, idx) => (
-                                <div
-                                  key={`${s.username}_${s.sheetNumber}_${idx}`}
-                                  className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-500/20"
-                                >
-                                  <span className="font-bold text-slate-800 dark:text-slate-100">{s.username}</span>
-                                  <span className="text-[11px] text-amber-500 font-bold">لم يجب بعد</span>
-                                </div>
-                              ))
-                            )
-                          )}
-
-                          {loginFilterView === 'answers' && (
-                            answerEntries.length === 0 ? (
-                              <div className="text-center text-slate-400 py-3">لا توجد إجابات مسجلة للسؤال الحالي</div>
-                            ) : (
-                              answerEntries.map((sub, idx) => (
-                                <div
-                                  key={`${sub.username}_${idx}`}
-                                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-emerald-500/20"
-                                >
-                                  <span className="font-bold text-slate-800 dark:text-slate-100">{sub.username}</span>
-                                  <span className="font-bold text-emerald-600 dark:text-emerald-400 truncate max-w-[55%]">
-                                    {sub.answer}
-                                  </span>
-                                </div>
-                              ))
-                            )
-                          )}
-                        </div>
+                      <div className="p-4">
+                        <LiveAttendanceTelegramPanel
+                          sessionState={liveSession}
+                          connectedStudents={connectedList}
+                          studentJoinUrl={studentJoinUrl}
+                          isProgramRunning={isProgramRunning}
+                          unansweredList={unansweredList}
+                          answerEntries={answerEntries}
+                          onNotice={(txt, type) => showProgramNotice(txt, type)}
+                        />
                       </div>
                     </section>
                   );

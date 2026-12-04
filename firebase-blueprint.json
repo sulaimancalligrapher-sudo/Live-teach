@@ -18,6 +18,8 @@
         "answersForCurrentQuestion": { "type": "object" },
         "allSessionAnswers": { "type": "object" },
         "subtitleState": { "type": "object", "nullable": true },
+        "accessMode": { "type": "string", "nullable": true },
+        "attendanceConfig": { "type": "object", "nullable": true },
         "updatedAt": { "type": "number" }
       }
     },

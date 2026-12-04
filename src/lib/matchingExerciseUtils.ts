@@ -5,6 +5,7 @@ export type QuestionBlockType = 'text' | 'image' | 'audio';
 export interface QuestionBlock {
   type: QuestionBlockType;
   value: string;
+  label?: string;
 }
 
 export type MatchingCardType = 'text' | 'image' | 'audio';
@@ -67,19 +68,23 @@ export function parseMatchingQuestionBlocks(rawQuestion?: string): QuestionBlock
   const blocks: QuestionBlock[] = [];
 
   for (const seg of segments) {
-    if (IMAGE_PREFIX_RE.test(seg)) {
-      const val = seg.replace(IMAGE_PREFIX_RE, '').trim();
-      if (val) blocks.push({ type: 'image', value: val });
-    } else if (AUDIO_PREFIX_RE.test(seg)) {
-      const val = seg.replace(AUDIO_PREFIX_RE, '').trim();
-      if (val) blocks.push({ type: 'audio', value: val });
+    const sepIdx = seg.indexOf('::');
+    const firstPart = (sepIdx !== -1 ? seg.slice(0, sepIdx) : seg).trim();
+    const labelPart = (sepIdx !== -1 ? seg.slice(sepIdx + 2) : '').trim();
+
+    if (IMAGE_PREFIX_RE.test(firstPart)) {
+      const val = firstPart.replace(IMAGE_PREFIX_RE, '').trim();
+      if (val) blocks.push({ type: 'image', value: val, label: labelPart || undefined });
+    } else if (AUDIO_PREFIX_RE.test(firstPart)) {
+      const val = firstPart.replace(AUDIO_PREFIX_RE, '').trim();
+      if (val) blocks.push({ type: 'audio', value: val, label: labelPart || undefined });
     } else if (TEXT_PREFIX_RE.test(seg)) {
       const val = seg.replace(TEXT_PREFIX_RE, '').trim();
       if (val) blocks.push({ type: 'text', value: val });
-    } else if (IMAGE_EXT_RE.test(seg) || seg.startsWith('data:image/')) {
-      blocks.push({ type: 'image', value: seg });
-    } else if (AUDIO_EXT_RE.test(seg) || seg.startsWith('data:audio/')) {
-      blocks.push({ type: 'audio', value: seg });
+    } else if (IMAGE_EXT_RE.test(firstPart) || firstPart.startsWith('data:image/')) {
+      blocks.push({ type: 'image', value: firstPart, label: labelPart || undefined });
+    } else if (AUDIO_EXT_RE.test(firstPart) || firstPart.startsWith('data:audio/')) {
+      blocks.push({ type: 'audio', value: firstPart, label: labelPart || undefined });
     } else {
       blocks.push({ type: 'text', value: seg });
     }

@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, LiveExerciseSheetRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokeRegistrant, LiveExerciseSheetRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -3624,6 +3624,39 @@ export async function fetchSpokeScheduleApi(webhookUrl?: string): Promise<{
       success: false,
       schedule: null,
       error: err?.message || 'خطأ في الاتصال بسكربت spoke-2',
+    };
+  }
+}
+
+export async function fetchSpokeRegistrantsApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  registrants: SpokeRegistrant[];
+  error?: string;
+}> {
+  try {
+    const json = await fetchSpokeGetJson(webhookUrl || '', 'get_registrants');
+    if (json && json.success && Array.isArray(json.registrants)) {
+      const registrants = json.registrants
+        .filter((r: any) => r && (r.id || r.name))
+        .map((r: any) => ({
+          id: String(r.id || '').trim(),
+          name: String(r.name || '').trim(),
+          status: String(r.status || '').trim(),
+          programId: String(r.programId || '').trim(),
+          classroomId: String(r.classroomId || '').trim(),
+        }));
+      return { success: true, registrants };
+    }
+    return {
+      success: false,
+      registrants: [],
+      error: json?.error || json?.message || 'تعذر قراءة قائمة المسجلين من ورقة ID registrants',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      registrants: [],
+      error: err?.message || 'خطأ في جلب قائمة الطلاب من spoke-2',
     };
   }
 }

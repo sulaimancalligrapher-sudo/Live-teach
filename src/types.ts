@@ -861,6 +861,14 @@ export interface SpokeScheduleData {
   days: SpokeScheduleDayRef[];
 }
 
+export interface SpokeRegistrant {
+  id: string;
+  name: string;
+  status: string;
+  programId: string;
+  classroomId: string;
+}
+
 export interface SpokeMatchingPair {
   id: string;
   rightText: string;
@@ -919,8 +927,11 @@ export interface LiveExerciseActiveState {
   exitedAt?: number | null;
 }
 
+export type LiveExerciseRosterSource = 'spoke_registrants' | 'settings';
+
 export interface LiveExerciseConfigState {
   spokeWebhookUrl: string;
+  rosterSource?: LiveExerciseRosterSource;
   activeExercise: LiveExerciseActiveState;
   updatedAt?: number;
 }

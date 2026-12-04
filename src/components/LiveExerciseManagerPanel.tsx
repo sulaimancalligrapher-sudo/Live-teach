@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Link2,
   Play,
@@ -7,6 +7,7 @@ import {
   Settings,
   RefreshCw,
   Users,
+  UserX,
   CheckCircle2,
   Clock,
   Camera,
@@ -20,21 +21,27 @@ import {
   X,
   Eye,
   BookOpen,
+  Search,
 } from 'lucide-react';
 import {
   LiveConnectedStudent,
+  LiveExerciseActiveState,
   LiveExerciseConfigState,
+  LiveExerciseRosterSource,
   LiveExerciseSheetRecord,
   LiveExerciseSubmissionRecord,
   SpokeMatchingExercise,
   SpokeMatchingSubject,
+  SpokeRegistrant,
   SpokeScheduleData,
   normalizeArabicText,
 } from '../types';
 import {
   SPOKE2_DEFAULT_WEBHOOK_URL,
   fetchLiveExerciseResultsFromSheet,
+  fetchSettingsStudentsFromSheet,
   fetchSpokeMatchingApi,
+  fetchSpokeRegistrantsApi,
   fetchSpokeScheduleApi,
   saveLiveExerciseResultToSheetApi,
   setSpokeWebhookUrlLocal,
@@ -49,6 +56,7 @@ import {
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
   updateLiveExerciseOptions,
+  updateLiveExerciseRosterSource,
   updateLiveExerciseWebhookUrl,
 } from '../lib/firebaseLiveService';
 import { getMatchingCardPreviewText, getMatchingQuestionPlainText } from '../lib/matchingExerciseUtils';
@@ -73,7 +81,18 @@ export default function LiveExerciseManagerPanel({
   const [isLoadingSpoke, setIsLoadingSpoke] = useState(false);
   const [spokeError, setSpokeError] = useState<string | null>(null);
 
-  // Hierarchy selection: Program -> Classroom -> Topic -> Exercise
+  const [spokeRegistrants, setSpokeRegistrants] = useState<SpokeRegistrant[]>([]);
+  const [settingsStudents, setSettingsStudents] = useState<Array<{ name: string; sheet: string }>>([]);
+  const [isLoadingRoster, setIsLoadingRoster] = useState(false);
+
+  // Hierarchy selection: Program filter -> Program -> Classroom -> Topic -> Exercise
+  const [programFilterQuery, setProgramFilterQuery] = useState<string>(() => {
+    try {
+      return localStorage.getItem('live_ex_program_filter') || '';
+    } catch {
+      return '';
+    }
+  });
   const [selectedProgramId, setSelectedProgramId] = useState<string>('ALL');
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>('ALL');
   const [selectedSubjectName, setSelectedSubjectName] = useState<string>('');
@@ -83,9 +102,10 @@ export default function LiveExerciseManagerPanel({
   const [openSelectorSection, setOpenSelectorSection] = useState<boolean>(true);
   const [openSettingsDrawer, setOpenSettingsDrawer] = useState<boolean>(false);
   const [openResultsSection, setOpenResultsSection] = useState<boolean>(true);
-  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'sheet'>('solved');
+  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'absent' | 'sheet'>('solved');
 
-  // Sheet history & snapshot lightbox
+  // Sheet history, duplicate-save guard & snapshot lightbox
+  const autoSavedRoundsRef = useRef<Set<string>>(new Set());
   const [sheetHistory, setSheetHistory] = useState<LiveExerciseSheetRecord[]>([]);
   const [isLoadingSheet, setIsLoadingSheet] = useState(false);
   const [isSavingSheet, setIsSavingSheet] = useState(false);
@@ -125,18 +145,34 @@ export default function LiveExerciseManagerPanel({
     return () => unsub();
   }, [config.activeExercise?.roundId]);
 
+  const loadSettingsStudents = async () => {
+    setIsLoadingRoster(true);
+    try {
+      const res = await fetchSettingsStudentsFromSheet();
+      if (res.success && Array.isArray(res.students)) {
+        setSettingsStudents(res.students);
+      }
+    } finally {
+      setIsLoadingRoster(false);
+    }
+  };
+
   const loadSpokeData = async (urlOverride?: string) => {
     const targetUrl = (urlOverride || webhookDraft || SPOKE2_DEFAULT_WEBHOOK_URL).trim();
     setIsLoadingSpoke(true);
     setSpokeError(null);
     try {
-      const [schedRes, matchRes] = await Promise.all([
+      const [schedRes, matchRes, regRes] = await Promise.all([
         fetchSpokeScheduleApi(targetUrl),
         fetchSpokeMatchingApi(targetUrl),
+        fetchSpokeRegistrantsApi(targetUrl),
       ]);
 
       if (schedRes.success && schedRes.schedule) {
         setSchedule(schedRes.schedule);
+      }
+      if (regRes.success && Array.isArray(regRes.registrants)) {
+        setSpokeRegistrants(regRes.registrants);
       }
       if (matchRes.success && matchRes.subjects.length > 0) {
         setSubjects(matchRes.subjects);
@@ -161,8 +197,42 @@ export default function LiveExerciseManagerPanel({
     loadSpokeData(config.spokeWebhookUrl);
   }, [config.spokeWebhookUrl]);
 
-  // Derived filtered classrooms & matching subjects by Program -> Classroom
+  // Load current system Settings student list on mount
+  useEffect(() => {
+    loadSettingsStudents();
+  }, []);
+
+  // Persist program filter keyword locally
+  useEffect(() => {
+    try {
+      localStorage.setItem('live_ex_program_filter', programFilterQuery);
+    } catch {
+      // ignore storage errors
+    }
+  }, [programFilterQuery]);
+
+  // Derived filtered programs, classrooms & matching subjects by Program -> Classroom
   const availablePrograms = useMemo(() => schedule?.programs || [], [schedule]);
+
+  const filteredPrograms = useMemo(() => {
+    const q = normalizeArabicText(programFilterQuery.trim());
+    if (!q) return availablePrograms;
+    return availablePrograms.filter((p) => {
+      const nAr = normalizeArabicText(p.name || '');
+      const nEn = normalizeArabicText(p.nameEn || '');
+      const nTh = normalizeArabicText(p.nameTh || '');
+      return nAr.includes(q) || nEn.includes(q) || nTh.includes(q);
+    });
+  }, [availablePrograms, programFilterQuery]);
+
+  // Reset program selection if current selection is filtered out by search query
+  useEffect(() => {
+    if (selectedProgramId === 'ALL') return;
+    if (!filteredPrograms.some((p) => p.id === selectedProgramId)) {
+      setSelectedProgramId('ALL');
+      setSelectedClassroomId('ALL');
+    }
+  }, [filteredPrograms, selectedProgramId]);
 
   const availableClassrooms = useMemo(() => {
     const all = schedule?.classrooms || [];
@@ -237,6 +307,11 @@ export default function LiveExerciseManagerPanel({
     );
   }, [selectedSubject, selectedExerciseNumber]);
 
+  const activeEx = config.activeExercise;
+  const isRoundActive = activeEx?.status === 'active';
+  const rosterSource: LiveExerciseRosterSource =
+    config.rosterSource === 'settings' ? 'settings' : 'spoke_registrants';
+
   // Real-time tracking: who solved vs who is still connected & hasn't solved
   const solvedKeysAndNames = useMemo(() => {
     const names = new Set<string>();
@@ -258,8 +333,121 @@ export default function LiveExerciseManagerPanel({
     });
   }, [connectedStudents, solvedKeysAndNames]);
 
-  const activeEx = config.activeExercise;
-  const isRoundActive = activeEx?.status === 'active';
+  // Expected roster students according to selected verification mode (spoke_registrants vs settings)
+  const expectedRosterStudents = useMemo<Array<{ id: string; name: string; sourceLabel: string }>>(() => {
+    const seen = new Set<string>();
+    const list: Array<{ id: string; name: string; sourceLabel: string }> = [];
+
+    if (rosterSource === 'settings') {
+      settingsStudents.forEach((s) => {
+        const cleanName = String(s.name || '').trim();
+        const cleanId = String(s.sheet || '').trim();
+        if (!cleanName && !cleanId) return;
+        const key = `${normalizeArabicText(cleanName)}__${cleanId}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        list.push({ id: cleanId, name: cleanName || `#${cleanId}`, sourceLabel: 'ورقة Settings' });
+      });
+      return list;
+    }
+
+    const effProgId =
+      selectedProgramId !== 'ALL' ? selectedProgramId : activeEx.programId || 'ALL';
+    const effClsId =
+      selectedClassroomId !== 'ALL' ? selectedClassroomId : activeEx.classroomId || 'ALL';
+
+    const progNameRaw =
+      effProgId !== 'ALL'
+        ? availablePrograms.find((p) => p.id === effProgId)?.name || activeEx.programName || ''
+        : '';
+    const clsNameRaw =
+      effClsId !== 'ALL'
+        ? (schedule?.classrooms || []).find((c) => c.id === effClsId)?.name || activeEx.classroomName || ''
+        : '';
+
+    const effProgNorm = normalizeArabicText(progNameRaw);
+    const effClsNorm = normalizeArabicText(clsNameRaw);
+
+    spokeRegistrants.forEach((r) => {
+      const cleanName = String(r.name || '').trim();
+      const cleanId = String(r.id || '').trim();
+      if (!cleanName) return;
+
+      const statusNorm = normalizeArabicText(String(r.status || ''));
+      const isEnabled =
+        !statusNorm || statusNorm.includes('مفعل') || statusNorm === 'active' || statusNorm === 'enabled';
+      if (!isEnabled) return;
+
+      if (effProgId !== 'ALL') {
+        const regProg = String(r.programId || '').trim();
+        const regProgNorm = normalizeArabicText(regProg);
+        const matchesProg =
+          regProg === effProgId || (effProgNorm !== '' && regProgNorm === effProgNorm);
+        if (!matchesProg) return;
+      }
+
+      if (effClsId !== 'ALL') {
+        const regCls = String(r.classroomId || '').trim();
+        const regClsNorm = normalizeArabicText(regCls);
+        const matchesCls =
+          regCls === effClsId || (effClsNorm !== '' && regClsNorm === effClsNorm);
+        if (!matchesCls) return;
+      }
+
+      const key = `${normalizeArabicText(cleanName)}__${cleanId}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push({
+        id: cleanId,
+        name: cleanName,
+        sourceLabel: [r.programId, r.classroomId].filter(Boolean).join(' • ') || 'ID registrants',
+      });
+    });
+
+    return list;
+  }, [
+    rosterSource,
+    settingsStudents,
+    spokeRegistrants,
+    selectedProgramId,
+    selectedClassroomId,
+    activeEx.programId,
+    activeEx.programName,
+    activeEx.classroomId,
+    activeEx.classroomName,
+    availablePrograms,
+    schedule,
+  ]);
+
+  const connectedLookup = useMemo(() => {
+    const names = new Set<string>();
+    const sheets = new Set<string>();
+    (connectedStudents || []).forEach((stu) => {
+      const n1 = normalizeArabicText(String(stu.studentName || '').trim());
+      const n2 = normalizeArabicText(String(stu.username || '').trim());
+      const sh = String(stu.sheetNumber || '').trim();
+      if (n1) names.add(n1);
+      if (n2) names.add(n2);
+      if (sh) sheets.add(sh);
+    });
+    submissions.forEach((s) => {
+      const n = normalizeArabicText(String(s.studentName || '').trim());
+      const sh = String(s.sheetNumber || '').trim();
+      if (n) names.add(n);
+      if (sh) sheets.add(sh);
+    });
+    return { names, sheets };
+  }, [connectedStudents, submissions]);
+
+  const absentStudents = useMemo(() => {
+    return expectedRosterStudents.filter((stu) => {
+      const nm = normalizeArabicText(stu.name);
+      const id = String(stu.id || '').trim();
+      if (id && connectedLookup.sheets.has(id)) return false;
+      if (nm && connectedLookup.names.has(nm)) return false;
+      return true;
+    });
+  }, [expectedRosterStudents, connectedLookup]);
 
   const handleSendExercise = async () => {
     if (!selectedSubject || !selectedExercise) {
@@ -307,6 +495,102 @@ export default function LiveExerciseManagerPanel({
     }
   };
 
+  const buildSheetRecordFromRound = (opts?: {
+    roundSnapshot?: LiveExerciseActiveState;
+    submissionsList?: LiveExerciseSubmissionRecord[];
+    notSolvedList?: LiveConnectedStudent[];
+    absentList?: Array<{ id: string; name: string; sourceLabel?: string }>;
+    autoClosed?: boolean;
+  }): LiveExerciseSheetRecord => {
+    const exState = opts?.roundSnapshot || activeEx;
+    const subs = opts?.submissionsList || submissions;
+    const pendingList = opts?.notSolvedList ?? notSolvedStudents;
+    const absentList = opts?.absentList ?? absentStudents;
+
+    const avgPct =
+      subs.length > 0
+        ? Math.round(subs.reduce((acc, s) => acc + (s.percentage || 0), 0) / subs.length)
+        : 0;
+
+    const voluntarySolvedCount = subs.filter(
+      (s) => !String(s.formulaString || '').includes('لم يُجب قبل الإغلاق')
+    ).length;
+    const timedOutEntries = subs.filter((s) =>
+      String(s.formulaString || '').includes('لم يُجب قبل الإغلاق')
+    );
+
+    const studentsBreakdown = subs
+      .map((s) => `${s.studentName}${s.sheetNumber ? ` (${s.sheetNumber})` : ''}: ${s.percentage}%`)
+      .join(' | ');
+
+    const notSolvedSegments: string[] = [];
+    if (pendingList.length > 0) {
+      notSolvedSegments.push(
+        `لم يُجب: ${pendingList
+          .map((s) => `${s.studentName || s.username}${s.sheetNumber ? ` (${s.sheetNumber})` : ''}`)
+          .join(' ، ')}`
+      );
+    } else if (timedOutEntries.length > 0) {
+      notSolvedSegments.push(
+        `لم يُجب في الوقت: ${timedOutEntries
+          .map((s) => `${s.studentName}${s.sheetNumber ? ` (${s.sheetNumber})` : ''}`)
+          .join(' ، ')}`
+      );
+    }
+    if (absentList.length > 0) {
+      notSolvedSegments.push(
+        `غائب عن البث: ${absentList
+          .map((s) => `${s.name}${s.id ? ` (${s.id})` : ''}`)
+          .join(' ، ')}`
+      );
+    }
+    const notSolvedNames = notSolvedSegments.join(' || ');
+
+    const snapshotsLinks = subs
+      .filter((s) => s.snapshotUrl)
+      .map((s) => `${s.studentName}: ${s.snapshotUrl}`)
+      .join(' | ');
+
+    const notSolvedCount =
+      (pendingList.length > 0 ? pendingList.length : timedOutEntries.length) + absentList.length;
+
+    const rosterLabel =
+      rosterSource === 'settings' ? 'قائمة Settings' : 'قائمة ID registrants';
+
+    const summaryParts = [
+      `أجاب ${voluntarySolvedCount} من ${connectedStudents.length} متصل`,
+      `متوسط ${avgPct}%`,
+    ];
+    if (expectedRosterStudents.length > 0) {
+      summaryParts.push(`غائب ${absentList.length} من ${expectedRosterStudents.length}`);
+    }
+
+    const noteParts = [
+      exState.syncToSpoke2 ? 'متزامن مع answers 2' : 'النظام الحالي فقط',
+      rosterLabel,
+    ];
+    if (opts?.autoClosed) {
+      noteParts.push('حفظ تلقائي عند الإغلاق');
+    }
+
+    return {
+      timestamp: new Date().toLocaleString('ar-SA'),
+      roundId: exState.roundId,
+      programName: exState.programName || '',
+      classroomName: exState.classroomName || '',
+      subjectName: exState.subjectName || selectedSubject?.subjectName || '',
+      exerciseTitle: `ت${exState.exerciseNumber}: ${getMatchingQuestionPlainText(exState.questionText)}`,
+      totalConnected: connectedStudents.length,
+      totalSolved: subs.length,
+      notSolvedCount,
+      summaryText: summaryParts.join(' — '),
+      studentsBreakdown,
+      notSolvedNames,
+      snapshotsLinks,
+      notes: noteParts.join(' | '),
+    };
+  };
+
   const handleCloseExercise = async () => {
     if (isClosingExercise) return;
     setIsClosingExercise(true);
@@ -315,80 +599,107 @@ export default function LiveExerciseManagerPanel({
       const currentRoundId = roundSnapshot?.roundId;
       const totalPairs = Math.max(1, (roundSnapshot?.pairs || []).length);
       const pendingToGrade = [...notSolvedStudents];
+      const absentSnapshot = [...absentStudents];
 
       await closeLiveMatchingExercise();
 
+      const missedRecords: LiveExerciseSubmissionRecord[] = [];
       if (currentRoundId && pendingToGrade.length > 0) {
+        const formulaString = `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`;
+        pendingToGrade.forEach((stu) => {
+          const sName = String(stu.studentName || stu.username || '').trim();
+          const sSheet = String(stu.sheetNumber || '').trim();
+          if (!sName) return;
+          missedRecords.push({
+            id: `${currentRoundId}_${sSheet || normalizeArabicText(sName)}`,
+            roundId: currentRoundId,
+            studentKey: sSheet || normalizeArabicText(sName),
+            studentName: sName,
+            sheetNumber: sSheet,
+            subjectName: roundSnapshot.subjectName || '',
+            exerciseNumber: roundSnapshot.exerciseNumber || 1,
+            totalPairs,
+            correctCount: 0,
+            wrongCount: totalPairs,
+            percentage: 0,
+            formulaString,
+            spokeSynced: false,
+            submittedAt: Date.now(),
+          });
+        });
+
         await Promise.allSettled(
-          pendingToGrade.map((stu) => {
-            const sName = String(stu.studentName || stu.username || '').trim();
-            const sSheet = String(stu.sheetNumber || '').trim();
-            if (!sName) return Promise.resolve();
-            return submitLiveMatchingStudentResult({
-              roundId: currentRoundId,
-              studentName: sName,
-              sheetNumber: sSheet,
-              subjectName: roundSnapshot.subjectName || '',
-              exerciseNumber: roundSnapshot.exerciseNumber || 1,
-              totalPairs,
+          missedRecords.map((rec) =>
+            submitLiveMatchingStudentResult({
+              roundId: rec.roundId,
+              studentName: rec.studentName,
+              sheetNumber: rec.sheetNumber,
+              subjectName: rec.subjectName,
+              exerciseNumber: rec.exerciseNumber,
+              totalPairs: rec.totalPairs,
               correctCount: 0,
-              wrongCount: totalPairs,
+              wrongCount: rec.wrongCount,
               percentage: 0,
-              formulaString: `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`,
+              formulaString: rec.formulaString,
               spokeSynced: false,
-            });
-          })
+            })
+          )
         );
       }
 
-      notify(
-        pendingToGrade.length > 0
-          ? `تم إغلاق التمرين واحتساب خطأ (0%) لـ ${pendingToGrade.length} طالب لم يُجب في الوقت المحدد`
-          : 'تم إغلاق التمرين على شاشات الطلاب بنجاح',
-        'success'
-      );
+      // Merge current submissions + newly graded 0% entries without duplicates
+      const seenKeys = new Set<string>();
+      const mergedSubs: LiveExerciseSubmissionRecord[] = [];
+      [...submissions, ...missedRecords].forEach((s) => {
+        const key = s.sheetNumber?.trim()
+          ? `sh_${s.sheetNumber.trim()}`
+          : `nm_${normalizeArabicText(s.studentName)}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        mergedSubs.push(s);
+      });
+
+      // Auto-save row directly to Live-Exercises-Results immediately on Close
+      let autoSavedOk = false;
+      let autoSaveErr = '';
+      if (currentRoundId) {
+        const sheetRecord = buildSheetRecordFromRound({
+          roundSnapshot,
+          submissionsList: mergedSubs,
+          notSolvedList: [],
+          absentList: absentSnapshot,
+          autoClosed: true,
+        });
+        const saveRes = await saveLiveExerciseResultToSheetApi(sheetRecord);
+        if (saveRes.success) {
+          autoSavedOk = true;
+          autoSavedRoundsRef.current.add(currentRoundId);
+          loadSheetHistory();
+        } else {
+          autoSaveErr = saveRes.message || '';
+        }
+      }
+
+      if (autoSavedOk) {
+        notify(
+          pendingToGrade.length > 0
+            ? `تم إغلاق التمرين واحتساب (0%) لـ ${pendingToGrade.length} طالب، وحُفظت النتيجة تلقائياً في Live-Exercises-Results!`
+            : 'تم إغلاق التمرين وحفظ النتيجة تلقائياً في ورقة Live-Exercises-Results!',
+          'success'
+        );
+      } else {
+        notify(
+          pendingToGrade.length > 0
+            ? `تم إغلاق التمرين واحتساب خطأ (0%) لـ ${pendingToGrade.length} طالب${autoSaveErr ? ` (تنبيه الحفظ التلقائي: ${autoSaveErr})` : ''}`
+            : `تم إغلاق التمرين بنجاح${autoSaveErr ? ` (تنبيه الحفظ التلقائي: ${autoSaveErr})` : ''}`,
+          autoSaveErr ? 'error' : 'success'
+        );
+      }
     } catch (err: any) {
       notify(err?.message || 'تعذر إغلاق التمرين', 'error');
     } finally {
       setIsClosingExercise(false);
     }
-  };
-
-  const buildSheetRecordFromRound = (): LiveExerciseSheetRecord => {
-    const avgPct =
-      submissions.length > 0
-        ? Math.round(submissions.reduce((acc, s) => acc + (s.percentage || 0), 0) / submissions.length)
-        : 0;
-
-    const studentsBreakdown = submissions
-      .map((s) => `${s.studentName}${s.sheetNumber ? ` (${s.sheetNumber})` : ''}: ${s.percentage}%`)
-      .join(' | ');
-
-    const notSolvedNames = notSolvedStudents
-      .map((s) => `${s.studentName || s.username}${s.sheetNumber ? ` (${s.sheetNumber})` : ''}`)
-      .join(' ، ');
-
-    const snapshotsLinks = submissions
-      .filter((s) => s.snapshotUrl)
-      .map((s) => `${s.studentName}: ${s.snapshotUrl}`)
-      .join(' | ');
-
-    return {
-      timestamp: new Date().toLocaleString('ar-SA'),
-      roundId: activeEx.roundId,
-      programName: activeEx.programName || '',
-      classroomName: activeEx.classroomName || '',
-      subjectName: activeEx.subjectName || selectedSubject?.subjectName || '',
-      exerciseTitle: `ت${activeEx.exerciseNumber}: ${getMatchingQuestionPlainText(activeEx.questionText)}`,
-      totalConnected: connectedStudents.length,
-      totalSolved: submissions.length,
-      notSolvedCount: notSolvedStudents.length,
-      summaryText: `حل ${submissions.length} من ${connectedStudents.length} — متوسط الدرجات ${avgPct}%`,
-      studentsBreakdown,
-      notSolvedNames,
-      snapshotsLinks,
-      notes: activeEx.syncToSpoke2 ? 'متزامن مع answers 2' : 'النظام الحالي فقط',
-    };
   };
 
   const handleSaveToSheet = async () => {
@@ -397,6 +708,7 @@ export default function LiveExerciseManagerPanel({
       const rec = buildSheetRecordFromRound();
       const res = await saveLiveExerciseResultToSheetApi(rec);
       if (res.success) {
+        if (activeEx.roundId) autoSavedRoundsRef.current.add(activeEx.roundId);
         notify('تم حفظ تقرير التمرين ودرجات الطلاب في ورقة Live-Exercises-Results بنجاح!', 'success');
         loadSheetHistory();
       } else {
@@ -410,12 +722,24 @@ export default function LiveExerciseManagerPanel({
   const handleExitAndSave = async () => {
     setIsSavingSheet(true);
     try {
-      if (submissions.length > 0 || activeEx.status === 'active' || activeEx.status === 'closed') {
+      const alreadySaved = Boolean(activeEx.roundId && autoSavedRoundsRef.current.has(activeEx.roundId));
+      if (
+        !alreadySaved &&
+        (submissions.length > 0 || activeEx.status === 'active' || activeEx.status === 'closed')
+      ) {
         const rec = buildSheetRecordFromRound();
-        await saveLiveExerciseResultToSheetApi(rec).catch(() => {});
+        const res = await saveLiveExerciseResultToSheetApi(rec).catch(() => ({ success: false }));
+        if (res?.success && activeEx.roundId) {
+          autoSavedRoundsRef.current.add(activeEx.roundId);
+        }
       }
       await exitAndResetLiveExercise();
-      notify('تم حفظ النتيجة وتصفير جولة التمرين مع إشعار شكر للطلاب', 'success');
+      notify(
+        alreadySaved
+          ? 'تم إنهاء وتصفير الجولة بنجاح (النتيجة محفوظة مسبقاً في الشيت عند الإغلاق)'
+          : 'تم حفظ النتيجة وتصفير جولة التمرين مع إشعار شكر للطلاب',
+        'success'
+      );
     } catch (err: any) {
       notify(err?.message || 'حدث خطأ أثناء الإنهاء والتصفير', 'error');
     } finally {
@@ -608,6 +932,69 @@ export default function LiveExerciseManagerPanel({
                 <span>تهيئة ورقة Live-Exercises-Results</span>
               </button>
             </div>
+
+            {/* Dual Attendance / Roster Verification Source Selector */}
+            <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-black text-slate-300 flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 text-teal-400" />
+                  <span>نظام التحقق من الحاضر والغائب (مصدر قائمة الطلاب):</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={isLoadingRoster || isLoadingSpoke}
+                  onClick={() => {
+                    loadSpokeData();
+                    loadSettingsStudents();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingRoster || isLoadingSpoke ? 'animate-spin' : ''}`} />
+                  <span>تحديث القوائم</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateLiveExerciseRosterSource('spoke_registrants')}
+                  className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
+                    rosterSource === 'spoke_registrants'
+                      ? 'bg-teal-500/15 border-teal-500/50 text-teal-200'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs font-black">
+                    <span>1) طلاب spoke-2 (ID registrants)</span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-[10px] font-mono">
+                      {spokeRegistrants.length}
+                    </span>
+                  </div>
+                  <div className="text-[10px] opacity-80 mt-0.5">
+                    يتحقق تلقائياً من المسجلين المفعّلين حسب البرنامج والفصل المحدد
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updateLiveExerciseRosterSource('settings')}
+                  className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
+                    rosterSource === 'settings'
+                      ? 'bg-indigo-500/15 border-indigo-500/50 text-indigo-200'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs font-black">
+                    <span>2) طلاب النظام الحالي (ورقة Settings)</span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-[10px] font-mono">
+                      {settingsStudents.length}
+                    </span>
+                  </div>
+                  <div className="text-[10px] opacity-80 mt-0.5">
+                    يقارن المتصلين في البث بأسماء وأرقام الطلاب في ورقة Settings
+                  </div>
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -649,9 +1036,36 @@ export default function LiveExerciseManagerPanel({
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {/* 1. Program filter */}
-              <div className="space-y-1">
-                <label className="text-[11px] font-bold text-slate-400 block">1. البرنامج:</label>
+              {/* 1. Program search filter + Program select */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-bold text-slate-400 block">1. البرنامج:</label>
+                  {programFilterQuery.trim() && (
+                    <span className="text-[10px] font-bold text-teal-300">
+                      مطابق {filteredPrograms.length} من {availablePrograms.length}
+                    </span>
+                  )}
+                </div>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={programFilterQuery}
+                    onChange={(e) => setProgramFilterQuery(e.target.value)}
+                    placeholder="بحث/تصفية البرامج (مثل: بث)..."
+                    className="w-full bg-slate-900/90 border border-slate-700 rounded-xl pr-8 pl-7 py-1.5 text-[11px] font-bold text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-teal-500"
+                  />
+                  {programFilterQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setProgramFilterQuery('')}
+                      title="مسح التصفية"
+                      className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
                 <select
                   value={selectedProgramId}
                   onChange={(e) => {
@@ -660,8 +1074,12 @@ export default function LiveExerciseManagerPanel({
                   }}
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-teal-500"
                 >
-                  <option value="ALL">جميع البرامج ({availablePrograms.length})</option>
-                  {availablePrograms.map((p) => (
+                  <option value="ALL">
+                    {programFilterQuery.trim()
+                      ? `البرامج المطابقة (${filteredPrograms.length})`
+                      : `جميع البرامج (${availablePrograms.length})`}
+                  </option>
+                  {filteredPrograms.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
@@ -797,6 +1215,9 @@ export default function LiveExerciseManagerPanel({
             <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[11px]">
               متبقي {notSolvedStudents.length}
             </span>
+            <span className="px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-300 text-[11px]">
+              غائب {absentStudents.length}
+            </span>
           </div>
           {openResultsSection ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
         </button>
@@ -829,6 +1250,18 @@ export default function LiveExerciseManagerPanel({
                 >
                   <Clock className="w-3.5 h-3.5" />
                   <span>لم يحلوا بعد ({notSolvedStudents.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResultsTab('absent')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
+                    resultsTab === 'absent'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-slate-900 text-slate-300 border border-slate-700'
+                  }`}
+                >
+                  <UserX className="w-3.5 h-3.5" />
+                  <span>غائبون / لم يدخلوا البث ({absentStudents.length})</span>
                 </button>
                 {mode === 'admin' && (
                   <button
@@ -960,6 +1393,79 @@ export default function LiveExerciseManagerPanel({
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {/* Tab 3: Absent Students (Not Entered Live Broadcast vs Active Roster) */}
+            {resultsTab === 'absent' && (
+              <div className="space-y-2.5">
+                <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 font-bold text-slate-300">
+                    <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      المصدر:{' '}
+                      {rosterSource === 'settings'
+                        ? 'ورقة Settings'
+                        : 'spoke-2 (ID registrants)'}
+                    </span>
+                    <span>
+                      المسجلون: {expectedRosterStudents.length} | الحاضرون:{' '}
+                      {Math.max(0, expectedRosterStudents.length - absentStudents.length)} | الغائبون:{' '}
+                      <strong className="text-rose-300">{absentStudents.length}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoadingRoster || isLoadingSpoke}
+                    onClick={() => {
+                      if (rosterSource === 'settings') loadSettingsStudents();
+                      else loadSpokeData();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${isLoadingRoster || isLoadingSpoke ? 'animate-spin' : ''}`}
+                    />
+                    <span>تحديث القائمة</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
+                  {expectedRosterStudents.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">
+                      {rosterSource === 'spoke_registrants'
+                        ? 'لا يوجد طلاب مسجلون مفعّلون مطابقون للبرنامج والفصل المحدد في ورقة ID registrants.'
+                        : 'لا توجد أسماء طلاب محملة من ورقة Settings بعد.'}
+                    </div>
+                  ) : absentStudents.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-emerald-300 bg-emerald-500/10 rounded-xl border border-emerald-500/30 font-bold">
+                      جميع الطلاب المسجلين في القائمة ({expectedRosterStudents.length}) حاضرون في البث حالياً!
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {absentStudents.map((stu, i) => (
+                        <div
+                          key={`${stu.id}_${stu.name}_${i}`}
+                          className="p-2.5 rounded-xl bg-slate-900 border border-rose-500/20 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 font-bold text-slate-200 truncate">
+                              <UserX className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                              <span className="truncate">{stu.name}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate pr-5">
+                              {stu.sourceLabel}
+                            </div>
+                          </div>
+                          {stu.id && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
+                              #{stu.id}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 

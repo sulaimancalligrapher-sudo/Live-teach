@@ -3251,6 +3251,7 @@ export const SPOKE2_DEFAULT_FIREBASE_WEBHOOK =
 
 export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
   spokeWebhookUrl: SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
+  rosterSource: 'spoke_registrants',
   activeExercise: {
     roundId: 'ex_initial',
     exerciseType: 'matching',
@@ -3298,6 +3299,7 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       typeof data?.spokeWebhookUrl === 'string' && data.spokeWebhookUrl.trim().startsWith('http')
         ? data.spokeWebhookUrl.trim()
         : SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
+    rosterSource: data?.rosterSource === 'settings' ? 'settings' : 'spoke_registrants',
     activeExercise: {
       roundId: String(rawEx.roundId || 'ex_initial'),
       exerciseType: 'matching',
@@ -3394,6 +3396,19 @@ export async function updateLiveExerciseWebhookUrl(
   return { success: true };
 }
 
+export async function updateLiveExerciseRosterSource(
+  rosterSource: 'spoke_registrants' | 'settings'
+): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    rosterSource,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+  return { success: true };
+}
+
 export async function updateLiveExerciseOptions(
   partial: Partial<
     Pick<
@@ -3479,6 +3494,7 @@ export async function startLiveMatchingExercise(params: {
 
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
+    rosterSource: existing.rosterSource || 'spoke_registrants',
     activeExercise: nextExercise,
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),

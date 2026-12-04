@@ -79,6 +79,7 @@
       "collection": "live_sessions",
       "fields": {
         "spokeWebhookUrl": { "type": "string" },
+        "rosterSource": { "type": "string", "nullable": true },
         "activeExercise": { "type": "object" },
         "updatedAt": { "type": "number" }
       }

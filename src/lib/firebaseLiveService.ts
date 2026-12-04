@@ -36,7 +36,11 @@ import {
   ActivePollState,
   VotingConfigState,
   VoteParticipantRecord,
-  VoteSubmissionRecord
+  VoteSubmissionRecord,
+  LiveExerciseActiveState,
+  LiveExerciseConfigState,
+  LiveExerciseSubmissionRecord,
+  SpokeMatchingPair
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -45,6 +49,8 @@ const ADMIN_ACCESS_DOC_REF = doc(db, 'live_sessions', 'admin_access');
 const VOTING_DOC_REF = doc(db, 'live_sessions', 'voting');
 const VOTING_PARTICIPANTS_COL = collection(db, 'live_sessions', 'voting', 'participants');
 const VOTING_VOTES_COL = collection(db, 'live_sessions', 'voting', 'votes');
+const LIVE_EXERCISE_DOC_REF = doc(db, 'live_sessions', 'live_exercise');
+const LIVE_EXERCISE_SUBMISSIONS_COL = collection(db, 'live_sessions', 'live_exercise', 'submissions');
 
 export const defaultLiveStreamConfig: LiveStreamConfig = {
   isActive: false,
@@ -3235,6 +3241,337 @@ export async function submitVoteExtraDetails(
 
   return { success: true };
 }
+
+// ==========================================
+// --- LIVE SPOKE-2 EXERCISE ENGINE (isolated doc: live_sessions/live_exercise) ---
+// ==========================================
+
+export const SPOKE2_DEFAULT_FIREBASE_WEBHOOK =
+  'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec';
+
+export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
+  spokeWebhookUrl: SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
+  activeExercise: {
+    roundId: 'ex_initial',
+    exerciseType: 'matching',
+    status: 'idle',
+    programId: '',
+    programName: '',
+    classroomId: '',
+    classroomName: '',
+    subjectName: '',
+    exerciseNumber: 1,
+    questionText: '',
+    pairs: [],
+    lockOnMistake: false,
+    showMistakeFeedback: true,
+    allowSmartReassign: true,
+    showResultsToStudents: true,
+    captureSnapshot: true,
+    syncToSpoke2: false,
+    startedAt: null,
+    closedAt: null,
+    exitedAt: null,
+  },
+  updatedAt: 0,
+};
+
+function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
+  const rawEx = data?.activeExercise || {};
+  const validStatus =
+    rawEx.status === 'active' ||
+    rawEx.status === 'closed' ||
+    rawEx.status === 'exited'
+      ? rawEx.status
+      : 'idle';
+
+  const cleanPairs: SpokeMatchingPair[] = Array.isArray(rawEx.pairs)
+    ? rawEx.pairs.map((p: any, idx: number) => ({
+        id: String(p?.id || `pair_${idx + 1}`),
+        rightText: String(p?.rightText || ''),
+        leftText: String(p?.leftText || ''),
+      })).filter((p: SpokeMatchingPair) => p.rightText.trim() !== '' || p.leftText.trim() !== '')
+    : [];
+
+  return {
+    spokeWebhookUrl:
+      typeof data?.spokeWebhookUrl === 'string' && data.spokeWebhookUrl.trim().startsWith('http')
+        ? data.spokeWebhookUrl.trim()
+        : SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
+    activeExercise: {
+      roundId: String(rawEx.roundId || 'ex_initial'),
+      exerciseType: 'matching',
+      status: validStatus,
+      programId: String(rawEx.programId || ''),
+      programName: String(rawEx.programName || ''),
+      classroomId: String(rawEx.classroomId || ''),
+      classroomName: String(rawEx.classroomName || ''),
+      subjectName: String(rawEx.subjectName || ''),
+      exerciseNumber: Number(rawEx.exerciseNumber || 1),
+      questionText: String(rawEx.questionText || ''),
+      pairs: cleanPairs,
+      lockOnMistake: Boolean(rawEx.lockOnMistake),
+      showMistakeFeedback: rawEx.showMistakeFeedback !== false,
+      allowSmartReassign: rawEx.allowSmartReassign !== false,
+      showResultsToStudents: rawEx.showResultsToStudents !== false,
+      captureSnapshot: rawEx.captureSnapshot !== false,
+      syncToSpoke2: Boolean(rawEx.syncToSpoke2),
+      startedAt: typeof rawEx.startedAt === 'number' ? rawEx.startedAt : null,
+      closedAt: typeof rawEx.closedAt === 'number' ? rawEx.closedAt : null,
+      exitedAt: typeof rawEx.exitedAt === 'number' ? rawEx.exitedAt : null,
+    },
+    updatedAt: typeof data?.updatedAt === 'number' ? data.updatedAt : 0,
+  };
+}
+
+export function subscribeToLiveExerciseConfig(
+  onUpdate: (state: LiveExerciseConfigState) => void
+): () => void {
+  return onSnapshot(
+    LIVE_EXERCISE_DOC_REF,
+    (snap) => {
+      if (snap.exists()) {
+        onUpdate(sanitizeLiveExerciseState(snap.data()));
+      } else {
+        onUpdate({ ...defaultLiveExerciseConfigState });
+      }
+    },
+    (err) => {
+      console.warn('Live exercise config snapshot warning:', err);
+    }
+  );
+}
+
+export async function getLiveExerciseConfig(): Promise<LiveExerciseConfigState> {
+  try {
+    const snap = await getDoc(LIVE_EXERCISE_DOC_REF);
+    if (snap.exists()) {
+      return sanitizeLiveExerciseState(snap.data());
+    }
+    return { ...defaultLiveExerciseConfigState };
+  } catch {
+    return { ...defaultLiveExerciseConfigState };
+  }
+}
+
+export function subscribeToLiveExerciseSubmissions(
+  roundId: string,
+  onUpdate: (submissions: LiveExerciseSubmissionRecord[]) => void
+): () => void {
+  if (!roundId) {
+    onUpdate([]);
+    return () => {};
+  }
+  const q = query(LIVE_EXERCISE_SUBMISSIONS_COL, where('roundId', '==', roundId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: LiveExerciseSubmissionRecord[] = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as any),
+        }))
+        .sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Live exercise submissions listener warning:', err);
+    }
+  );
+}
+
+export async function updateLiveExerciseWebhookUrl(
+  spokeWebhookUrl: string
+): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  const cleanUrl = String(spokeWebhookUrl || '').trim() || SPOKE2_DEFAULT_FIREBASE_WEBHOOK;
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    spokeWebhookUrl: cleanUrl,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+  return { success: true };
+}
+
+export async function updateLiveExerciseOptions(
+  partial: Partial<
+    Pick<
+      LiveExerciseActiveState,
+      | 'showResultsToStudents'
+      | 'captureSnapshot'
+      | 'syncToSpoke2'
+      | 'lockOnMistake'
+      | 'showMistakeFeedback'
+      | 'allowSmartReassign'
+    >
+  >
+): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    activeExercise: {
+      ...existing.activeExercise,
+      ...partial,
+    },
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+  return { success: true };
+}
+
+export async function startLiveMatchingExercise(params: {
+  spokeWebhookUrl?: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  subjectName: string;
+  exerciseNumber: number;
+  questionText: string;
+  pairs: SpokeMatchingPair[];
+  lockOnMistake?: boolean;
+  showMistakeFeedback?: boolean;
+  allowSmartReassign?: boolean;
+  showResultsToStudents?: boolean;
+  captureSnapshot?: boolean;
+  syncToSpoke2?: boolean;
+}): Promise<{ success: boolean; roundId: string }> {
+  const existing = await getLiveExerciseConfig();
+  const roundId = `ex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanPairs: SpokeMatchingPair[] = (params.pairs || []).map((p, idx) => ({
+    id: String(p.id || `pair_${idx + 1}`),
+    rightText: String(p.rightText || ''),
+    leftText: String(p.leftText || ''),
+  }));
+
+  const nextExercise: LiveExerciseActiveState = {
+    roundId,
+    exerciseType: 'matching',
+    status: 'active',
+    programId: String(params.programId || ''),
+    programName: String(params.programName || ''),
+    classroomId: String(params.classroomId || ''),
+    classroomName: String(params.classroomName || ''),
+    subjectName: String(params.subjectName || ''),
+    exerciseNumber: Number(params.exerciseNumber || 1),
+    questionText: String(params.questionText || ''),
+    pairs: cleanPairs,
+    lockOnMistake: Boolean(params.lockOnMistake),
+    showMistakeFeedback: params.showMistakeFeedback !== false,
+    allowSmartReassign: params.allowSmartReassign !== false,
+    showResultsToStudents:
+      params.showResultsToStudents !== undefined
+        ? params.showResultsToStudents
+        : existing.activeExercise.showResultsToStudents,
+    captureSnapshot:
+      params.captureSnapshot !== undefined
+        ? params.captureSnapshot
+        : existing.activeExercise.captureSnapshot,
+    syncToSpoke2:
+      params.syncToSpoke2 !== undefined
+        ? params.syncToSpoke2
+        : existing.activeExercise.syncToSpoke2,
+    startedAt: Date.now(),
+    closedAt: null,
+    exitedAt: null,
+  };
+
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
+    activeExercise: nextExercise,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+
+  return { success: true, roundId };
+}
+
+export async function closeLiveMatchingExercise(): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    activeExercise: {
+      ...existing.activeExercise,
+      status: 'closed',
+      closedAt: Date.now(),
+    },
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+  return { success: true };
+}
+
+export async function exitAndResetLiveExercise(): Promise<{ success: boolean; roundId: string }> {
+  const existing = await getLiveExerciseConfig();
+  const nextRoundId = `ex_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const now = Date.now();
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    activeExercise: {
+      ...existing.activeExercise,
+      roundId: nextRoundId,
+      status: 'exited',
+      closedAt: now,
+      exitedAt: now,
+    },
+    updatedAt: now,
+    serverUpdatedAt: serverTimestamp(),
+  });
+  return { success: true, roundId: nextRoundId };
+}
+
+export async function submitLiveMatchingStudentResult(payload: {
+  roundId: string;
+  studentName: string;
+  sheetNumber?: string;
+  subjectName: string;
+  exerciseNumber: number;
+  totalPairs: number;
+  correctCount: number;
+  wrongCount: number;
+  percentage: number;
+  formulaString: string;
+  snapshotUrl?: string;
+  snapshotPreview?: string;
+  spokeSynced?: boolean;
+}): Promise<{ success: boolean }> {
+  if (!payload.roundId || !payload.studentName) return { success: false };
+  const cleanName = String(payload.studentName || '').trim();
+  const cleanSheet = String(payload.sheetNumber || '').trim();
+  const studentKey = cleanSheet
+    ? `${normalizeArabicText(cleanName)}_${cleanSheet}`
+    : normalizeArabicText(cleanName);
+  const docId = `${payload.roundId}_${studentKey}`.replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, '_');
+  const docRef = doc(db, 'live_sessions', 'live_exercise', 'submissions', docId);
+
+  const recordToSave: Record<string, any> = {
+    roundId: payload.roundId,
+    studentKey,
+    studentName: cleanName,
+    sheetNumber: cleanSheet,
+    subjectName: String(payload.subjectName || ''),
+    exerciseNumber: Number(payload.exerciseNumber || 1),
+    totalPairs: Number(payload.totalPairs || 0),
+    correctCount: Number(payload.correctCount || 0),
+    wrongCount: Number(payload.wrongCount || 0),
+    percentage: Number(payload.percentage || 0),
+    formulaString: String(payload.formulaString || ''),
+    spokeSynced: Boolean(payload.spokeSynced),
+    submittedAt: Date.now(),
+  };
+
+  if (payload.snapshotUrl) {
+    recordToSave.snapshotUrl = payload.snapshotUrl;
+  }
+  if (payload.snapshotPreview) {
+    recordToSave.snapshotPreview = payload.snapshotPreview;
+  }
+
+  await setDoc(docRef, recordToSave, { merge: true });
+  return { success: true };
+}
+
 
 
 

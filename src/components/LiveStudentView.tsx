@@ -11,7 +11,8 @@ import {
 import { Html5Qrcode } from 'html5-qrcode';
 import { 
   LiveSessionState, LiveQuestionItem, evaluateLiveAnswer, LiveStudentMessage, getQuizStudentKey,
-  HeaderConfig, VotingConfigState, VoteOption, VoteSubmissionRecord, VoteExtraGroup, VoteExtraItem
+  HeaderConfig, VotingConfigState, VoteOption, VoteSubmissionRecord, VoteExtraGroup, VoteExtraItem,
+  LiveExerciseConfigState, LiveExerciseSubmissionRecord, normalizeArabicText
 } from '../types';
 import { 
   getLiveSessionState, joinLiveSession, pingLiveSession, leaveLiveSession, submitLiveAnswer, 
@@ -19,10 +20,16 @@ import {
   joinQuizLobby, verifyStudentInSettings, fetchHeaderConfig,
   subscribeToVotingConfig, subscribeToVotingRoundActivity, registerVoteParticipant, submitVoteChoice, submitVoteExtraDetails, getStudentVoterId, defaultVotingConfigState
 } from '../api';
+import {
+  defaultLiveExerciseConfigState,
+  subscribeToLiveExerciseConfig,
+  subscribeToLiveExerciseSubmissions,
+} from '../lib/firebaseLiveService';
 import { computeVoteAnalytics, isExtraDetailsComplete } from '../lib/voteAnalytics';
 import { getLocalizedVoteText } from '../lib/voteTranslations';
 import VoteChartRenderer from './VoteChartRenderer';
 import VoterExtraDetailsBox from './VoterExtraDetailsBox';
+import LiveMatchingStudentCard from './LiveMatchingStudentCard';
 import LiveChatModal from './LiveChatModal';
 import StudentQuizView from './StudentQuizView';
 import { NativePdfViewer } from './NativePdfViewer';
@@ -172,6 +179,13 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
   const [isSavingVoteExtra, setIsSavingVoteExtra] = useState(false);
   const [dismissedExitRoundId, setDismissedExitRoundId] = useState<string>('');
 
+  // Live Spoke-2 Matching Exercise state (completely independent from video stream)
+  const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState>(
+    defaultLiveExerciseConfigState
+  );
+  const [myLiveExerciseSubmission, setMyLiveExerciseSubmission] =
+    useState<LiveExerciseSubmissionRecord | null>(null);
+
   // Student local PDF viewing preferences (default 'contain' so horizontal slides fit completely without clipping)
   const [studentPdfFitMode, setStudentPdfFitMode] = useState<'contain' | 'width'>('contain');
   const [studentPdfZoom, setStudentPdfZoom] = useState<number>(1.0);
@@ -206,6 +220,32 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     });
     return () => unsub();
   }, []);
+
+  // Subscribe to real-time Live Exercise config & own submission
+  useEffect(() => {
+    const unsub = subscribeToLiveExerciseConfig((state) => {
+      setLiveExerciseConfig(state);
+    });
+    return () => unsub();
+  }, []);
+
+  const activeLiveExerciseRoundId = liveExerciseConfig.activeExercise?.roundId || '';
+  useEffect(() => {
+    if (!isJoined || !isPinVerified || !activeLiveExerciseRoundId) {
+      setMyLiveExerciseSubmission(null);
+      return;
+    }
+    const cleanSheet = sheetNumber.trim();
+    const cleanName = normalizeArabicText(username.trim());
+    const unsub = subscribeToLiveExerciseSubmissions(activeLiveExerciseRoundId, (list) => {
+      const mine = list.find((s) => {
+        if (cleanSheet && s.sheetNumber) return s.sheetNumber.trim() === cleanSheet;
+        return normalizeArabicText(s.studentName || '') === cleanName;
+      });
+      setMyLiveExerciseSubmission(mine || null);
+    });
+    return () => unsub();
+  }, [isJoined, isPinVerified, activeLiveExerciseRoundId, username, sheetNumber]);
 
   // Register joined student in active poll round & listen for own vote / live poll results
   const activePollRoundId = votingState.activePoll?.roundId || '';
@@ -1993,6 +2033,15 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
             </motion.div>
           );
         })()}
+
+        {/* LIVE SPOKE-2 EXERCISE #1: MATCHING CARD (Independent from Live Video Stream) */}
+        <LiveMatchingStudentCard
+          activeExercise={liveExerciseConfig.activeExercise}
+          spokeWebhookUrl={liveExerciseConfig.spokeWebhookUrl}
+          studentName={username}
+          sheetNumber={sheetNumber}
+          existingSubmission={myLiveExerciseSubmission}
+        />
 
         {/* Step 1: Floating Challenge Invitation Banner for students in "شرح مباشر" */}
         <AnimatePresence>

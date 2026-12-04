@@ -5,7 +5,8 @@ import {
   LiveQuestionItem, LiveLessonRow, LiveAnswerRecord, LiveSessionState, LiveStudentAnswerSubmission,
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
-  ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord, normalizeArabicText
+  ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, LiveExerciseSheetRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -14,7 +15,7 @@ import {
 
 // الرابط الافتراضي المعتمد حالياً — عند استخراج رابط جديد، غيّر هذا السطر فقط
 export const DEFAULT_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbwy4haxaRGtV07NbmjOKSH80E9V_WT59-ybjCl4Wbz6D_Ahs0aqJU0lMpvoCM6RJV7IVQ/exec';
+  'https://script.google.com/macros/s/AKfycbzCwoZRtJsqA-_tsPsbuGWlbVCq753F1HmNAV3bqepSkXAqOk4wN3PlzHTPHgoF3uqjEw/exec';
 
 // قائمة الروابط القديمة لاستبدالها تلقائياً إذا كانت مخزنة مسبقاً في ذاكرة متصفح المستخدم
 const LEGACY_WEB_APP_URL_IDS = [
@@ -3510,5 +3511,286 @@ export async function fetchVoteResultsFromSheet(): Promise<{
     return { success: false, data: [], message: err?.message };
   }
 }
+
+// ==========================================
+// --- EXTERNAL SPOKE-2 EXERCISES & LIVE-EXERCISES-RESULTS ---
+// ==========================================
+
+export const SPOKE2_DEFAULT_WEBHOOK_URL =
+  'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec';
+
+const SPOKE2_WEBHOOK_STORAGE_KEY = 'spoke2WebhookUrlOverride';
+
+export function getSpokeWebhookUrl(overrideUrl?: string): string {
+  if (overrideUrl && overrideUrl.trim().startsWith('http')) {
+    return overrideUrl.trim();
+  }
+  try {
+    const saved = localStorage.getItem(SPOKE2_WEBHOOK_STORAGE_KEY);
+    if (saved && saved.trim().startsWith('http')) {
+      return saved.trim();
+    }
+  } catch {}
+  return SPOKE2_DEFAULT_WEBHOOK_URL;
+}
+
+export function setSpokeWebhookUrlLocal(url: string) {
+  try {
+    const clean = url.trim();
+    if (clean) {
+      localStorage.setItem(SPOKE2_WEBHOOK_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(SPOKE2_WEBHOOK_STORAGE_KEY);
+    }
+  } catch {}
+}
+
+async function fetchSpokeGetJson(webhookUrl: string, action: string): Promise<any> {
+  const baseUrl = getSpokeWebhookUrl(webhookUrl);
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const targetUrl = `${baseUrl}${sep}action=${encodeURIComponent(action)}&_t=${Date.now()}`;
+
+  try {
+    const proxyRes = await fetch(`/api/spoke-proxy?url=${encodeURIComponent(targetUrl)}`);
+    if (proxyRes.ok) {
+      const json = await proxyRes.json().catch(() => null);
+      if (json) return json;
+    }
+  } catch {}
+
+  const directRes = await fetch(targetUrl, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  return directRes.json();
+}
+
+async function fetchSpokePostJson(webhookUrl: string, payload: any): Promise<any> {
+  const baseUrl = getSpokeWebhookUrl(webhookUrl);
+  try {
+    const proxyRes = await fetch('/api/spoke-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: baseUrl, payload }),
+    });
+    if (proxyRes.ok) {
+      const json = await proxyRes.json().catch(() => null);
+      if (json) return json;
+    }
+  } catch {}
+
+  const directRes = await fetch(baseUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload),
+    redirect: 'follow',
+  });
+  return directRes.json().catch(() => ({ success: directRes.ok }));
+}
+
+export async function fetchSpokeScheduleApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  schedule: SpokeScheduleData | null;
+  error?: string;
+}> {
+  try {
+    const json = await fetchSpokeGetJson(webhookUrl || '', 'get_course_schedule');
+    if (json && json.success) {
+      return {
+        success: true,
+        schedule: {
+          programs: Array.isArray(json.programs)
+            ? json.programs
+            : Array.isArray(json.settings?.programs)
+            ? json.settings.programs
+            : [],
+          classrooms: Array.isArray(json.classrooms)
+            ? json.classrooms
+            : Array.isArray(json.settings?.classrooms)
+            ? json.settings.classrooms
+            : [],
+          groups: Array.isArray(json.groups) ? json.groups : [],
+          days: Array.isArray(json.days) ? json.days : [],
+        },
+      };
+    }
+    return {
+      success: false,
+      schedule: null,
+      error: json?.error || json?.message || 'تعذر قراءة جدول البرامج والفصول من spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      schedule: null,
+      error: err?.message || 'خطأ في الاتصال بسكربت spoke-2',
+    };
+  }
+}
+
+export async function fetchSpokeMatchingApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  subjects: SpokeMatchingSubject[];
+  error?: string;
+}> {
+  try {
+    const res = await fetchSpokeGetJson(webhookUrl || '', 'get_matching');
+    if (res && res.success && Array.isArray(res.subjects)) {
+      const subjects: SpokeMatchingSubject[] = res.subjects.map((s: any, sIdx: number) => ({
+        id: String(s.id || `subj_${sIdx + 1}`),
+        subjectName: String(s.subjectName || s.subject || `الموضوع ${sIdx + 1}`).trim(),
+        exercises: Array.isArray(s.exercises)
+          ? s.exercises.map((ex: any, eIdx: number): SpokeMatchingExercise => ({
+              id: String(ex.id || `ex_${eIdx + 1}`),
+              exerciseNumber: Number(ex.exerciseNumber || eIdx + 1),
+              questionText: String(ex.questionText || `صل الكلمات المناسبة ${eIdx + 1}`),
+              pairs: Array.isArray(ex.pairs)
+                ? ex.pairs.map((p: any, pIdx: number) => ({
+                    id: String(p.id || `pair_${pIdx + 1}`),
+                    rightText: String(p.rightText || ''),
+                    leftText: String(p.leftText || ''),
+                  }))
+                : [],
+              inputMode: ex.inputMode === 'voice_only' ? 'voice_only' : 'both',
+              durationSeconds: typeof ex.durationSeconds === 'number' ? ex.durationSeconds : 4,
+              lockOnMistake: Boolean(ex.lockOnMistake),
+              showMistakeFeedback: ex.showMistakeFeedback !== false,
+              allowSmartReassign: Boolean(ex.allowSmartReassign),
+              allowRetry: ex.allowRetry !== false,
+              maxRetries: typeof ex.maxRetries === 'number' ? ex.maxRetries : undefined,
+            }))
+          : [],
+      }));
+      return { success: true, subjects };
+    }
+    return {
+      success: false,
+      subjects: [],
+      error: res?.error || res?.message || 'لم يتم العثور على تمارين الوصل في spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      subjects: [],
+      error: err?.message || 'تعذر جلب تمارين الوصل من spoke-2',
+    };
+  }
+}
+
+export async function submitSpokeMatchingAnswerApi(
+  webhookUrl: string,
+  payload: {
+    studentId: string;
+    studentName: string;
+    subjectName: string;
+    exerciseNumber: number;
+    formulaString: string;
+    percentage: number;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanId = String(payload.studentId || '').trim();
+    if (!cleanId) {
+      return { success: false, error: 'رقم الطالب في الشيت مطلوب للمزامنة مع answers 2' };
+    }
+    const timestamp = new Date().toISOString();
+    const completionStatus = `مكتمل عبر البث المباشر - النسبة: ${payload.percentage}%`;
+    const postPayload = {
+      action: 'submit_matching_answer',
+      sheetName: 'answers 2',
+      studentId: cleanId,
+      studentName: payload.studentName,
+      subjectName: payload.subjectName,
+      lessonSubject: payload.subjectName,
+      exerciseNumber: payload.exerciseNumber,
+      exerciseIndex: payload.exerciseNumber,
+      resultFormula: payload.formulaString,
+      summaryString: payload.formulaString,
+      completionStatus,
+      percentage: payload.percentage,
+      timestamp,
+    };
+    const res = await fetchSpokePostJson(webhookUrl, postPayload);
+    return {
+      success: Boolean(res?.success !== false),
+      error: res?.error || res?.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر إرسال النتيجة لورقة answers 2 في spoke-2',
+    };
+  }
+}
+
+export async function setupLiveExercisesSheetApi(): Promise<{
+  success: boolean;
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    let res = await fetchGas({ action: 'setupLiveExercisesSheet' }, 'GET');
+    if (!res || res.success !== true) {
+      res = await fetchGas({ action: 'setupLiveExercisesSheet' }, 'POST', { action: 'setupLiveExercisesSheet' });
+    }
+    if (res && res.success === true) return res;
+    return {
+      success: false,
+      message:
+        res?.message && res.message !== 'الإجراء المطلوب غير معروف'
+          ? res.message
+          : 'كود Apps Script المنشور حالياً لا يحتوي ورقة Live-Exercises-Results. حدّث الكود من الإعدادات ⚙️.',
+    };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'تعذر الاتصال بخادم Google Apps Script' };
+  }
+}
+
+export async function saveLiveExerciseResultToSheetApi(record: LiveExerciseSheetRecord): Promise<{
+  success: boolean;
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    const res = await fetchGas({ action: 'saveLiveExerciseResult' }, 'POST', {
+      action: 'saveLiveExerciseResult',
+      record,
+    });
+    if (res && res.success === true) return res;
+    return {
+      success: false,
+      message:
+        res?.message && res.message !== 'الإجراء المطلوب غير معروف'
+          ? res.message
+          : 'كود Apps Script المنشور يحتاج تحديثاً لحفظ نتائج التمارين في ورقة Live-Exercises-Results.',
+    };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'تعذر حفظ نتيجة التمرين في الشيت' };
+  }
+}
+
+export async function fetchLiveExerciseResultsFromSheet(): Promise<{
+  success: boolean;
+  data: LiveExerciseSheetRecord[];
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, data: [], message: 'لم يتم تكوين رابط Google Sheets' };
+  }
+  try {
+    const res = await fetchGas({ action: 'getLiveExerciseResults' }, 'GET');
+    if (res && res.success && Array.isArray(res.data)) {
+      return { success: true, data: res.data };
+    }
+    return { success: false, data: [], message: res?.message };
+  } catch (err: any) {
+    return { success: false, data: [], message: err?.message };
+  }
+}
+
 
 

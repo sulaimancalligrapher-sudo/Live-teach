@@ -9,9 +9,9 @@ import {
   X, Clock, CheckCircle2, Check,
   BookOpen, Video, Captions, MessageSquare, ExternalLink,
   LogOut, KeyRound, Eye, EyeOff, Loader2, User, Hash, AlertCircle,
-  Facebook, Instagram, Youtube, Vote
+  Facebook, Instagram, Youtube, Vote, Link2
 } from 'lucide-react';
-import { HeaderConfig, LiveLessonRow, LiveSessionState, AdminSheetUser, AdminAccessConfig, VotingConfigState } from './types';
+import { HeaderConfig, LiveLessonRow, LiveSessionState, AdminSheetUser, AdminAccessConfig, VotingConfigState, LiveExerciseConfigState } from './types';
 import { 
   fetchHeaderConfig, 
   formatDriveImageUrl,
@@ -52,6 +52,8 @@ import LiveCameraManager from './components/LiveCameraManager';
 import LiveChatModal from './components/LiveChatModal';
 import VotingManagerPanel from './components/VotingManagerPanel';
 import GuestVoteView from './components/GuestVoteView';
+import LiveExerciseManagerPanel from './components/LiveExerciseManagerPanel';
+import { subscribeToLiveExerciseConfig } from './lib/firebaseLiveService';
 import { useLanguage } from './translations';
 
 export default function App() {
@@ -136,10 +138,11 @@ export default function App() {
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
   // Master Quick-Control Bar & Stackable Open Cards (ordered by opening)
-  type QuickPanelId = 'screen' | 'start' | 'login' | 'video-questions' | 'live-direct' | 'quiz' | 'pdf' | 'camera' | 'translation' | 'voting' | 'chat';
+  type QuickPanelId = 'screen' | 'start' | 'login' | 'video-questions' | 'live-direct' | 'quiz' | 'pdf' | 'camera' | 'translation' | 'voting' | 'exercises' | 'chat';
   const [openPanels, setOpenPanels] = useState<QuickPanelId[]>([]);
   const [loginFilterView, setLoginFilterView] = useState<'live' | 'unanswered' | 'answers'>('live');
   const [votingConfig, setVotingConfig] = useState<VotingConfigState | null>(null);
+  const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState | null>(null);
 
   // Unread student chat notifications (highlights Chat button & shows top alert banner)
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -215,6 +218,9 @@ export default function App() {
     });
     const unsubVoting = subscribeToVotingConfig((vCfg) => {
       setVotingConfig(vCfg);
+    });
+    const unsubLiveEx = subscribeToLiveExerciseConfig((exCfg) => {
+      setLiveExerciseConfig(exCfg);
     });
     // Quietly sync ورقة أدمن from Google Sheet on load so Sheet edits apply immediately
     fetchAdminUsersFromSheet().catch(() => {});
@@ -1171,6 +1177,15 @@ export default function App() {
               ) : undefined,
             },
             {
+              id: 'exercises',
+              label: 'تمارين',
+              renderIcon: (isOpen) => <Link2 className={`w-4 h-4 ${isOpen ? 'text-white' : 'text-teal-500'}`} />,
+              activeClass: 'bg-teal-600 text-white border-teal-500 shadow-md shadow-teal-600/20',
+              badge: liveExerciseConfig?.activeExercise?.status === 'active' ? (
+                <span className="w-2 h-2 rounded-full bg-teal-300 animate-ping" />
+              ) : undefined,
+            },
+            {
               id: 'chat',
               label: 'المحادثة',
               renderIcon: (isOpen) => (
@@ -1896,6 +1911,41 @@ export default function App() {
                           mode="quick"
                           connectedStudents={connectedList}
                           onOpenBigScreen={() => navigateToPage('display')}
+                        />
+                      </div>
+                    </section>
+                  );
+                }
+
+                if (panelId === 'exercises') {
+                  return (
+                    <section
+                      key="exercises"
+                      className="rounded-2xl bg-slate-900 border border-slate-800 shadow-lg overflow-hidden text-slate-100"
+                    >
+                      <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-teal-500/15 text-teal-400 flex items-center justify-center shrink-0">
+                            <Link2 className="w-4 h-4" />
+                          </div>
+                          <span className="text-sm sm:text-base font-black text-white">
+                            تمارين مباشرة (spoke-2) — تمرين الوصل والمطابقة
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => closeQuickPanel('exercises')}
+                          title="إغلاق"
+                          className="p-1.5 rounded-xl bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-4">
+                        <LiveExerciseManagerPanel
+                          mode="quick"
+                          connectedStudents={connectedList}
                         />
                       </div>
                     </section>

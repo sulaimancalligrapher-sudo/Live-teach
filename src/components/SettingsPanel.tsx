@@ -584,6 +584,12 @@ function doPost(e) {
       response = getVoteResults();
     } else if (action === 'saveVoteResult') {
       response = saveVoteResult(payload.record || payload);
+    } else if (action === 'setupLiveExercisesSheet') {
+      response = setupLiveExercisesSheet();
+    } else if (action === 'getLiveExerciseResults') {
+      response = getLiveExerciseResults();
+    } else if (action === 'saveLiveExerciseResult') {
+      response = saveLiveExerciseResult(payload.record || payload);
     } else if (action === 'translateBatch') {
       response = translateBatchGas(payload.items || []);
     } else if (action === 'translateLiveCaption') {
@@ -4761,6 +4767,126 @@ function getVoteResults() {
         summaryText: String(r[6] || ''),
         votersBreakdown: String(r[7] || ''),
         notes: String(r[8] || '')
+      });
+    }
+    return { success: true, data: list };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+// ==========================================
+// --- دوال ورقة نتائج التمارين المباشرة (Live-Exercises-Results) ---
+// ==========================================
+
+function findLiveExercisesSheet() {
+  var ss = getSpreadsheet();
+  return ss.getSheetByName('Live-Exercises-Results') || ss.getSheetByName('Live_Exercises_Results');
+}
+
+function getOrCreateLiveExercisesSheet() {
+  var ss = getSpreadsheet();
+  var sheet = findLiveExercisesSheet();
+  var createdNow = false;
+  if (!sheet) {
+    sheet = ss.insertSheet('Live-Exercises-Results');
+    createdNow = true;
+  }
+  var headers = [
+    'التاريخ والوقت',
+    'رقم الجولة',
+    'البرنامج',
+    'الفصل',
+    'الموضوع',
+    'عنوان التمرين',
+    'إجمالي الحضور',
+    'عدد الذين حلوا',
+    'لم يحلوا',
+    'ملخص النتائج',
+    'تفاصيل درجات الطلاب',
+    'أسماء الذين لم يحلوا',
+    'روابط صور الحلول',
+    'ملاحظات'
+  ];
+  var firstRowEmpty = sheet.getLastRow() === 0 || !String(sheet.getRange(1, 1).getValue() || '').trim();
+  if (createdNow || firstRowEmpty) {
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#ccfbf1');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function setupLiveExercisesSheet() {
+  try {
+    getOrCreateLiveExercisesSheet();
+    return {
+      success: true,
+      message: 'تم إنشاء وتهيئة ورقة (Live-Exercises-Results) بنجاح!'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function saveLiveExerciseResult(record) {
+  try {
+    var sheet = getOrCreateLiveExercisesSheet();
+    var r = record || {};
+    var ts = r.timestamp || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd HH:mm:ss');
+    var row = [
+      ts,
+      String(r.roundId || ''),
+      String(r.programName || ''),
+      String(r.classroomName || ''),
+      String(r.subjectName || ''),
+      String(r.exerciseTitle || ''),
+      Number(r.totalConnected || 0),
+      Number(r.totalSolved || 0),
+      Number(r.notSolvedCount || 0),
+      String(r.summaryText || ''),
+      String(r.studentsBreakdown || ''),
+      String(r.notSolvedNames || ''),
+      String(r.snapshotsLinks || ''),
+      String(r.notes || '')
+    ];
+    sheet.appendRow(row);
+    return {
+      success: true,
+      message: 'تم حفظ نتائج التمرين في ورقة (Live-Exercises-Results) بنجاح!'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function getLiveExerciseResults() {
+  try {
+    var sheet = findLiveExercisesSheet();
+    if (!sheet) return { success: true, data: [], sheetMissing: true };
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return { success: true, data: [] };
+    var values = sheet.getRange(2, 1, lastRow - 1, Math.max(14, sheet.getLastColumn())).getValues();
+    var list = [];
+    for (var i = values.length - 1; i >= 0; i--) {
+      var r = values[i];
+      if (!String(r[4] || '').trim() && !String(r[1] || '').trim()) continue;
+      list.push({
+        rowIndex: i + 2,
+        timestamp: String(r[0] || ''),
+        roundId: String(r[1] || ''),
+        programName: String(r[2] || ''),
+        classroomName: String(r[3] || ''),
+        subjectName: String(r[4] || ''),
+        exerciseTitle: String(r[5] || ''),
+        totalConnected: Number(r[6] || 0),
+        totalSolved: Number(r[7] || 0),
+        notSolvedCount: Number(r[8] || 0),
+        summaryText: String(r[9] || ''),
+        studentsBreakdown: String(r[10] || ''),
+        notSolvedNames: String(r[11] || ''),
+        snapshotsLinks: String(r[12] || ''),
+        notes: String(r[13] || '')
       });
     }
     return { success: true, data: list };

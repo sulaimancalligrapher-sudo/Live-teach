@@ -5,9 +5,9 @@ import {
   ExternalLink, Copy, CheckCircle2, ShieldCheck, 
   Sparkles, KeyRound, Globe, Users, ArrowUpRight, 
   FileSpreadsheet, Play, QrCode, Sliders, Palette, Square,
-  Video, Radio, MessageSquare, Bell, Camera, Captions, Lock, Vote
+  Video, Radio, MessageSquare, Bell, Camera, Captions, Lock, Vote, Link2
 } from 'lucide-react';
-import { LiveLessonRow, HeaderConfig } from '../types';
+import { LiveLessonRow, HeaderConfig, LiveConnectedStudent } from '../types';
 import LiveClassManager from './LiveClassManager';
 import LiveDirectManager from './LiveDirectManager';
 import LiveCameraManager from './LiveCameraManager';
@@ -16,6 +16,7 @@ import SettingsPanel from './SettingsPanel';
 import ScriptPrompterPanel from './ScriptPrompterPanel';
 import AdminAccessManagerPanel from './AdminAccessManagerPanel';
 import VotingManagerPanel from './VotingManagerPanel';
+import LiveExerciseManagerPanel from './LiveExerciseManagerPanel';
 import { 
   getLiveSessionState, 
   updateLivePin, 
@@ -43,7 +44,7 @@ interface AdminPanelProps {
   onOpenLiveDirectDisplay?: () => void;
   onOpenQuizArenaDisplay?: () => void;
   onOpenSmartDisplay?: () => void;
-  initialTab?: 'live' | 'live-direct' | 'quiz-challenge' | 'camera' | 'script-prompter' | 'voting' | 'broadcast' | 'translations' | 'sheets-design';
+  initialTab?: 'live' | 'live-direct' | 'quiz-challenge' | 'camera' | 'script-prompter' | 'voting' | 'exercises' | 'broadcast' | 'translations' | 'sheets-design';
 }
 
 export default function AdminPanel({ 
@@ -56,7 +57,7 @@ export default function AdminPanel({
   onOpenSmartDisplay,
   initialTab = 'live'
 }: AdminPanelProps) {
-  const [activeTab, setActiveTab] = useState<'live' | 'live-direct' | 'quiz-challenge' | 'camera' | 'script-prompter' | 'voting' | 'broadcast' | 'translations' | 'sheets-design'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'live' | 'live-direct' | 'quiz-challenge' | 'camera' | 'script-prompter' | 'voting' | 'exercises' | 'broadcast' | 'translations' | 'sheets-design'>(initialTab);
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
   const [currentPin, setCurrentPin] = useState<string>('1234');
   const [isUpdatingPin, setIsUpdatingPin] = useState(false);
@@ -69,6 +70,7 @@ export default function AdminPanel({
   const [settingUpAdminSheet, setSettingUpAdminSheet] = useState(false);
   const [settingUpVotesSheet, setSettingUpVotesSheet] = useState(false);
   const [isStreamActive, setIsStreamActive] = useState(false);
+  const [connectedStudents, setConnectedStudents] = useState<LiveConnectedStudent[]>([]);
 
   const [allLiveLessons, setAllLiveLessons] = useState<LiveLessonRow[]>([]);
 
@@ -83,6 +85,7 @@ export default function AdminPanel({
   useEffect(() => {
     getLiveSessionState().then(st => {
       if (st && st.sessionPin) setCurrentPin(st.sessionPin);
+      if (st && Array.isArray(st.connectedStudents)) setConnectedStudents(st.connectedStudents);
     }).catch(() => {});
 
     fetchHeaderConfig().then(cfg => {
@@ -95,6 +98,7 @@ export default function AdminPanel({
 
     const unsub = subscribeToLiveSession((state) => {
       setIsStreamActive(Boolean(state.streamState?.isActive));
+      setConnectedStudents(Array.isArray(state.connectedStudents) ? state.connectedStudents : []);
       const msgs = state.messages || [];
       if (lastKnownMessagesCountRef.current === 0) {
         lastKnownMessagesCountRef.current = msgs.length;
@@ -444,6 +448,19 @@ export default function AdminPanel({
             <span>تصويت</span>
           </button>
 
+          {/* Tab 4c: Live Spoke-2 Exercises */}
+          <button
+            onClick={() => setActiveTab('exercises')}
+            className={`px-4 sm:px-5 py-2.5 sm:py-3 rounded-2xl font-black text-xs sm:text-sm flex items-center gap-2.5 shrink-0 transition-all cursor-pointer whitespace-nowrap shadow-sm ${
+              activeTab === 'exercises'
+                ? 'bg-amber-500 text-slate-950 shadow-amber-500/20 scale-[1.02]'
+                : 'bg-slate-850 text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700/60'
+            }`}
+          >
+            <Link2 className={`w-4 h-4 ${activeTab === 'exercises' ? 'text-slate-950' : 'text-teal-400'}`} />
+            <span>تمارين</span>
+          </button>
+
           {/* Tab 5: Broadcast & Displays */}
           <button
             onClick={() => setActiveTab('broadcast')}
@@ -535,6 +552,17 @@ export default function AdminPanel({
                 mode="admin"
                 onNotice={(text, type) => setNotice({ text, type })}
                 onOpenBigScreen={onOpenSmartDisplay}
+              />
+            </div>
+          )}
+
+          {/* TAB: LIVE SPOKE-2 EXERCISES */}
+          {activeTab === 'exercises' && (
+            <div className="py-2 max-w-5xl mx-auto">
+              <LiveExerciseManagerPanel
+                mode="admin"
+                connectedStudents={connectedStudents}
+                onNotice={(text, type) => setNotice({ text, type })}
               />
             </div>
           )}

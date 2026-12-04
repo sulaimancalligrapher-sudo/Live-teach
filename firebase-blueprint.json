@@ -74,6 +74,33 @@
         "extraCompleted": { "type": "boolean", "nullable": true },
         "votedAt": { "type": "number" }
       }
+    },
+    "LiveExerciseConfig": {
+      "collection": "live_sessions",
+      "fields": {
+        "spokeWebhookUrl": { "type": "string" },
+        "activeExercise": { "type": "object" },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "LiveExerciseSubmission": {
+      "collection": "live_sessions/live_exercise/submissions",
+      "fields": {
+        "roundId": { "type": "string" },
+        "studentKey": { "type": "string" },
+        "studentName": { "type": "string" },
+        "sheetNumber": { "type": "string" },
+        "subjectName": { "type": "string" },
+        "exerciseNumber": { "type": "number" },
+        "totalPairs": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "wrongCount": { "type": "number" },
+        "percentage": { "type": "number" },
+        "formulaString": { "type": "string" },
+        "snapshotUrl": { "type": "string", "nullable": true },
+        "spokeSynced": { "type": "boolean", "nullable": true },
+        "submittedAt": { "type": "number" }
+      }
     }
   }
 }

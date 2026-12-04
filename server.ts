@@ -646,6 +646,86 @@ async function startServer() {
     res.json({ success: true, state: currentLiveSession });
   });
 
+  // ==========================================
+  // --- EXTERNAL SPOKE-2 APPS SCRIPT PROXY ---
+  // ==========================================
+  const isAllowedSpokeUrl = (raw: string): boolean => {
+    try {
+      const parsed = new URL(raw);
+      return (
+        parsed.protocol === 'https:' &&
+        (parsed.hostname === 'script.google.com' || parsed.hostname.endsWith('.googleusercontent.com'))
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  app.get("/api/spoke-proxy", async (req, res) => {
+    const targetUrl = String(req.query.url || '').trim();
+    if (!targetUrl || !isAllowedSpokeUrl(targetUrl)) {
+      return res.status(400).json({ success: false, error: 'رابط سكربت spoke-2 غير صالح' });
+    }
+    try {
+      const response = await fetch(targetUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; aistudio-build/1.0)',
+        },
+        redirect: 'follow',
+      });
+      const text = await response.text();
+      try {
+        const json = JSON.parse(text);
+        return res.status(response.status).json(json);
+      } catch {
+        return res.status(response.status).json({
+          success: false,
+          error: 'الاستجابة من سكربت spoke-2 ليست JSON صالحاً',
+          rawSnippet: text.slice(0, 200),
+        });
+      }
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err?.message || 'تعذر الاتصال بسكربت spoke-2',
+      });
+    }
+  });
+
+  app.post("/api/spoke-proxy", async (req, res) => {
+    const { url, payload } = req.body || {};
+    const targetUrl = String(url || '').trim();
+    if (!targetUrl || !isAllowedSpokeUrl(targetUrl)) {
+      return res.status(400).json({ success: false, error: 'رابط سكربت spoke-2 غير صالح' });
+    }
+    try {
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; aistudio-build/1.0)',
+        },
+        body: JSON.stringify(payload || {}),
+        redirect: 'follow',
+      });
+      const text = await response.text();
+      try {
+        const json = JSON.parse(text);
+        return res.status(response.status).json(json);
+      } catch {
+        return res.json({ success: response.ok, rawSnippet: text.slice(0, 200) });
+      }
+    } catch (err: any) {
+      return res.status(502).json({
+        success: false,
+        error: err?.message || 'تعذر إرسال البيانات إلى سكربت spoke-2',
+      });
+    }
+  });
+
   // Google Drive Streaming Proxy Route with Auto Virus Warning Bypass
   app.get("/api/proxy-drive", async (req, res) => {
     const driveId = req.query.id as string;

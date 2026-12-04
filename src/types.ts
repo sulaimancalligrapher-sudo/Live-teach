@@ -809,3 +809,156 @@ export interface VoteSheetRecord {
   votersBreakdown?: string;
   notes?: string;
 }
+
+// ==========================================
+// --- LIVE SPOKE-2 EXERCISES (تمرين 1: الوصل والمطابقة) ---
+// ==========================================
+
+export interface SpokeScheduleLessonRef {
+  key: string;
+  exerciseType: 'pronunciation' | 'matching' | 'dictation' | 'writing' | 'catch' | 'video';
+  topicName: string;
+  lessonId?: string;
+}
+
+export interface SpokeProgramRef {
+  id: string;
+  name: string;
+  nameTh?: string;
+  nameEn?: string;
+  isDefault?: boolean;
+}
+
+export interface SpokeClassroomRef {
+  id: string;
+  programId: string;
+  name: string;
+  nameTh?: string;
+  nameEn?: string;
+  isDefault?: boolean;
+}
+
+export interface SpokeCourseGroupRef {
+  id: string;
+  name: string;
+  programId?: string;
+  lessons: SpokeScheduleLessonRef[];
+}
+
+export interface SpokeScheduleDayRef {
+  id: string;
+  date: string;
+  groupIds?: string[];
+  groupId?: string;
+  programId?: string;
+  classroomId?: string;
+}
+
+export interface SpokeScheduleData {
+  programs: SpokeProgramRef[];
+  classrooms: SpokeClassroomRef[];
+  groups: SpokeCourseGroupRef[];
+  days: SpokeScheduleDayRef[];
+}
+
+export interface SpokeMatchingPair {
+  id: string;
+  rightText: string;
+  leftText: string;
+}
+
+export interface SpokeMatchingExercise {
+  id: string;
+  exerciseNumber: number;
+  questionText: string;
+  pairs: SpokeMatchingPair[];
+  inputMode?: 'voice_only' | 'both';
+  durationSeconds?: number;
+  lockOnMistake?: boolean;
+  showMistakeFeedback?: boolean;
+  allowSmartReassign?: boolean;
+  allowRetry?: boolean;
+  maxRetries?: number;
+}
+
+export interface SpokeMatchingSubject {
+  id: string;
+  subjectName: string;
+  exercises: SpokeMatchingExercise[];
+}
+
+export interface LiveExerciseConnectionAttempt {
+  rightId: string;
+  leftId: string;
+  isCorrect: boolean;
+  rightText: string;
+  leftText: string;
+  correctLeftText: string;
+}
+
+export interface LiveExerciseActiveState {
+  roundId: string;
+  exerciseType: 'matching';
+  status: 'idle' | 'active' | 'closed' | 'exited';
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  subjectName: string;
+  exerciseNumber: number;
+  questionText: string;
+  pairs: SpokeMatchingPair[];
+  lockOnMistake: boolean;
+  showMistakeFeedback: boolean;
+  allowSmartReassign: boolean;
+  showResultsToStudents: boolean;
+  captureSnapshot: boolean;
+  syncToSpoke2: boolean;
+  startedAt: number | null;
+  closedAt: number | null;
+  exitedAt?: number | null;
+}
+
+export interface LiveExerciseConfigState {
+  spokeWebhookUrl: string;
+  activeExercise: LiveExerciseActiveState;
+  updatedAt?: number;
+}
+
+export interface LiveExerciseSubmissionRecord {
+  id: string;
+  roundId: string;
+  studentKey: string;
+  studentName: string;
+  sheetNumber: string;
+  subjectName: string;
+  exerciseNumber: number;
+  totalPairs: number;
+  correctCount: number;
+  wrongCount: number;
+  percentage: number;
+  formulaString: string;
+  snapshotUrl?: string;
+  snapshotPreview?: string;
+  spokeSynced?: boolean;
+  submittedAt: number;
+}
+
+export interface LiveExerciseSheetRecord {
+  rowIndex?: number;
+  timestamp: string;
+  roundId: string;
+  programName?: string;
+  classroomName?: string;
+  subjectName: string;
+  exerciseTitle: string;
+  totalConnected: number;
+  totalSolved: number;
+  notSolvedCount: number;
+  summaryText: string;
+  studentsBreakdown?: string;
+  notSolvedNames?: string;
+  snapshotsLinks?: string;
+  notes?: string;
+}
+

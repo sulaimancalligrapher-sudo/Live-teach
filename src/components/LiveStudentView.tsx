@@ -177,7 +177,13 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
   const [voteExtraCompletedLocal, setVoteExtraCompletedLocal] = useState(false);
   const [showVoteExtraPrompt, setShowVoteExtraPrompt] = useState(false);
   const [isSavingVoteExtra, setIsSavingVoteExtra] = useState(false);
-  const [dismissedExitRoundId, setDismissedExitRoundId] = useState<string>('');
+  const [dismissedExitRoundId, setDismissedExitRoundId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('liveVoteDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
 
   // Live Spoke-2 Matching Exercise state (completely independent from video stream)
   const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState>(
@@ -283,6 +289,35 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     }
   }, [activePollStatus, votingState.activePoll?.showResultsToVoters]);
 
+  // Auto-dismiss active voting exit banner after 10s & ignore stale exits from previous sessions
+  useEffect(() => {
+    const poll = votingState.activePoll;
+    if (!poll || poll.status !== 'exited' || !poll.roundId) return;
+
+    const exitedAt = poll.exitedAt || 0;
+    const isFreshAfterJoin =
+      exitedAt > 0 &&
+      Date.now() - exitedAt <= 60_000 &&
+      (!joinTimeRef.current || exitedAt >= joinTimeRef.current - 3000);
+
+    if (!isFreshAfterJoin) {
+      setDismissedExitRoundId(poll.roundId);
+      try {
+        localStorage.setItem('liveVoteDismissedExitRoundId', poll.roundId);
+      } catch {}
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      setDismissedExitRoundId(poll.roundId);
+      try {
+        localStorage.setItem('liveVoteDismissedExitRoundId', poll.roundId);
+      } catch {}
+    }, 10_000);
+
+    return () => clearTimeout(timer);
+  }, [votingState.activePoll?.status, votingState.activePoll?.roundId, votingState.activePoll?.exitedAt]);
+
   useEffect(() => {
     if (!isJoined || !isPinVerified || !activePollRoundId || activePollStatus !== 'active') return;
     setIsVoteCardMinimized(false);
@@ -358,7 +393,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
           setStudentPin('');
           setScanSuccessMsg(null);
           setScannerError(null);
-          setJoinError('قام المعلم بتحديث رمز الحضور في الفصل. يرجى إدخال رمز الحضور (Attendance PIN) الجديد المعروض على الشاشة.');
+          setJoinError(
+            t(
+              'student_pin_changed_error',
+              'قام المعلم بتحديث رمز الحضور في الفصل. يرجى إدخال رمز الحضور (Attendance PIN) الجديد المعروض على الشاشة.'
+            )
+          );
           sessionStorage.removeItem('liveStudentPin');
           localStorage.removeItem('liveStudentPin');
           return;
@@ -587,7 +627,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     await stopScanner();
 
     if (!parsed || (!parsed.username && !parsed.sheetNumber && !parsed.pin)) {
-      setScannerError('رمز QR لا يحتوي على بيانات طالب أو رمز حضور صالح.');
+      setScannerError(t('student_qr_invalid', 'رمز QR لا يحتوي على بيانات طالب أو رمز حضور صالح.'));
       return;
     }
 
@@ -600,12 +640,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     if (parsed.username) {
       updatedUser = parsed.username;
       setUsername(parsed.username);
-      msgs.push(`الاسم: ${parsed.username}`);
+      msgs.push(`${t('student_qr_name_prefix', 'الاسم:')} ${parsed.username}`);
     }
     if (parsed.sheetNumber) {
       updatedSheet = parsed.sheetNumber;
       setSheetNumber(parsed.sheetNumber);
-      msgs.push(`رقم المشترك: ${parsed.sheetNumber}`);
+      msgs.push(`${t('student_qr_sheet_prefix', 'رقم المشترك:')} ${parsed.sheetNumber}`);
     }
     if (parsed.username) {
       try {
@@ -621,10 +661,10 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     if (parsed.pin) {
       updatedPin = parsed.pin;
       setStudentPin(parsed.pin);
-      msgs.push(`رمز الحضور (PIN): ${parsed.pin}`);
+      msgs.push(`${t('student_qr_pin_prefix', 'رمز الحضور (PIN):')} ${parsed.pin}`);
     }
 
-    setScanSuccessMsg(`✅ تم مسح الكود بنجاح: ${msgs.join(' • ')}`);
+    setScanSuccessMsg(`${t('student_qr_scan_success', '✅ تم مسح الكود بنجاح:')} ${msgs.join(' • ')}`);
     setJoinError(null);
 
     // Auto-dismiss after 6s to avoid stuck message on session end or rescanning
@@ -677,7 +717,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       }
     } catch (err: any) {
       console.error('File scan error:', err);
-      setScannerError('لم يتم العثور على رمز QR واضح في الصورة المختارة. يرجى تجربة صورة أوضح.');
+      setScannerError(t('student_qr_file_error', 'لم يتم العثور على رمز QR واضح في الصورة المختارة. يرجى تجربة صورة أوضح.'));
     }
   };
 
@@ -757,7 +797,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
         }
       } catch (err: any) {
         console.error('Camera QR start error:', err);
-        setScannerError('تعذر تشغيل الكاميرا. يرجى التأكد من السماح بصلاحية الكاميرا في إعدادات المتصفح.');
+        setScannerError(t('student_qr_camera_error', 'تعذر تشغيل الكاميرا. يرجى التأكد من السماح بصلاحية الكاميرا في إعدادات المتصفح.'));
       }
     }, 250);
   };
@@ -966,7 +1006,10 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
         setIsJoined(false);
         setIsPinVerified(false);
         setConnected(false);
-        setJoinError(res?.error || 'رمز الدخول غير صحيح! يرجى إدخال الرمز المعروض على شاشة الفصل.');
+        setJoinError(
+          res?.error ||
+            t('student_pin_incorrect_error', 'رمز الدخول غير صحيح! يرجى إدخال الرمز المعروض على شاشة الفصل.')
+        );
         if (res?.pinVerified === false) {
           sessionStorage.removeItem('liveStudentPin');
           localStorage.removeItem('liveStudentPin');
@@ -976,7 +1019,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       setIsJoined(false);
       setIsPinVerified(false);
       setConnected(false);
-      setJoinError(err?.message || 'تعذر الاتصال بالجلسة');
+      setJoinError(err?.message || t('student_connection_error', 'تعذر الاتصال بالجلسة'));
       sessionStorage.removeItem('liveStudentPin');
       localStorage.removeItem('liveStudentPin');
     }
@@ -1121,11 +1164,14 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
               <span className="text-amber-400 font-bold">{username || t('gratitude_hero_fallback', 'بطل')}</span>
             </p>
             <p className="text-xs text-emerald-300/90 font-medium leading-relaxed">
-              اللهم ارزقه علماً نافعاً وعملاً صالحاً وبارك له في وقته وجهده 🤲
+              {t('student_gratitude_dua', 'اللهم ارزقه علماً نافعاً وعملاً صالحاً وبارك له في وقته وجهده 🤲')}
             </p>
           </div>
 
-          <div className="p-4 bg-slate-950/70 border border-slate-800 rounded-2xl text-xs text-slate-300 leading-relaxed text-right space-y-2" dir="rtl">
+          <div
+            className="p-4 bg-slate-950/70 border border-slate-800 rounded-2xl text-xs text-slate-300 leading-relaxed text-start space-y-2"
+            dir={language === 'ar' ? 'rtl' : 'ltr'}
+          >
             <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{t('gratitude_ended_badge', 'تم إنهاء الحصة المباشرة وتوثيق مشاركتكم بنجاح')}</span>
@@ -1156,10 +1202,11 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
   }
 
   // 1. Join Screen (if not logged in or PIN not verified)
+  const uiDir = language === 'ar' ? 'rtl' : 'ltr';
   if (!isJoined || !isPinVerified) {
     if (!isHeaderLoaded) {
       return (
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4">
+        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4" dir={uiDir}>
           <motion.div
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
@@ -1169,8 +1216,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
               <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
             </div>
             <div>
-              <h3 className="text-base font-black text-slate-100">جاري تجهيز بوابة الطالب...</h3>
-              <p className="text-xs text-slate-400 mt-1">يتم الآن مزامنة بيانات الحصة والشعار الرسمي</p>
+              <h3 className="text-base font-black text-slate-100">
+                {t('student_portal_preparing', 'جاري تجهيز بوابة الطالب...')}
+              </h3>
+              <p className="text-xs text-slate-400 mt-1">
+                {t('student_portal_syncing', 'يتم الآن مزامنة بيانات الحصة والشعار الرسمي')}
+              </p>
             </div>
             <div className="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
               <motion.div 
@@ -1186,7 +1237,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     }
 
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4">
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4" dir={uiDir}>
         <motion.div 
           initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
@@ -1204,7 +1255,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 className="px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5 text-rose-400" />
-                <span>خروج الطالب</span>
+                <span>{t('student_logout_btn', 'خروج الطالب')}</span>
               </button>
             ) : (
               <div />
@@ -1230,20 +1281,20 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                   {t('login_title', 'تسجيل دخول الطالب 👤')}
                 </h2>
                 <p className="text-xs text-slate-400 mt-2 leading-relaxed font-semibold">
-                  أدخل اسمك ورقم الشيت لحفظ بياناتك على هذا الجهاز قبل إدخال رمز الحصة.
+                  {t('student_step1_desc', 'أدخل اسمك ورقم الشيت لحفظ بياناتك على هذا الجهاز قبل إدخال رمز الحصة.')}
                 </p>
               </>
             ) : (
               <div className="p-4 rounded-2xl bg-gradient-to-br from-emerald-500/15 via-indigo-500/10 to-slate-950 border border-emerald-500/35 text-center space-y-2 shadow-inner">
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[11px] font-black border border-emerald-500/30">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>تم حفظ بياناتك بنجاح</span>
+                  <span>{t('student_identity_saved_badge', 'تم حفظ بياناتك بنجاح')}</span>
                 </div>
                 <h2 className="text-lg sm:text-xl font-black text-white">
-                  أهلاً بك يا <span className="text-amber-300">{username}</span>
+                  {t('student_welcome_name', 'أهلاً بك يا')} <span className="text-amber-300">{username}</span>
                 </h2>
                 <p className="text-xs text-emerald-200/90 leading-relaxed font-semibold">
-                  اللهم علمنا ما ينفعنا وانفعنا بما علمتنا وزدنا علماً نافعاً 🤲
+                  {t('student_dua_note', 'اللهم علمنا ما ينفعنا وانفعنا بما علمتنا وزدنا علماً نافعاً 🤲')}
                 </p>
               </div>
             )}
@@ -1258,7 +1309,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
             <Camera className="w-4 h-4 text-indigo-400" />
             <span>
               {isStudentIdentitySaved
-                ? 'مسح رمز الحضور QR بالكاميرا 📷'
+                ? t('student_scan_pin_qr', 'مسح رمز الحضور QR بالكاميرا 📷')
                 : t('live_student_scan_qr', 'مسح رمز QR بالكاميرا (بطاقة الطالب أو رمز الحضور) 📷')}
             </span>
           </button>
@@ -1274,7 +1325,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 type="button"
                 onClick={() => setScanSuccessMsg(null)}
                 className="p-1 hover:bg-emerald-500/20 rounded-lg text-emerald-400 hover:text-emerald-200 transition-colors shrink-0 cursor-pointer"
-                title="إغلاق التنبيه"
+                title={t('close', 'إغلاق التنبيه')}
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -1295,9 +1346,9 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder={t('student_name_placeholder', 'أدخل اسمك الكريم...')}
-                    className="w-full px-4 py-3.5 bg-slate-950 border border-slate-800 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 text-slate-100 rounded-2xl outline-none text-sm font-bold pr-11"
+                    className={`w-full px-4 py-3.5 bg-slate-950 border border-slate-800 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 text-slate-100 rounded-2xl outline-none text-sm font-bold ${language === 'ar' ? 'pr-11' : 'pl-11'}`}
                   />
-                  <User className="absolute right-3.5 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                  <User className={`absolute ${language === 'ar' ? 'right-3.5' : 'left-3.5'} top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500`} />
                 </div>
               </div>
 
@@ -1311,9 +1362,9 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     value={sheetNumber}
                     onChange={(e) => setSheetNumber(e.target.value)}
                     placeholder="12, A1..."
-                    className="w-full px-4 py-3.5 bg-slate-950 border border-slate-800 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 text-slate-100 rounded-2xl outline-none text-sm font-mono pr-11"
+                    className={`w-full px-4 py-3.5 bg-slate-950 border border-slate-800 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 text-slate-100 rounded-2xl outline-none text-sm font-mono ${language === 'ar' ? 'pr-11' : 'pl-11'}`}
                   />
-                  <Hash className="absolute right-3.5 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+                  <Hash className={`absolute ${language === 'ar' ? 'right-3.5' : 'left-3.5'} top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500`} />
                 </div>
               </div>
 
@@ -1337,7 +1388,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 ) : (
                   <>
                     <CheckCircle2 className="w-5 h-5" />
-                    <span>تسجيل الدخول / متابعة</span>
+                    <span>{t('student_login_continue_btn', 'تسجيل الدخول / متابعة')}</span>
                   </>
                 )}
               </button>
@@ -1347,8 +1398,8 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
             <form onSubmit={(e) => { e.preventDefault(); handleJoin(username, sheetNumber, studentPin); }} className="space-y-4">
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-bold text-amber-300" dir="ltr">
-                    Attendance PIN:
+                  <label className="block text-xs font-bold text-amber-300">
+                    {t('student_pin_label', 'رمز الحضور (PIN):')}
                   </label>
                   <span className="text-[10px] text-amber-400/80 font-bold bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
                     PIN
@@ -1363,12 +1414,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     value={studentPin}
                     onChange={(e) => setStudentPin(e.target.value.replace(/\D/g, ''))}
                     placeholder="••••"
-                    className="w-full px-4 py-4 bg-slate-950 border-2 border-amber-500/40 focus:border-amber-400 focus:ring-1 focus:ring-amber-400 text-amber-300 placeholder:text-slate-600 rounded-2xl outline-none text-lg font-black font-mono tracking-widest text-center pr-11"
+                    className={`w-full px-4 py-4 bg-slate-950 border-2 border-amber-500/40 focus:border-amber-400 focus:ring-1 focus:ring-amber-400 text-amber-300 placeholder:text-slate-600 rounded-2xl outline-none text-lg font-black font-mono tracking-widest text-center ${language === 'ar' ? 'pr-11' : 'pl-11'}`}
                   />
-                  <KeyRound className="absolute right-3.5 top-1/2 -translate-y-1/2 w-5 h-5 text-amber-400" />
+                  <KeyRound className={`absolute ${language === 'ar' ? 'right-3.5' : 'left-3.5'} top-1/2 -translate-y-1/2 w-5 h-5 text-amber-400`} />
                 </div>
                 <p className="text-[11px] text-slate-400 mt-2 leading-relaxed text-center font-semibold">
-                  أدخل رمز الحضور (Attendance PIN) الظاهر على شاشة المعلم للدخول إلى الحصة الحالية.
+                  {t('student_pin_hint', 'أدخل رمز الحضور (Attendance PIN) الظاهر على شاشة المعلم للدخول إلى الحصة الحالية.')}
                 </p>
               </div>
 
@@ -1387,12 +1438,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 {isVerifyingRoster ? (
                   <>
                     <Loader2 className="w-5 h-5 animate-spin" />
-                    <span>{t('verifying_student_badge', 'جاري التحقق والدخول للحصة...')}</span>
+                    <span>{t('student_verifying_enter_btn', 'جاري التحقق والدخول للحصة...')}</span>
                   </>
                 ) : (
                   <>
                     <Sparkles className="w-5 h-5" />
-                    <span>دخول الحصة 🚀</span>
+                    <span>{t('student_enter_class_btn', 'دخول الحصة 🚀')}</span>
                   </>
                 )}
               </button>
@@ -1484,7 +1535,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 </div>
 
                 <p className="text-center text-xs text-slate-400 font-semibold leading-relaxed">
-                  وجه الكاميرا نحو <b>رمز QR المعروض على الشاشة</b> لقراءة رمز الدخول (PIN)، أو نحو <b>بطاقة المشترك</b> لقراءة الاسم ورقم المشترك.
+                  {t('student_qr_modal_hint', 'وجه الكاميرا نحو رمز QR المعروض على الشاشة لقراءة رمز الدخول (PIN)، أو نحو بطاقة المشترك لقراءة الاسم ورقم المشترك.')}
                 </p>
 
                 {scannerError && (
@@ -1498,7 +1549,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                   onClick={stopScanner}
                   className="w-full py-2.5 bg-slate-800 hover:bg-slate-750 text-slate-300 font-bold text-xs rounded-xl transition-all cursor-pointer"
                 >
-                  إلغاء وإدخال يدوي
+                  {t('student_qr_cancel_btn', 'إلغاء وإدخال يدوي')}
                 </button>
               </div>
             </motion.div>
@@ -1512,22 +1563,25 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-              dir="rtl"
+              dir={uiDir}
             >
               <motion.div
                 initial={{ opacity: 0, scale: 0.94 }}
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.94 }}
-                className="w-full max-w-sm bg-slate-900 border border-amber-500/40 rounded-3xl p-6 shadow-2xl space-y-4 text-right"
+                className="w-full max-w-sm bg-slate-900 border border-amber-500/40 rounded-3xl p-6 shadow-2xl space-y-4 text-start"
               >
                 <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center mx-auto">
                   <ShieldAlert className="w-6 h-6" />
                 </div>
                 <h3 className="text-base font-black text-white text-center">
-                  تنبيه قبل خروج الطالب
+                  {t('student_logout_warn_title', 'تنبيه قبل خروج الطالب')}
                 </h3>
                 <p className="text-xs text-slate-300 leading-relaxed bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
-                  تسجيل الخروج سيمسح اسمك ورقمك من هذا الجهاز. إذا انتهت الحصة أو تغيّر رقم الحضور (<span className="font-mono text-amber-300" dir="ltr">Attendance PIN</span>) فقط، يُنصح بالبقاء مسجلاً لأنك تحتاج فقط لإدخال الـ PIN الجديد للحصة القادمة دون إعادة كتابة الاسم والرقم في كل مرة. هل تريد تسجيل الخروج حقاً؟
+                  {t(
+                    'student_logout_warn_body',
+                    'تسجيل الخروج سيمسح اسمك ورقمك من هذا الجهاز. إذا انتهت الحصة أو تغيّر رقم الحضور (Attendance PIN) فقط، يُنصح بالبقاء مسجلاً لأنك تحتاج فقط لإدخال الـ PIN الجديد للحصة القادمة دون إعادة كتابة الاسم والرقم في كل مرة. هل تريد تسجيل الخروج حقاً؟'
+                  )}
                 </p>
                 <div className="space-y-2 pt-1">
                   <button
@@ -1535,14 +1589,14 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     onClick={() => setShowLogoutConfirm(false)}
                     className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs transition cursor-pointer shadow-md shadow-emerald-600/20"
                   >
-                    البقاء مسجلاً (موصى به)
+                    {t('student_logout_stay_btn', 'البقاء مسجلاً (موصى به)')}
                   </button>
                   <button
                     type="button"
                     onClick={handleConfirmStudentLogout}
                     className="w-full py-3 rounded-2xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 font-black text-xs transition cursor-pointer"
                   >
-                    نعم، تسجيل الخروج وتبديل الحساب
+                    {t('student_logout_confirm_btn', 'نعم، تسجيل الخروج وتبديل الحساب')}
                   </button>
                 </div>
               </motion.div>
@@ -1606,11 +1660,11 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
             <LanguageSelector iconOnly={true} align="left" />
             <button
               onClick={() => setShowLogoutConfirm(true)}
-              title="خروج الطالب"
+              title={t('student_logout_btn', 'خروج الطالب')}
               className="p-2 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-slate-200 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 text-xs font-bold"
             >
               <LogOut className="w-4 h-4 text-rose-400" />
-              <span className="hidden sm:inline">خروج الطالب</span>
+              <span className="hidden sm:inline">{t('student_logout_btn', 'خروج الطالب')}</span>
             </button>
           </div>
         </div>
@@ -1624,22 +1678,25 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
-            dir="rtl"
+            dir={uiDir}
           >
             <motion.div
               initial={{ opacity: 0, scale: 0.94 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.94 }}
-              className="w-full max-w-sm bg-slate-900 border border-amber-500/40 rounded-3xl p-6 shadow-2xl space-y-4 text-right"
+              className="w-full max-w-sm bg-slate-900 border border-amber-500/40 rounded-3xl p-6 shadow-2xl space-y-4 text-start"
             >
               <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center mx-auto">
                 <ShieldAlert className="w-6 h-6" />
               </div>
               <h3 className="text-base font-black text-white text-center">
-                تنبيه قبل خروج الطالب
+                {t('student_logout_warn_title', 'تنبيه قبل خروج الطالب')}
               </h3>
               <p className="text-xs text-slate-300 leading-relaxed bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
-                تسجيل الخروج سيمسح اسمك ورقمك من هذا الجهاز. إذا انتهت الحصة أو تغيّر رقم الحضور (<span className="font-mono text-amber-300" dir="ltr">Attendance PIN</span>) فقط، يُنصح بالبقاء مسجلاً لأنك تحتاج فقط لإدخال الـ PIN الجديد للحصة القادمة دون إعادة كتابة الاسم والرقم في كل مرة. هل تريد تسجيل الخروج حقاً؟
+                {t(
+                  'student_logout_warn_body',
+                  'تسجيل الخروج سيمسح اسمك ورقمك من هذا الجهاز. إذا انتهت الحصة أو تغيّر رقم الحضور (Attendance PIN) فقط، يُنصح بالبقاء مسجلاً لأنك تحتاج فقط لإدخال الـ PIN الجديد للحصة القادمة دون إعادة كتابة الاسم والرقم في كل مرة. هل تريد تسجيل الخروج حقاً؟'
+                )}
               </p>
               <div className="space-y-2 pt-1">
                 <button
@@ -1647,14 +1704,14 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                   onClick={() => setShowLogoutConfirm(false)}
                   className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs transition cursor-pointer shadow-md shadow-emerald-600/20"
                 >
-                  البقاء مسجلاً (موصى به)
+                  {t('student_logout_stay_btn', 'البقاء مسجلاً (موصى به)')}
                 </button>
                 <button
                   type="button"
                   onClick={handleConfirmStudentLogout}
                   className="w-full py-3 rounded-2xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 font-black text-xs transition cursor-pointer"
                 >
-                  نعم، تسجيل الخروج وتبديل الحساب
+                  {t('student_logout_confirm_btn', 'نعم، تسجيل الخروج وتبديل الحساب')}
                 </button>
               </div>
             </motion.div>
@@ -1704,9 +1761,14 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
 
           const voteDir = language === 'ar' ? 'rtl' : 'ltr';
 
-          // Exited Thank-You Card (dismissible so student stays in classroom)
+          // Exited Thank-You Card (ONLY show briefly when teacher exits voting DURING this live session)
           if (poll.status === 'exited') {
-            if (dismissedExitRoundId === poll.roundId) return null;
+            const isFreshExitAfterJoin = Boolean(
+              poll.exitedAt &&
+                Date.now() - poll.exitedAt <= 60_000 &&
+                (!joinTimeRef.current || poll.exitedAt >= joinTimeRef.current - 3000)
+            );
+            if (!isFreshExitAfterJoin || dismissedExitRoundId === poll.roundId) return null;
             return (
               <motion.div
                 initial={{ opacity: 0, y: -10 }}
@@ -1732,7 +1794,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                 </div>
                 <button
                   type="button"
-                  onClick={() => setDismissedExitRoundId(poll.roundId)}
+                  onClick={() => {
+                    setDismissedExitRoundId(poll.roundId);
+                    try {
+                      localStorage.setItem('liveVoteDismissedExitRoundId', poll.roundId);
+                    } catch {}
+                  }}
                   className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
                   title={t('close', 'إخفاء')}
                 >

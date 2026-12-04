@@ -57,7 +57,7 @@ import { subscribeToLiveExerciseConfig } from './lib/firebaseLiveService';
 import { useLanguage } from './translations';
 
 export default function App() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [webAppUrl, setWebAppUrl] = useState(getWebAppUrl());
   const [isConfigured, setIsConfigured] = useState(isApiConfigured());
   const [headerConfig, setHeaderConfig] = useState<HeaderConfig | null>(null);
@@ -2055,7 +2055,7 @@ export default function App() {
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.95 }}
               className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-sm w-full text-center space-y-4 shadow-2xl relative"
-              dir="rtl"
+              dir={language === 'ar' ? 'rtl' : 'ltr'}
             >
               <button
                 type="button"
@@ -2065,14 +2065,14 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
               <h3 className="text-base font-black text-slate-900 dark:text-slate-100">
-                رمز الدخول السريع (QR Code)
+                {t('qr_quick_entry_title', 'رمز الدخول السريع (QR Code)')}
               </h3>
               <div className="p-3 bg-white rounded-2xl inline-block border border-slate-200 shadow-inner">
                 {qrDataUrl ? (
                   <img src={qrDataUrl} alt="QR Code" className="w-48 h-48 object-contain" />
                 ) : (
                   <div className="w-48 h-48 flex items-center justify-center text-xs text-slate-400">
-                    جارٍ التجهيز...
+                    {t('qr_preparing', 'جارٍ التجهيز...')}
                   </div>
                 )}
               </div>
@@ -2081,8 +2081,8 @@ export default function App() {
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
                 {effectivePin
-                  ? 'رمز PIN مدمج تلقائياً داخل هذا الباركود ورابط النسخ للدخول السريع.'
-                  : 'اضغط على زر "ابدأ" لتوليد رقم PIN ودمجه تلقائياً في الباركود.'}
+                  ? t('qr_quick_entry_ready', 'رمز PIN مدمج تلقائياً داخل هذا الباركود ورابط النسخ للدخول السريع.')
+                  : t('qr_quick_entry_idle', 'اضغط على زر "ابدأ" لتوليد رقم PIN ودمجه تلقائياً في الباركود.')}
               </p>
             </motion.div>
           </div>

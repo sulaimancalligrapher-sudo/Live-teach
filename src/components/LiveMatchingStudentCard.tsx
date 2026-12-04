@@ -91,13 +91,20 @@ export default function LiveMatchingStudentCard({
     spokeSynced?: boolean;
   } | null>(null);
   const [isMinimized, setIsMinimized] = useState(false);
-  const [dismissedExitedRound, setDismissedExitedRound] = useState<string | null>(null);
+  const [dismissedExitedRound, setDismissedExitedRound] = useState<string>(() => {
+    try {
+      return localStorage.getItem('liveExerciseDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
 
   const arenaRef = useRef<HTMLDivElement | null>(null);
   const rightRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const leftRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const autoClosedRoundsRef = useRef<Set<string>>(new Set());
 
   const questionBlocks = useMemo(
     () => parseMatchingQuestionBlocks(activeExercise.questionText),
@@ -133,6 +140,7 @@ export default function LiveMatchingStudentCard({
         : null
     );
     setIsCompletedLocal(false);
+    setIsSubmitting(false);
     setLocalResult(null);
     setIsMinimized(false);
   }, [activeExercise.roundId]);
@@ -184,10 +192,83 @@ export default function LiveMatchingStudentCard({
     };
   }, []);
 
-  if (!activeExercise || activeExercise.status === 'idle') return null;
+  const isClosed = activeExercise?.status === 'closed';
+  const effectiveSubmission = existingSubmission || (isCompletedLocal ? localResult : null);
+  const alreadySubmitted = Boolean(effectiveSubmission);
+
+  // When teacher closes the exercise, pause audio and auto-submit any incomplete/unanswered attempt as wrong
+  useEffect(() => {
+    if (!activeExercise || (activeExercise.status !== 'closed' && activeExercise.status !== 'exited')) return;
+    if (audioRef.current) {
+      try {
+        audioRef.current.pause();
+      } catch {}
+    }
+
+    if (
+      activeExercise.status === 'closed' &&
+      activeExercise.roundId &&
+      !alreadySubmitted &&
+      !isSubmitting &&
+      !autoClosedRoundsRef.current.has(activeExercise.roundId) &&
+      studentName.trim()
+    ) {
+      autoClosedRoundsRef.current.add(activeExercise.roundId);
+      const totalPairs = Math.max(1, (activeExercise.pairs || []).length);
+      const correctCount = connections.filter((c) => c.isCorrect).length;
+      const unconnectedCount = Math.max(0, totalPairs - connections.length);
+      const finalWrong = wrongCount + unconnectedCount;
+      const percentage =
+        connections.length > 0 ? Math.round((correctCount / totalPairs) * 100) : 0;
+      const formulaString =
+        connections.length > 0
+          ? `(${totalPairs} - ${correctCount} صحيح - ${finalWrong} خطأ = ${percentage}%) — لم يُكمل قبل الإغلاق`
+          : `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`;
+
+      submitLiveMatchingStudentResult({
+        roundId: activeExercise.roundId,
+        studentName,
+        sheetNumber,
+        subjectName: activeExercise.subjectName,
+        exerciseNumber: activeExercise.exerciseNumber,
+        totalPairs,
+        correctCount,
+        wrongCount: finalWrong,
+        percentage,
+        formulaString,
+        spokeSynced: false,
+      }).catch(() => {});
+    }
+  }, [activeExercise?.status, activeExercise?.roundId, alreadySubmitted, isSubmitting]);
+
+  // Auto-dismiss active exited notice after 10s & ignore stale exits from old sessions
+  useEffect(() => {
+    if (!activeExercise || activeExercise.status !== 'exited' || !activeExercise.roundId) return;
+    const exitedAt = activeExercise.exitedAt || 0;
+    const isFresh = exitedAt > 0 && Date.now() - exitedAt <= 60_000;
+    if (!isFresh) {
+      setDismissedExitedRound(activeExercise.roundId);
+      try {
+        localStorage.setItem('liveExerciseDismissedExitRoundId', activeExercise.roundId);
+      } catch {}
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDismissedExitedRound(activeExercise.roundId);
+      try {
+        localStorage.setItem('liveExerciseDismissedExitRoundId', activeExercise.roundId);
+      } catch {}
+    }, 10_000);
+    return () => clearTimeout(timer);
+  }, [activeExercise?.status, activeExercise?.roundId, activeExercise?.exitedAt]);
+
+  if (!activeExercise || activeExercise.status === 'idle' || activeExercise.status === 'closed') {
+    return null;
+  }
 
   if (activeExercise.status === 'exited') {
-    if (dismissedExitedRound === activeExercise.roundId) return null;
+    const isFreshExit = Boolean(activeExercise.exitedAt && Date.now() - activeExercise.exitedAt <= 60_000);
+    if (!isFreshExit || dismissedExitedRound === activeExercise.roundId) return null;
     return (
       <motion.div
         initial={{ opacity: 0, y: -8 }}
@@ -208,7 +289,12 @@ export default function LiveMatchingStudentCard({
         </div>
         <button
           type="button"
-          onClick={() => setDismissedExitedRound(activeExercise.roundId)}
+          onClick={() => {
+            setDismissedExitedRound(activeExercise.roundId);
+            try {
+              localStorage.setItem('liveExerciseDismissedExitRoundId', activeExercise.roundId);
+            } catch {}
+          }}
           className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
           title="إخفاء"
         >
@@ -217,10 +303,6 @@ export default function LiveMatchingStudentCard({
       </motion.div>
     );
   }
-
-  const isClosed = activeExercise.status === 'closed';
-  const effectiveSubmission = existingSubmission || (isCompletedLocal ? localResult : null);
-  const alreadySubmitted = Boolean(effectiveSubmission);
 
   const playCardAudio = (rawUrl: string, e: React.MouseEvent) => {
     e.stopPropagation();

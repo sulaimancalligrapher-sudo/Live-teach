@@ -29,6 +29,7 @@ import {
   SpokeMatchingExercise,
   SpokeMatchingSubject,
   SpokeScheduleData,
+  normalizeArabicText,
 } from '../types';
 import {
   SPOKE2_DEFAULT_WEBHOOK_URL,
@@ -44,6 +45,7 @@ import {
   defaultLiveExerciseConfigState,
   exitAndResetLiveExercise,
   startLiveMatchingExercise,
+  submitLiveMatchingStudentResult,
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
   updateLiveExerciseOptions,
@@ -88,6 +90,7 @@ export default function LiveExerciseManagerPanel({
   const [isLoadingSheet, setIsLoadingSheet] = useState(false);
   const [isSavingSheet, setIsSavingSheet] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [isClosingExercise, setIsClosingExercise] = useState(false);
   const [snapshotModalUrl, setSnapshotModalUrl] = useState<string | null>(null);
   const [localBanner, setLocalBanner] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
@@ -111,9 +114,10 @@ export default function LiveExerciseManagerPanel({
     return () => unsub();
   }, []);
 
-  // Subscribe to submissions for active roundId
+  // Subscribe to submissions for active roundId (always clear immediately on round change)
   useEffect(() => {
     const roundId = config.activeExercise?.roundId;
+    setSubmissions([]);
     if (!roundId) return;
     const unsub = subscribeToLiveExerciseSubmissions(roundId, (list) => {
       setSubmissions(list);
@@ -238,7 +242,7 @@ export default function LiveExerciseManagerPanel({
     const names = new Set<string>();
     const sheets = new Set<string>();
     submissions.forEach((s) => {
-      if (s.studentName) names.add(s.studentName.trim().toLowerCase());
+      if (s.studentName) names.add(normalizeArabicText(s.studentName.trim()));
       if (s.sheetNumber) sheets.add(s.sheetNumber.trim());
     });
     return { names, sheets };
@@ -246,7 +250,7 @@ export default function LiveExerciseManagerPanel({
 
   const notSolvedStudents = useMemo(() => {
     return (connectedStudents || []).filter((stu) => {
-      const nm = String(stu.studentName || stu.username || '').trim().toLowerCase();
+      const nm = normalizeArabicText(String(stu.studentName || stu.username || '').trim());
       const sh = String(stu.sheetNumber || '').trim();
       if (sh && solvedKeysAndNames.sheets.has(sh)) return false;
       if (nm && solvedKeysAndNames.names.has(nm)) return false;
@@ -263,6 +267,7 @@ export default function LiveExerciseManagerPanel({
       return;
     }
     setIsSending(true);
+    setSubmissions([]);
     try {
       const progName =
         selectedProgramId === 'ALL'
@@ -303,11 +308,49 @@ export default function LiveExerciseManagerPanel({
   };
 
   const handleCloseExercise = async () => {
+    if (isClosingExercise) return;
+    setIsClosingExercise(true);
     try {
+      const roundSnapshot = activeEx;
+      const currentRoundId = roundSnapshot?.roundId;
+      const totalPairs = Math.max(1, (roundSnapshot?.pairs || []).length);
+      const pendingToGrade = [...notSolvedStudents];
+
       await closeLiveMatchingExercise();
-      notify('تم إغلاق التمرين على شاشات الطلاب', 'success');
+
+      if (currentRoundId && pendingToGrade.length > 0) {
+        await Promise.allSettled(
+          pendingToGrade.map((stu) => {
+            const sName = String(stu.studentName || stu.username || '').trim();
+            const sSheet = String(stu.sheetNumber || '').trim();
+            if (!sName) return Promise.resolve();
+            return submitLiveMatchingStudentResult({
+              roundId: currentRoundId,
+              studentName: sName,
+              sheetNumber: sSheet,
+              subjectName: roundSnapshot.subjectName || '',
+              exerciseNumber: roundSnapshot.exerciseNumber || 1,
+              totalPairs,
+              correctCount: 0,
+              wrongCount: totalPairs,
+              percentage: 0,
+              formulaString: `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`,
+              spokeSynced: false,
+            });
+          })
+        );
+      }
+
+      notify(
+        pendingToGrade.length > 0
+          ? `تم إغلاق التمرين واحتساب خطأ (0%) لـ ${pendingToGrade.length} طالب لم يُجب في الوقت المحدد`
+          : 'تم إغلاق التمرين على شاشات الطلاب بنجاح',
+        'success'
+      );
     } catch (err: any) {
       notify(err?.message || 'تعذر إغلاق التمرين', 'error');
+    } finally {
+      setIsClosingExercise(false);
     }
   };
 
@@ -438,10 +481,11 @@ export default function LiveExerciseManagerPanel({
             {isRoundActive && (
               <button
                 type="button"
+                disabled={isClosingExercise}
                 onClick={handleCloseExercise}
-                className="px-3.5 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 font-black text-xs flex items-center gap-1.5 transition cursor-pointer"
+                className="px-3.5 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-500/40 text-amber-300 font-black text-xs flex items-center gap-1.5 transition cursor-pointer"
               >
-                <Square className="w-3.5 h-3.5" />
+                {isClosingExercise ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Square className="w-3.5 h-3.5" />}
                 <span>إغلاق التمرين</span>
               </button>
             )}
@@ -844,6 +888,11 @@ export default function LiveExerciseManagerPanel({
                             {sub.spokeSynced && (
                               <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px] font-bold">
                                 answers 2 ✓
+                              </span>
+                            )}
+                            {sub.formulaString.includes('لم يُجب قبل الإغلاق') && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-bold">
+                                لم يُجب (خطأ)
                               </span>
                             )}
                           </div>

@@ -65,6 +65,13 @@ export default function GuestVoteView() {
   const [extraCompletedLocal, setExtraCompletedLocal] = useState<boolean>(false);
   const [showExtraPrompt, setShowExtraPrompt] = useState<boolean>(false);
   const [isSavingExtra, setIsSavingExtra] = useState<boolean>(false);
+  const [dismissedExitRoundId, setDismissedExitRoundId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('guestVoteDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
 
   const guestId = useMemo(() => getGuestVoterId(), []);
 
@@ -115,6 +122,27 @@ export default function GuestVoteView() {
       setShowExtraPrompt(false);
     }
   }, [pollStatus]);
+
+  // Auto-dismiss exited banner after 20s & ignore stale exit banners from older sessions
+  useEffect(() => {
+    if (pollStatus !== 'exited' || !roundId) return;
+    const exitedAt = activePoll?.exitedAt || 0;
+    const isFreshExit = exitedAt > 0 && Date.now() - exitedAt <= 90_000;
+    if (!isFreshExit) {
+      setDismissedExitRoundId(roundId);
+      try {
+        localStorage.setItem('guestVoteDismissedExitRoundId', roundId);
+      } catch {}
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDismissedExitRoundId(roundId);
+      try {
+        localStorage.setItem('guestVoteDismissedExitRoundId', roundId);
+      } catch {}
+    }, 20_000);
+    return () => clearTimeout(timer);
+  }, [pollStatus, roundId, activePoll?.exitedAt]);
 
   // Optional client-side fallback translation if an existing poll lacks cached i18n and viewer chooses TH/EN
   useEffect(() => {
@@ -400,8 +428,10 @@ export default function GuestVoteView() {
       {/* Main Public Voting Card */}
       <main className="flex-1 flex items-center justify-center">
         <div className="w-full max-w-lg bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6 text-center">
-          {pollStatus === 'exited' ? (
-            /* EXITED & RESET THANK YOU SCREEN */
+          {pollStatus === 'exited' &&
+          Boolean(activePoll?.exitedAt && Date.now() - activePoll.exitedAt <= 90_000) &&
+          dismissedExitRoundId !== roundId ? (
+            /* EXITED & RESET THANK YOU SCREEN (Fresh Session Exit Only) */
             <div className="space-y-4 py-6">
               <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 mx-auto flex items-center justify-center">
                 <Award className="w-8 h-8" />

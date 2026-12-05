@@ -4806,13 +4806,19 @@ function getOrCreateLiveExercisesSheet() {
     'تفاصيل درجات الطلاب',
     'أسماء الذين لم يحلوا',
     'روابط صور الحلول',
-    'ملاحظات'
+    'ملاحظات',
+    'نوع التمرين',
+    'درجات الطلاب مهيكلة (JSON)'
   ];
   var firstRowEmpty = sheet.getLastRow() === 0 || !String(sheet.getRange(1, 1).getValue() || '').trim();
   if (createdNow || firstRowEmpty) {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#ccfbf1');
     sheet.setFrozenRows(1);
+  } else if (sheet.getLastColumn() < headers.length) {
+    for (var col = sheet.getLastColumn() + 1; col <= headers.length; col++) {
+      sheet.getRange(1, col).setValue(headers[col - 1]).setFontWeight('bold').setBackground('#ccfbf1');
+    }
   }
   return sheet;
 }
@@ -4822,7 +4828,7 @@ function setupLiveExercisesSheet() {
     getOrCreateLiveExercisesSheet();
     return {
       success: true,
-      message: 'تم إنشاء وتهيئة ورقة (Live-Exercises-Results) بنجاح!'
+      message: 'تم إنشاء وتحديث ورقة (Live-Exercises-Results) بنجاح!'
     };
   } catch (err) {
     return { success: false, message: err.message };
@@ -4848,7 +4854,9 @@ function saveLiveExerciseResult(record) {
       String(r.studentsBreakdown || ''),
       String(r.notSolvedNames || ''),
       String(r.snapshotsLinks || ''),
-      String(r.notes || '')
+      String(r.notes || ''),
+      String(r.exerciseType || 'matching'),
+      String(r.dailyScoresJson || '')
     ];
     sheet.appendRow(row);
     return {
@@ -4866,7 +4874,7 @@ function getLiveExerciseResults() {
     if (!sheet) return { success: true, data: [], sheetMissing: true };
     var lastRow = sheet.getLastRow();
     if (lastRow <= 1) return { success: true, data: [] };
-    var values = sheet.getRange(2, 1, lastRow - 1, Math.max(14, sheet.getLastColumn())).getValues();
+    var values = sheet.getRange(2, 1, lastRow - 1, Math.max(16, sheet.getLastColumn())).getValues();
     var list = [];
     for (var i = values.length - 1; i >= 0; i--) {
       var r = values[i];
@@ -4886,7 +4894,9 @@ function getLiveExerciseResults() {
         studentsBreakdown: String(r[10] || ''),
         notSolvedNames: String(r[11] || ''),
         snapshotsLinks: String(r[12] || ''),
-        notes: String(r[13] || '')
+        notes: String(r[13] || ''),
+        exerciseType: String(r[14] || 'matching'),
+        dailyScoresJson: String(r[15] || '')
       });
     }
     return { success: true, data: list };

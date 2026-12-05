@@ -45,7 +45,10 @@ import {
   LiveExerciseActiveState,
   LiveExerciseConfigState,
   LiveExerciseSubmissionRecord,
-  SpokeMatchingPair
+  LiveExerciseType,
+  LiveDailyStudentScoreRecord,
+  SpokeMatchingPair,
+  SpokePronunciationItem
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -57,6 +60,7 @@ const VOTING_PARTICIPANTS_COL = collection(db, 'live_sessions', 'voting', 'parti
 const VOTING_VOTES_COL = collection(db, 'live_sessions', 'voting', 'votes');
 const LIVE_EXERCISE_DOC_REF = doc(db, 'live_sessions', 'live_exercise');
 const LIVE_EXERCISE_SUBMISSIONS_COL = collection(db, 'live_sessions', 'live_exercise', 'submissions');
+const LIVE_DAILY_SCORES_COL = collection(db, 'live_sessions', 'live_exercise', 'daily_scores');
 
 const PRESENCE_ACTIVE_WINDOW_MS = 90_000;
 
@@ -320,6 +324,7 @@ export const defaultLiveSessionState: LiveSessionState = {
   sessionId: 'live-main',
   sessionPin: '1234',
   isProgramActive: false,
+  programStartedAt: null,
   streamState: defaultLiveStreamConfig,
   subtitleState: defaultSubtitleState,
   accessMode: 'restricted',
@@ -394,6 +399,7 @@ function mapFirestoreDocToLiveState(
     sessionId,
     sessionPin: data.sessionPin || '1234',
     isProgramActive: Boolean(data.isProgramActive),
+    programStartedAt: typeof data.programStartedAt === 'number' ? data.programStartedAt : null,
     accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
     attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
     showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
@@ -556,7 +562,8 @@ export async function getLiveSessionState(): Promise<LiveSessionState | null> {
 export async function startLiveProgram(): Promise<{ success: boolean; pin?: string; state?: LiveSessionState }> {
   try {
     const pin = generatePinCode();
-    const newSessionId = 'live-' + Date.now();
+    const now = Date.now();
+    const newSessionId = 'live-' + now;
     const curAttendance = sanitizeAttendanceConfig(cachedState.attendanceConfig);
     const nextAttendance: LiveAttendanceConfig = {
       ...curAttendance,
@@ -566,11 +573,17 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
         lastWaveAt: 0,
         perStudentCounts: {},
       },
+      telegramDispatchLock: {
+        sessionId: newSessionId,
+        lastWarningWaveClaimed: 0,
+        endDispatchedSessionId: '',
+      },
     };
     const updatedState: Partial<LiveSessionState> = {
       sessionId: newSessionId,
       sessionPin: pin,
       isProgramActive: true,
+      programStartedAt: now,
       status: 'idle',
       connectedStudents: [],
       answersForCurrentQuestion: {},
@@ -583,7 +596,7 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
 
     await setDoc(LIVE_DOC_REF, {
       ...updatedState,
-      presenceResetAt: Date.now(),
+      presenceResetAt: now,
       updatedAt: serverTimestamp(),
     }, { merge: true });
 
@@ -600,6 +613,7 @@ export async function endLiveProgram(): Promise<{ success: boolean; state?: Live
   try {
     const updatedState: Partial<LiveSessionState> = {
       isProgramActive: false,
+      programStartedAt: null,
       status: 'program_ended',
       videoPlaying: false,
       connectedStudents: [],
@@ -1615,6 +1629,46 @@ export async function claimAutomatedTelegramEvent(params: {
   } catch (err) {
     console.warn('claimAutomatedTelegramEvent warning:', err);
     return true;
+  }
+}
+
+export async function releaseAutomatedTelegramWarningClaim(params: {
+  sessionId: string;
+  waveNumber: number;
+}): Promise<void> {
+  const cleanSession = String(params.sessionId || '').trim();
+  const wave = Number(params.waveNumber || 1);
+  if (!cleanSession) return;
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(LIVE_DOC_REF);
+      if (!snap.exists()) return;
+      const data = snap.data() as any;
+      const currentAtt = sanitizeAttendanceConfig(data?.attendanceConfig);
+      const lock = currentAtt.telegramDispatchLock || {
+        sessionId: '',
+        lastWarningWaveClaimed: 0,
+        endDispatchedSessionId: '',
+      };
+      if (lock.sessionId === cleanSession && Number(lock.lastWarningWaveClaimed || 0) === wave) {
+        tx.set(
+          LIVE_DOC_REF,
+          {
+            attendanceConfig: {
+              ...currentAtt,
+              telegramDispatchLock: {
+                ...lock,
+                lastWarningWaveClaimed: Math.max(0, wave - 1),
+              },
+            },
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+    });
+  } catch (err) {
+    console.warn('releaseAutomatedTelegramWarningClaim warning:', err);
   }
 }
 
@@ -3631,6 +3685,7 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
     exerciseNumber: 1,
     questionText: '',
     pairs: [],
+    pronunciationItem: null,
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -3644,6 +3699,27 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
   updatedAt: 0,
 };
 
+function sanitizePronunciationItem(raw: any): SpokePronunciationItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const word = String(raw.word || '').trim();
+  if (!word) return null;
+  return {
+    id: String(raw.id || 'pron_1'),
+    lessonSubject: String(raw.lessonSubject || ''),
+    category: String(raw.category || 'الكلمة'),
+    audioUrl: String(raw.audioUrl || ''),
+    autoReadText: String(raw.autoReadText || ''),
+    word,
+    meaning: String(raw.meaning || ''),
+    makhrajTip: String(raw.makhrajTip || ''),
+    repeatCount: Math.max(1, Number(raw.repeatCount || 1)),
+    difficultyLevel: String(raw.difficultyLevel || 'medium'),
+    recordingDuration: Math.max(2, Number(raw.recordingDuration || 5)),
+    allowRetry: raw.allowRetry !== false,
+    maxRetries: Math.max(0, Number(raw.maxRetries ?? 2)),
+  };
+}
+
 function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
   const rawEx = data?.activeExercise || {};
   const validStatus =
@@ -3652,6 +3728,9 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
     rawEx.status === 'exited'
       ? rawEx.status
       : 'idle';
+
+  const exerciseType: LiveExerciseType =
+    rawEx.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
 
   const cleanPairs: SpokeMatchingPair[] = Array.isArray(rawEx.pairs)
     ? rawEx.pairs.map((p: any, idx: number) => ({
@@ -3669,7 +3748,7 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
     rosterSource: data?.rosterSource === 'settings' ? 'settings' : 'spoke_registrants',
     activeExercise: {
       roundId: String(rawEx.roundId || 'ex_initial'),
-      exerciseType: 'matching',
+      exerciseType,
       status: validStatus,
       programId: String(rawEx.programId || ''),
       programName: String(rawEx.programName || ''),
@@ -3679,6 +3758,7 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       exerciseNumber: Number(rawEx.exerciseNumber || 1),
       questionText: String(rawEx.questionText || ''),
       pairs: cleanPairs,
+      pronunciationItem: sanitizePronunciationItem(rawEx.pronunciationItem),
       lockOnMistake: Boolean(rawEx.lockOnMistake),
       showMistakeFeedback: rawEx.showMistakeFeedback !== false,
       allowSmartReassign: rawEx.allowSmartReassign !== false,
@@ -3839,6 +3919,7 @@ export async function startLiveMatchingExercise(params: {
     exerciseNumber: Number(params.exerciseNumber || 1),
     questionText: String(params.questionText || ''),
     pairs: cleanPairs,
+    pronunciationItem: null,
     lockOnMistake: Boolean(params.lockOnMistake),
     showMistakeFeedback: params.showMistakeFeedback !== false,
     allowSmartReassign: params.allowSmartReassign !== false,
@@ -3850,6 +3931,63 @@ export async function startLiveMatchingExercise(params: {
       params.captureSnapshot !== undefined
         ? params.captureSnapshot
         : existing.activeExercise.captureSnapshot,
+    syncToSpoke2:
+      params.syncToSpoke2 !== undefined
+        ? params.syncToSpoke2
+        : existing.activeExercise.syncToSpoke2,
+    startedAt: Date.now(),
+    closedAt: null,
+    exitedAt: null,
+  };
+
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
+    rosterSource: existing.rosterSource || 'spoke_registrants',
+    activeExercise: nextExercise,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+
+  return { success: true, roundId };
+}
+
+export async function startLivePronunciationExercise(params: {
+  spokeWebhookUrl?: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  subjectName: string;
+  itemNumber: number;
+  item: SpokePronunciationItem;
+  showResultsToStudents?: boolean;
+  syncToSpoke2?: boolean;
+}): Promise<{ success: boolean; roundId: string }> {
+  const existing = await getLiveExerciseConfig();
+  const roundId = `pron_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanItem = sanitizePronunciationItem(params.item);
+
+  const nextExercise: LiveExerciseActiveState = {
+    roundId,
+    exerciseType: 'pronunciation',
+    status: 'active',
+    programId: String(params.programId || ''),
+    programName: String(params.programName || ''),
+    classroomId: String(params.classroomId || ''),
+    classroomName: String(params.classroomName || ''),
+    subjectName: String(params.subjectName || cleanItem?.lessonSubject || ''),
+    exerciseNumber: Number(params.itemNumber || 1),
+    questionText: String(cleanItem?.autoReadText || cleanItem?.word || ''),
+    pairs: [],
+    pronunciationItem: cleanItem,
+    lockOnMistake: false,
+    showMistakeFeedback: true,
+    allowSmartReassign: true,
+    showResultsToStudents:
+      params.showResultsToStudents !== undefined
+        ? params.showResultsToStudents
+        : existing.activeExercise.showResultsToStudents,
+    captureSnapshot: existing.activeExercise.captureSnapshot,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
         ? params.syncToSpoke2
@@ -3906,18 +4044,33 @@ export async function exitAndResetLiveExercise(): Promise<{ success: boolean; ro
 
 export async function submitLiveMatchingStudentResult(payload: {
   roundId: string;
+  exerciseType?: LiveExerciseType;
   studentName: string;
   sheetNumber?: string;
   subjectName: string;
   exerciseNumber: number;
+  exerciseTitle?: string;
   totalPairs: number;
   correctCount: number;
   wrongCount: number;
   percentage: number;
   formulaString: string;
+  targetWord?: string;
+  detectedWord?: string;
+  grade?: string;
+  feedback?: string;
+  makhrajAdvice?: string;
+  repetitionsDetected?: number;
+  requiredRepetitions?: number;
+  engineUsed?: string;
   snapshotUrl?: string;
   snapshotPreview?: string;
   spokeSynced?: boolean;
+  sessionId?: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
 }): Promise<{ success: boolean }> {
   if (!payload.roundId || !payload.studentName) return { success: false };
   const cleanName = String(payload.studentName || '').trim();
@@ -3927,9 +4080,12 @@ export async function submitLiveMatchingStudentResult(payload: {
     : normalizeArabicText(cleanName);
   const docId = `${payload.roundId}_${studentKey}`.replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, '_');
   const docRef = doc(db, 'live_sessions', 'live_exercise', 'submissions', docId);
+  const exType: LiveExerciseType = payload.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
+  const now = Date.now();
 
   const recordToSave: Record<string, any> = {
     roundId: payload.roundId,
+    exerciseType: exType,
     studentKey,
     studentName: cleanName,
     sheetNumber: cleanSheet,
@@ -3941,18 +4097,80 @@ export async function submitLiveMatchingStudentResult(payload: {
     percentage: Number(payload.percentage || 0),
     formulaString: String(payload.formulaString || ''),
     spokeSynced: Boolean(payload.spokeSynced),
-    submittedAt: Date.now(),
+    submittedAt: now,
   };
 
-  if (payload.snapshotUrl) {
-    recordToSave.snapshotUrl = payload.snapshotUrl;
+  if (payload.targetWord) recordToSave.targetWord = String(payload.targetWord);
+  if (payload.detectedWord !== undefined) recordToSave.detectedWord = String(payload.detectedWord || '');
+  if (payload.grade) recordToSave.grade = String(payload.grade);
+  if (payload.feedback) recordToSave.feedback = String(payload.feedback);
+  if (payload.makhrajAdvice) recordToSave.makhrajAdvice = String(payload.makhrajAdvice);
+  if (typeof payload.repetitionsDetected === 'number') {
+    recordToSave.repetitionsDetected = payload.repetitionsDetected;
   }
-  if (payload.snapshotPreview) {
-    recordToSave.snapshotPreview = payload.snapshotPreview;
+  if (typeof payload.requiredRepetitions === 'number') {
+    recordToSave.requiredRepetitions = payload.requiredRepetitions;
   }
+  if (payload.engineUsed) recordToSave.engineUsed = String(payload.engineUsed);
+  if (payload.snapshotUrl) recordToSave.snapshotUrl = payload.snapshotUrl;
+  if (payload.snapshotPreview) recordToSave.snapshotPreview = payload.snapshotPreview;
 
-  await setDoc(docRef, recordToSave, { merge: true });
+  const activeSessId = String(payload.sessionId || cachedState?.sessionId || 'live-main');
+  const dailyDocRef = doc(db, 'live_sessions', 'live_exercise', 'daily_scores', docId);
+  const dailyRecord: LiveDailyStudentScoreRecord = {
+    id: docId,
+    sessionId: activeSessId,
+    roundId: payload.roundId,
+    studentKey,
+    studentId: cleanSheet,
+    studentName: cleanName,
+    programId: String(payload.programId || cachedState?.attendanceConfig?.programId || ''),
+    programName: String(payload.programName || cachedState?.attendanceConfig?.programName || ''),
+    classroomId: String(payload.classroomId || cachedState?.attendanceConfig?.classroomId || ''),
+    classroomName: String(payload.classroomName || cachedState?.attendanceConfig?.classroomName || ''),
+    exerciseType: exType,
+    subjectName: String(payload.subjectName || ''),
+    exerciseTitle: String(
+      payload.exerciseTitle ||
+        (exType === 'pronunciation'
+          ? `نطق: ${payload.targetWord || ''}`
+          : `وصل ${payload.exerciseNumber || 1}`)
+    ),
+    percentage: Number(payload.percentage || 0),
+    grade: String(payload.grade || ''),
+    formulaString: String(payload.formulaString || ''),
+    spokeSynced: Boolean(payload.spokeSynced),
+    submittedAt: now,
+  };
+
+  await Promise.all([
+    setDoc(docRef, recordToSave, { merge: true }),
+    setDoc(dailyDocRef, dailyRecord, { merge: true }).catch(() => {}),
+  ]);
   return { success: true };
+}
+
+export const submitLiveExerciseStudentResult = submitLiveMatchingStudentResult;
+
+export function subscribeToLiveDailyStudentScores(
+  sessionId: string,
+  onUpdate: (scores: LiveDailyStudentScoreRecord[]) => void
+): () => void {
+  const q = sessionId
+    ? query(LIVE_DAILY_SCORES_COL, where('sessionId', '==', sessionId))
+    : query(LIVE_DAILY_SCORES_COL, limit(300));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ ...(d.data() as LiveDailyStudentScoreRecord), id: d.id }))
+        .sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Live daily scores listener warning:', err);
+    }
+  );
 }
 
 

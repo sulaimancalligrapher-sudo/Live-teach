@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Link2,
+  Mic,
+  Volume2,
+  Pause,
   Play,
   Square,
   LogOut,
   Settings,
   RefreshCw,
   Users,
-  UserX,
   CheckCircle2,
   Clock,
   Camera,
@@ -27,21 +29,21 @@ import {
   LiveConnectedStudent,
   LiveExerciseActiveState,
   LiveExerciseConfigState,
-  LiveExerciseRosterSource,
   LiveExerciseSheetRecord,
   LiveExerciseSubmissionRecord,
+  LiveExerciseType,
   SpokeMatchingExercise,
   SpokeMatchingSubject,
-  SpokeRegistrant,
+  SpokePronunciationItem,
+  SpokePronunciationSubject,
   SpokeScheduleData,
   normalizeArabicText,
 } from '../types';
 import {
   SPOKE2_DEFAULT_WEBHOOK_URL,
   fetchLiveExerciseResultsFromSheet,
-  fetchSettingsStudentsFromSheet,
   fetchSpokeMatchingApi,
-  fetchSpokeRegistrantsApi,
+  fetchSpokePronunciationApi,
   fetchSpokeScheduleApi,
   saveLiveExerciseResultToSheetApi,
   setSpokeWebhookUrlLocal,
@@ -52,14 +54,19 @@ import {
   defaultLiveExerciseConfigState,
   exitAndResetLiveExercise,
   startLiveMatchingExercise,
+  startLivePronunciationExercise,
   submitLiveMatchingStudentResult,
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
   updateLiveExerciseOptions,
-  updateLiveExerciseRosterSource,
   updateLiveExerciseWebhookUrl,
 } from '../lib/firebaseLiveService';
-import { getMatchingCardPreviewText, getMatchingQuestionPlainText } from '../lib/matchingExerciseUtils';
+import {
+  getAlternativeSpokeAudioUrls,
+  getMatchingCardPreviewText,
+  getMatchingQuestionPlainText,
+} from '../lib/matchingExerciseUtils';
+import { formatPronunciationDifficultyLabel } from '../lib/pronunciationUtils';
 
 interface LiveExerciseManagerPanelProps {
   mode?: 'admin' | 'quick';
@@ -76,16 +83,16 @@ export default function LiveExerciseManagerPanel({
   const [submissions, setSubmissions] = useState<LiveExerciseSubmissionRecord[]>([]);
   const [schedule, setSchedule] = useState<SpokeScheduleData | null>(null);
   const [subjects, setSubjects] = useState<SpokeMatchingSubject[]>([]);
+  const [pronSubjects, setPronSubjects] = useState<SpokePronunciationSubject[]>([]);
 
   const [webhookDraft, setWebhookDraft] = useState<string>(SPOKE2_DEFAULT_WEBHOOK_URL);
   const [isLoadingSpoke, setIsLoadingSpoke] = useState(false);
   const [spokeError, setSpokeError] = useState<string | null>(null);
 
-  const [spokeRegistrants, setSpokeRegistrants] = useState<SpokeRegistrant[]>([]);
-  const [settingsStudents, setSettingsStudents] = useState<Array<{ name: string; sheet: string }>>([]);
-  const [isLoadingRoster, setIsLoadingRoster] = useState(false);
+  // Exercise mode selector: Matching vs Pronunciation
+  const [exerciseMode, setExerciseMode] = useState<LiveExerciseType>('matching');
 
-  // Hierarchy selection: Program filter -> Program -> Classroom -> Topic -> Exercise
+  // Hierarchy selection: Program filter -> Program -> Classroom -> Topic -> Item/Exercise
   const [programFilterQuery, setProgramFilterQuery] = useState<string>(() => {
     try {
       return localStorage.getItem('live_ex_program_filter') || '';
@@ -97,12 +104,18 @@ export default function LiveExerciseManagerPanel({
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>('ALL');
   const [selectedSubjectName, setSelectedSubjectName] = useState<string>('');
   const [selectedExerciseNumber, setSelectedExerciseNumber] = useState<number>(1);
+  const [selectedPronSubjectName, setSelectedPronSubjectName] = useState<string>('');
+  const [selectedPronItemId, setSelectedPronItemId] = useState<string>('');
 
-  // Collapsible sections (clean UX matching the user's request)
+  const [isPlayingPreviewAudio, setIsPlayingPreviewAudio] = useState(false);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Collapsible sections (clean unified UX)
   const [openSelectorSection, setOpenSelectorSection] = useState<boolean>(true);
   const [openSettingsDrawer, setOpenSettingsDrawer] = useState<boolean>(false);
   const [openResultsSection, setOpenResultsSection] = useState<boolean>(true);
-  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'absent' | 'sheet' | null>(null);
+  const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'sheet' | null>(null);
+  const [sheetFilterType, setSheetFilterType] = useState<'all' | 'matching' | 'pronunciation'>('all');
 
   // Sheet history, duplicate-save guard & snapshot lightbox
   const autoSavedRoundsRef = useRef<Set<string>>(new Set());
@@ -148,34 +161,19 @@ export default function LiveExerciseManagerPanel({
     return () => unsub();
   }, [config.activeExercise?.roundId, config.activeExercise?.status]);
 
-  const loadSettingsStudents = async () => {
-    setIsLoadingRoster(true);
-    try {
-      const res = await fetchSettingsStudentsFromSheet();
-      if (res.success && Array.isArray(res.students)) {
-        setSettingsStudents(res.students);
-      }
-    } finally {
-      setIsLoadingRoster(false);
-    }
-  };
-
   const loadSpokeData = async (urlOverride?: string) => {
     const targetUrl = (urlOverride || webhookDraft || SPOKE2_DEFAULT_WEBHOOK_URL).trim();
     setIsLoadingSpoke(true);
     setSpokeError(null);
     try {
-      const [schedRes, matchRes, regRes] = await Promise.all([
+      const [schedRes, matchRes, pronRes] = await Promise.all([
         fetchSpokeScheduleApi(targetUrl),
         fetchSpokeMatchingApi(targetUrl),
-        fetchSpokeRegistrantsApi(targetUrl),
+        fetchSpokePronunciationApi(targetUrl),
       ]);
 
       if (schedRes.success && schedRes.schedule) {
         setSchedule(schedRes.schedule);
-      }
-      if (regRes.success && Array.isArray(regRes.registrants)) {
-        setSpokeRegistrants(regRes.registrants);
       }
       if (matchRes.success && matchRes.subjects.length > 0) {
         setSubjects(matchRes.subjects);
@@ -185,8 +183,18 @@ export default function LiveExerciseManagerPanel({
             setSelectedExerciseNumber(matchRes.subjects[0].exercises[0].exerciseNumber);
           }
         }
-      } else {
-        setSpokeError(matchRes.error || schedRes.error || 'تعذر جلب تمارين الوصل من spoke-2');
+      }
+      if (pronRes.success && pronRes.subjects.length > 0) {
+        setPronSubjects(pronRes.subjects);
+        if (!selectedPronSubjectName) {
+          setSelectedPronSubjectName(pronRes.subjects[0].subjectName);
+          if (pronRes.subjects[0].items[0]) {
+            setSelectedPronItemId(pronRes.subjects[0].items[0].id);
+          }
+        }
+      }
+      if (!matchRes.success && !pronRes.success) {
+        setSpokeError(matchRes.error || pronRes.error || schedRes.error || 'تعذر جلب التمارين من spoke-2');
       }
     } catch (err: any) {
       setSpokeError(err?.message || 'حدث خطأ أثناء الاتصال بـ spoke-2');
@@ -200,9 +208,15 @@ export default function LiveExerciseManagerPanel({
     loadSpokeData(config.spokeWebhookUrl);
   }, [config.spokeWebhookUrl]);
 
-  // Load current system Settings student list on mount
   useEffect(() => {
-    loadSettingsStudents();
+    return () => {
+      if (previewAudioRef.current) {
+        try {
+          previewAudioRef.current.pause();
+        } catch {}
+        previewAudioRef.current = null;
+      }
+    };
   }, []);
 
   // Persist program filter keyword locally
@@ -310,10 +324,79 @@ export default function LiveExerciseManagerPanel({
     );
   }, [selectedSubject, selectedExerciseNumber]);
 
+  const filteredPronTopics = useMemo<SpokePronunciationSubject[]>(() => {
+    if (!schedule || (selectedProgramId === 'ALL' && selectedClassroomId === 'ALL')) {
+      return pronSubjects;
+    }
+
+    const matchingGroupIds = new Set<string>();
+    (schedule.days || []).forEach((d) => {
+      const pMatch = selectedProgramId === 'ALL' || d.programId === selectedProgramId;
+      const cMatch = selectedClassroomId === 'ALL' || d.classroomId === selectedClassroomId;
+      if (pMatch && cMatch) {
+        (d.groupIds || []).forEach((gid) => matchingGroupIds.add(gid));
+        if (d.groupId) matchingGroupIds.add(d.groupId);
+      }
+    });
+
+    const allowedTopics = new Set<string>();
+    (schedule.groups || []).forEach((g) => {
+      const groupProgramMatch = selectedProgramId === 'ALL' || g.programId === selectedProgramId;
+      const groupInClassroom =
+        selectedClassroomId === 'ALL' ? groupProgramMatch : matchingGroupIds.has(g.id);
+
+      if (groupInClassroom || (selectedClassroomId === 'ALL' && matchingGroupIds.has(g.id))) {
+        (g.lessons || []).forEach((lesson) => {
+          if (lesson.exerciseType === 'pronunciation' && lesson.topicName) {
+            allowedTopics.add(lesson.topicName.trim());
+          }
+        });
+      }
+    });
+
+    if (allowedTopics.size === 0) {
+      return pronSubjects;
+    }
+    const filtered = pronSubjects.filter((s) => allowedTopics.has(s.subjectName.trim()));
+    return filtered.length > 0 ? filtered : pronSubjects;
+  }, [schedule, pronSubjects, selectedProgramId, selectedClassroomId]);
+
+  useEffect(() => {
+    if (filteredPronTopics.length === 0) return;
+    const stillValid = filteredPronTopics.some((s) => s.subjectName === selectedPronSubjectName);
+    if (!stillValid) {
+      const firstSubj = filteredPronTopics[0];
+      setSelectedPronSubjectName(firstSubj.subjectName);
+      if (firstSubj.items[0]) {
+        setSelectedPronItemId(firstSubj.items[0].id);
+      }
+    }
+  }, [filteredPronTopics, selectedPronSubjectName]);
+
+  const selectedPronSubject = useMemo(
+    () =>
+      filteredPronTopics.find((s) => s.subjectName === selectedPronSubjectName) ||
+      filteredPronTopics[0] ||
+      null,
+    [filteredPronTopics, selectedPronSubjectName]
+  );
+
+  const selectedPronItem = useMemo<SpokePronunciationItem | null>(() => {
+    if (!selectedPronSubject || !selectedPronSubject.items.length) return null;
+    return (
+      selectedPronSubject.items.find((it) => it.id === selectedPronItemId) ||
+      selectedPronSubject.items[0]
+    );
+  }, [selectedPronSubject, selectedPronItemId]);
+
+  const selectedPronIndex = useMemo(() => {
+    if (!selectedPronSubject || !selectedPronItem) return 1;
+    const idx = selectedPronSubject.items.findIndex((it) => it.id === selectedPronItem.id);
+    return idx >= 0 ? idx + 1 : 1;
+  }, [selectedPronSubject, selectedPronItem]);
+
   const activeEx = config.activeExercise;
   const isRoundActive = activeEx?.status === 'active';
-  const rosterSource: LiveExerciseRosterSource =
-    config.rosterSource === 'settings' ? 'settings' : 'spoke_registrants';
 
   // Real-time tracking: who solved vs who is still connected & hasn't solved
   const solvedKeysAndNames = useMemo(() => {
@@ -336,123 +419,83 @@ export default function LiveExerciseManagerPanel({
     });
   }, [connectedStudents, solvedKeysAndNames]);
 
-  // Expected roster students according to selected verification mode (spoke_registrants vs settings)
-  const expectedRosterStudents = useMemo<Array<{ id: string; name: string; sourceLabel: string }>>(() => {
-    const seen = new Set<string>();
-    const list: Array<{ id: string; name: string; sourceLabel: string }> = [];
+  const canSendCurrentSelection =
+    exerciseMode === 'pronunciation' ? Boolean(selectedPronSubject && selectedPronItem) : Boolean(selectedSubject && selectedExercise);
 
-    if (rosterSource === 'settings') {
-      settingsStudents.forEach((s) => {
-        const cleanName = String(s.name || '').trim();
-        const cleanId = String(s.sheet || '').trim();
-        if (!cleanName && !cleanId) return;
-        const key = `${normalizeArabicText(cleanName)}__${cleanId}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        list.push({ id: cleanId, name: cleanName || `#${cleanId}`, sourceLabel: 'ورقة Settings' });
-      });
-      return list;
+  const togglePreviewPronAudio = async (item: SpokePronunciationItem) => {
+    if (isPlayingPreviewAudio && previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+      setIsPlayingPreviewAudio(false);
+      return;
     }
-
-    const effProgId =
-      selectedProgramId !== 'ALL' ? selectedProgramId : activeEx.programId || 'ALL';
-    const effClsId =
-      selectedClassroomId !== 'ALL' ? selectedClassroomId : activeEx.classroomId || 'ALL';
-
-    const progNameRaw =
-      effProgId !== 'ALL'
-        ? availablePrograms.find((p) => p.id === effProgId)?.name || activeEx.programName || ''
-        : '';
-    const clsNameRaw =
-      effClsId !== 'ALL'
-        ? (schedule?.classrooms || []).find((c) => c.id === effClsId)?.name || activeEx.classroomName || ''
-        : '';
-
-    const effProgNorm = normalizeArabicText(progNameRaw);
-    const effClsNorm = normalizeArabicText(clsNameRaw);
-
-    spokeRegistrants.forEach((r) => {
-      const cleanName = String(r.name || '').trim();
-      const cleanId = String(r.id || '').trim();
-      if (!cleanName) return;
-
-      const statusNorm = normalizeArabicText(String(r.status || ''));
-      const isEnabled =
-        !statusNorm || statusNorm.includes('مفعل') || statusNorm === 'active' || statusNorm === 'enabled';
-      if (!isEnabled) return;
-
-      if (effProgId !== 'ALL') {
-        const regProg = String(r.programId || '').trim();
-        const regProgNorm = normalizeArabicText(regProg);
-        const matchesProg =
-          regProg === effProgId || (effProgNorm !== '' && regProgNorm === effProgNorm);
-        if (!matchesProg) return;
-      }
-
-      if (effClsId !== 'ALL') {
-        const regCls = String(r.classroomId || '').trim();
-        const regClsNorm = normalizeArabicText(regCls);
-        const matchesCls =
-          regCls === effClsId || (effClsNorm !== '' && regClsNorm === effClsNorm);
-        if (!matchesCls) return;
-      }
-
-      const key = `${normalizeArabicText(cleanName)}__${cleanId}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      list.push({
-        id: cleanId,
-        name: cleanName,
-        sourceLabel: [r.programId, r.classroomId].filter(Boolean).join(' • ') || 'ID registrants',
-      });
-    });
-
-    return list;
-  }, [
-    rosterSource,
-    settingsStudents,
-    spokeRegistrants,
-    selectedProgramId,
-    selectedClassroomId,
-    activeEx.programId,
-    activeEx.programName,
-    activeEx.classroomId,
-    activeEx.classroomName,
-    availablePrograms,
-    schedule,
-  ]);
-
-  const connectedLookup = useMemo(() => {
-    const names = new Set<string>();
-    const sheets = new Set<string>();
-    (connectedStudents || []).forEach((stu) => {
-      const n1 = normalizeArabicText(String(stu.studentName || '').trim());
-      const n2 = normalizeArabicText(String(stu.username || '').trim());
-      const sh = String(stu.sheetNumber || '').trim();
-      if (n1) names.add(n1);
-      if (n2) names.add(n2);
-      if (sh) sheets.add(sh);
-    });
-    submissions.forEach((s) => {
-      const n = normalizeArabicText(String(s.studentName || '').trim());
-      const sh = String(s.sheetNumber || '').trim();
-      if (n) names.add(n);
-      if (sh) sheets.add(sh);
-    });
-    return { names, sheets };
-  }, [connectedStudents, submissions]);
-
-  const absentStudents = useMemo(() => {
-    return expectedRosterStudents.filter((stu) => {
-      const nm = normalizeArabicText(stu.name);
-      const id = String(stu.id || '').trim();
-      if (id && connectedLookup.sheets.has(id)) return false;
-      if (nm && connectedLookup.names.has(nm)) return false;
-      return true;
-    });
-  }, [expectedRosterStudents, connectedLookup]);
+    const candidates = item.audioUrl ? getAlternativeSpokeAudioUrls(item.audioUrl, false) : [];
+    for (const url of candidates) {
+      try {
+        const audio = new Audio(url);
+        previewAudioRef.current = audio;
+        audio.onended = () => setIsPlayingPreviewAudio(false);
+        audio.onerror = () => setIsPlayingPreviewAudio(false);
+        await audio.play();
+        setIsPlayingPreviewAudio(true);
+        return;
+      } catch {}
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(item.autoReadText || item.word);
+        u.lang = 'ar-SA';
+        u.onstart = () => setIsPlayingPreviewAudio(true);
+        u.onend = () => setIsPlayingPreviewAudio(false);
+        window.speechSynthesis.speak(u);
+      } catch {}
+    }
+  };
 
   const handleSendExercise = async () => {
+    if (exerciseMode === 'pronunciation') {
+      if (!selectedPronSubject || !selectedPronItem) {
+        notify('يرجى اختيار موضوع وكلمة نطق أولاً', 'error');
+        return;
+      }
+      setIsSending(true);
+      setSubmissions([]);
+      try {
+        const progName =
+          selectedProgramId === 'ALL'
+            ? 'جميع البرامج'
+            : availablePrograms.find((p) => p.id === selectedProgramId)?.name || '';
+        const clsName =
+          selectedClassroomId === 'ALL'
+            ? 'جميع الفصول'
+            : availableClassrooms.find((c) => c.id === selectedClassroomId)?.name || '';
+
+        await startLivePronunciationExercise({
+          spokeWebhookUrl: webhookDraft,
+          programId: selectedProgramId === 'ALL' ? '' : selectedProgramId,
+          programName: progName,
+          classroomId: selectedClassroomId === 'ALL' ? '' : selectedClassroomId,
+          classroomName: clsName,
+          subjectName: selectedPronSubject.subjectName,
+          itemNumber: selectedPronIndex,
+          item: selectedPronItem,
+          showResultsToStudents: activeEx.showResultsToStudents,
+          syncToSpoke2: activeEx.syncToSpoke2,
+        });
+        notify(
+          `تم إرسال تمرين النطق «${selectedPronItem.word}» (${selectedPronSubject.subjectName}) لجميع الطلاب!`,
+          'success'
+        );
+        setOpenResultsSection(true);
+      } catch (err: any) {
+        notify(err?.message || 'تعذر إرسال تمرين النطق للطلاب', 'error');
+      } finally {
+        setIsSending(false);
+      }
+      return;
+    }
+
     if (!selectedSubject || !selectedExercise) {
       notify('يرجى اختيار موضوع وتمرين أولاً', 'error');
       return;
@@ -502,13 +545,12 @@ export default function LiveExerciseManagerPanel({
     roundSnapshot?: LiveExerciseActiveState;
     submissionsList?: LiveExerciseSubmissionRecord[];
     notSolvedList?: LiveConnectedStudent[];
-    absentList?: Array<{ id: string; name: string; sourceLabel?: string }>;
     autoClosed?: boolean;
   }): LiveExerciseSheetRecord => {
     const exState = opts?.roundSnapshot || activeEx;
+    const exType: LiveExerciseType = exState.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
     const subs = opts?.submissionsList || submissions;
     const pendingList = opts?.notSolvedList ?? notSolvedStudents;
-    const absentList = opts?.absentList ?? absentStudents;
 
     const avgPct =
       subs.length > 0
@@ -540,13 +582,6 @@ export default function LiveExerciseManagerPanel({
           .join(' ، ')}`
       );
     }
-    if (absentList.length > 0) {
-      notSolvedSegments.push(
-        `غائب عن البث: ${absentList
-          .map((s) => `${s.name}${s.id ? ` (${s.id})` : ''}`)
-          .join(' ، ')}`
-      );
-    }
     const notSolvedNames = notSolvedSegments.join(' || ');
 
     const snapshotsLinks = subs
@@ -555,34 +590,51 @@ export default function LiveExerciseManagerPanel({
       .join(' | ');
 
     const notSolvedCount =
-      (pendingList.length > 0 ? pendingList.length : timedOutEntries.length) + absentList.length;
-
-    const rosterLabel =
-      rosterSource === 'settings' ? 'قائمة Settings' : 'قائمة ID registrants';
+      pendingList.length > 0 ? pendingList.length : timedOutEntries.length;
 
     const summaryParts = [
+      exType === 'pronunciation' ? 'تمرين نطق' : 'تمرين وصل',
       `أجاب ${voluntarySolvedCount} من ${connectedStudents.length} متصل`,
       `متوسط ${avgPct}%`,
     ];
-    if (expectedRosterStudents.length > 0) {
-      summaryParts.push(`غائب ${absentList.length} من ${expectedRosterStudents.length}`);
-    }
 
     const noteParts = [
-      exState.syncToSpoke2 ? 'متزامن مع answers 2' : 'النظام الحالي فقط',
-      rosterLabel,
+      exState.syncToSpoke2
+        ? exType === 'pronunciation'
+          ? 'متزامن مع spoke-2 (النطق)'
+          : 'متزامن مع answers 2'
+        : 'النظام الحالي فقط',
     ];
     if (opts?.autoClosed) {
       noteParts.push('حفظ تلقائي عند الإغلاق');
     }
 
+    const exerciseTitle =
+      exType === 'pronunciation'
+        ? `نطق: ${exState.pronunciationItem?.word || exState.questionText}`
+        : `ت${exState.exerciseNumber}: ${getMatchingQuestionPlainText(exState.questionText)}`;
+
+    const structuredScores = subs.map((s) => ({
+      id: s.sheetNumber || '',
+      name: s.studentName,
+      pct: Number(s.percentage || 0),
+      grade: s.grade || '',
+      type: exType,
+    }));
+    const rawJson = JSON.stringify(structuredScores);
+    const dailyScoresJson = rawJson.length <= 45000 ? rawJson : JSON.stringify(structuredScores.slice(0, 200));
+
     return {
       timestamp: new Date().toLocaleString('ar-SA'),
       roundId: exState.roundId,
+      exerciseType: exType,
       programName: exState.programName || '',
       classroomName: exState.classroomName || '',
-      subjectName: exState.subjectName || selectedSubject?.subjectName || '',
-      exerciseTitle: `ت${exState.exerciseNumber}: ${getMatchingQuestionPlainText(exState.questionText)}`,
+      subjectName:
+        exState.subjectName ||
+        (exType === 'pronunciation' ? selectedPronSubject?.subjectName : selectedSubject?.subjectName) ||
+        '',
+      exerciseTitle,
       totalConnected: connectedStudents.length,
       totalSolved: subs.length,
       notSolvedCount,
@@ -591,6 +643,7 @@ export default function LiveExerciseManagerPanel({
       notSolvedNames,
       snapshotsLinks,
       notes: noteParts.join(' | '),
+      dailyScoresJson,
     };
   };
 
@@ -599,16 +652,24 @@ export default function LiveExerciseManagerPanel({
     setIsClosingExercise(true);
     try {
       const roundSnapshot = activeEx;
+      const exType: LiveExerciseType =
+        roundSnapshot?.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
       const currentRoundId = roundSnapshot?.roundId;
-      const totalPairs = Math.max(1, (roundSnapshot?.pairs || []).length);
+      const totalPairs =
+        exType === 'pronunciation'
+          ? Math.max(1, Number(roundSnapshot?.pronunciationItem?.repeatCount || 1))
+          : Math.max(1, (roundSnapshot?.pairs || []).length);
       const pendingToGrade = [...notSolvedStudents];
-      const absentSnapshot = [...absentStudents];
 
       await closeLiveMatchingExercise();
 
       const missedRecords: LiveExerciseSubmissionRecord[] = [];
       if (currentRoundId && pendingToGrade.length > 0) {
-        const formulaString = `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`;
+        const targetWord = roundSnapshot?.pronunciationItem?.word || roundSnapshot?.questionText || '';
+        const formulaString =
+          exType === 'pronunciation'
+            ? `نطق «${targetWord}» (0%) — لم يُجب قبل الإغلاق`
+            : `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`;
         pendingToGrade.forEach((stu) => {
           const sName = String(stu.studentName || stu.username || '').trim();
           const sSheet = String(stu.sheetNumber || '').trim();
@@ -616,6 +677,7 @@ export default function LiveExerciseManagerPanel({
           missedRecords.push({
             id: `${currentRoundId}_${sSheet || normalizeArabicText(sName)}`,
             roundId: currentRoundId,
+            exerciseType: exType,
             studentKey: sSheet || normalizeArabicText(sName),
             studentName: sName,
             sheetNumber: sSheet,
@@ -626,6 +688,8 @@ export default function LiveExerciseManagerPanel({
             wrongCount: totalPairs,
             percentage: 0,
             formulaString,
+            targetWord: exType === 'pronunciation' ? targetWord : undefined,
+            grade: exType === 'pronunciation' ? 'لم يُجب' : undefined,
             spokeSynced: false,
             submittedAt: Date.now(),
           });
@@ -635,15 +699,26 @@ export default function LiveExerciseManagerPanel({
           missedRecords.map((rec) =>
             submitLiveMatchingStudentResult({
               roundId: rec.roundId,
+              exerciseType: exType,
               studentName: rec.studentName,
               sheetNumber: rec.sheetNumber,
+              programId: roundSnapshot.programId,
+              programName: roundSnapshot.programName,
+              classroomId: roundSnapshot.classroomId,
+              classroomName: roundSnapshot.classroomName,
               subjectName: rec.subjectName,
               exerciseNumber: rec.exerciseNumber,
+              exerciseTitle:
+                exType === 'pronunciation'
+                  ? `نطق: ${targetWord}`
+                  : `وصل ${rec.exerciseNumber}`,
               totalPairs: rec.totalPairs,
               correctCount: 0,
               wrongCount: rec.wrongCount,
               percentage: 0,
               formulaString: rec.formulaString,
+              targetWord: rec.targetWord,
+              grade: rec.grade,
               spokeSynced: false,
             })
           )
@@ -670,7 +745,6 @@ export default function LiveExerciseManagerPanel({
           roundSnapshot,
           submissionsList: mergedSubs,
           notSolvedList: [],
-          absentList: absentSnapshot,
           autoClosed: true,
         });
         const saveRes = await saveLiveExerciseResultToSheetApi(sheetRecord);
@@ -803,12 +877,24 @@ export default function LiveExerciseManagerPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isSending || !selectedExercise}
+              disabled={isSending || !canSendCurrentSelection}
               onClick={handleSendExercise}
-              className="px-4 py-2.5 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-slate-950 font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg shadow-teal-500/20 transition cursor-pointer"
+              className={`px-4 py-2.5 rounded-xl disabled:opacity-50 font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg transition cursor-pointer ${
+                exerciseMode === 'pronunciation'
+                  ? 'bg-violet-500 hover:bg-violet-400 text-slate-950 shadow-violet-500/20'
+                  : 'bg-teal-500 hover:bg-teal-400 text-slate-950 shadow-teal-500/20'
+              }`}
             >
               {isSending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-              <span>{isRoundActive ? 'إرسال تمرين جديد للطلاب' : 'تشغيل وإرسال التمرين للطلاب'}</span>
+              <span>
+                {exerciseMode === 'pronunciation'
+                  ? isRoundActive
+                    ? 'إرسال كلمة نطق جديدة للطلاب'
+                    : 'تشغيل وإرسال تمرين النطق للطلاب'
+                  : isRoundActive
+                  ? 'إرسال تمرين جديد للطلاب'
+                  : 'تشغيل وإرسال التمرين للطلاب'}
+              </span>
             </button>
 
             {isRoundActive && (
@@ -895,22 +981,24 @@ export default function LiveExerciseManagerPanel({
                 <span>إظهار الدرجة للطالب: {activeEx.showResultsToStudents ? 'نعم' : 'لا'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() =>
-                  updateLiveExerciseOptions({
-                    captureSnapshot: !activeEx.captureSnapshot,
-                  })
-                }
-                className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
-                  activeEx.captureSnapshot
-                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                }`}
-              >
-                <Camera className="w-3.5 h-3.5" />
-                <span>التقاط صورة للحل وحفظها: {activeEx.captureSnapshot ? 'نعم' : 'لا'}</span>
-              </button>
+              {exerciseMode === 'matching' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateLiveExerciseOptions({
+                      captureSnapshot: !activeEx.captureSnapshot,
+                    })
+                  }
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
+                    activeEx.captureSnapshot
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>التقاط صورة للحل وحفظها: {activeEx.captureSnapshot ? 'نعم' : 'لا'}</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -926,7 +1014,7 @@ export default function LiveExerciseManagerPanel({
                 }`}
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                <span>ترحيل نسخة لورقة answers 2 في spoke-2: {activeEx.syncToSpoke2 ? 'نعم' : 'لا'}</span>
+                <span>ترحيل نسخة لـ spoke-2 أثناء التمرين: {activeEx.syncToSpoke2 ? 'نعم' : 'لا'}</span>
               </button>
 
               <button
@@ -941,69 +1029,6 @@ export default function LiveExerciseManagerPanel({
                 <span>تهيئة ورقة Live-Exercises-Results</span>
               </button>
             </div>
-
-            {/* Dual Attendance / Roster Verification Source Selector */}
-            <div className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="text-[11px] font-black text-slate-300 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-teal-400" />
-                  <span>نظام التحقق من الحاضر والغائب (مصدر قائمة الطلاب):</span>
-                </label>
-                <button
-                  type="button"
-                  disabled={isLoadingRoster || isLoadingSpoke}
-                  onClick={() => {
-                    loadSpokeData();
-                    loadSettingsStudents();
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3 h-3 ${isLoadingRoster || isLoadingSpoke ? 'animate-spin' : ''}`} />
-                  <span>تحديث القوائم</span>
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => updateLiveExerciseRosterSource('spoke_registrants')}
-                  className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
-                    rosterSource === 'spoke_registrants'
-                      ? 'bg-teal-500/15 border-teal-500/50 text-teal-200'
-                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs font-black">
-                    <span>1) طلاب spoke-2 (ID registrants)</span>
-                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-[10px] font-mono">
-                      {spokeRegistrants.length}
-                    </span>
-                  </div>
-                  <div className="text-[10px] opacity-80 mt-0.5">
-                    يتحقق تلقائياً من المسجلين المفعّلين حسب البرنامج والفصل المحدد
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => updateLiveExerciseRosterSource('settings')}
-                  className={`p-2.5 rounded-xl border text-right transition cursor-pointer ${
-                    rosterSource === 'settings'
-                      ? 'bg-indigo-500/15 border-indigo-500/50 text-indigo-200'
-                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs font-black">
-                    <span>2) طلاب النظام الحالي (ورقة Settings)</span>
-                    <span className="px-1.5 py-0.5 rounded bg-slate-900 text-[10px] font-mono">
-                      {settingsStudents.length}
-                    </span>
-                  </div>
-                  <div className="text-[10px] opacity-80 mt-0.5">
-                    يقارن المتصلين في البث بأسماء وأرقام الطلاب في ورقة Settings
-                  </div>
-                </button>
-              </div>
-            </div>
           </div>
         )}
       </div>
@@ -1015,12 +1040,17 @@ export default function LiveExerciseManagerPanel({
           onClick={() => setOpenSelectorSection((v) => !v)}
           className="w-full px-4 py-3 flex items-center justify-between gap-3 bg-slate-900/60 hover:bg-slate-900 transition cursor-pointer"
         >
-          <div className="flex items-center gap-2 text-xs sm:text-sm font-black text-white">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-black text-white">
             <BookOpen className="w-4 h-4 text-teal-400" />
-            <span>اختيار تمرين الوصل من نظام spoke-2 (حسب البرنامج والفصل)</span>
-            {subjects.length > 0 && (
+            <span>اختيار التمرين من نظام spoke-2 (حسب البرنامج والفصل)</span>
+            {exerciseMode === 'matching' && subjects.length > 0 && (
               <span className="px-2 py-0.5 rounded-lg bg-teal-500/15 text-teal-300 text-[11px]">
-                {filteredMatchingTopics.length} موضوع
+                {filteredMatchingTopics.length} موضوع وصل
+              </span>
+            )}
+            {exerciseMode === 'pronunciation' && pronSubjects.length > 0 && (
+              <span className="px-2 py-0.5 rounded-lg bg-violet-500/15 text-violet-300 text-[11px]">
+                {filteredPronTopics.length} موضوع نطق
               </span>
             )}
           </div>
@@ -1031,6 +1061,33 @@ export default function LiveExerciseManagerPanel({
 
         {openSelectorSection && (
           <div className="p-4 space-y-3">
+            {/* Exercise Type Switcher */}
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-900/90 border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setExerciseMode('matching')}
+                className={`px-3 py-2 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  exerciseMode === 'matching'
+                    ? 'bg-teal-500 text-slate-950 shadow'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>تمرين الوصل والمطابقة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setExerciseMode('pronunciation')}
+                className={`px-3 py-2 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  exerciseMode === 'pronunciation'
+                    ? 'bg-violet-500 text-slate-950 shadow'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Mic className="w-3.5 h-3.5" />
+                <span>تمرين النطق والمخارج الصوتية</span>
+              </button>
+            </div>
             {spokeError && (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-between gap-2">
                 <span>{spokeError}</span>
@@ -1113,63 +1170,123 @@ export default function LiveExerciseManagerPanel({
                 </select>
               </div>
 
-              {/* 3. Matching Subject */}
-              <div className="space-y-1">
-                <label className="text-[11px] font-bold text-slate-400 block">3. موضوع الدرس (ورقة وصل):</label>
-                <select
-                  value={selectedSubject?.subjectName || ''}
-                  onChange={(e) => {
-                    const nextName = e.target.value;
-                    setSelectedSubjectName(nextName);
-                    const found = filteredMatchingTopics.find((s) => s.subjectName === nextName);
-                    if (found?.exercises[0]) {
-                      setSelectedExerciseNumber(found.exercises[0].exerciseNumber);
-                    }
-                  }}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-teal-500"
-                >
-                  {filteredMatchingTopics.length === 0 ? (
-                    <option value="">لا توجد مواضيع محملة</option>
-                  ) : (
-                    filteredMatchingTopics.map((s) => (
-                      <option key={s.id} value={s.subjectName}>
-                        {s.subjectName} ({s.exercises.length} تمارين)
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
+              {exerciseMode === 'matching' ? (
+                <>
+                  {/* 3. Matching Subject */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">3. موضوع الدرس (ورقة وصل):</label>
+                    <select
+                      value={selectedSubject?.subjectName || ''}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSelectedSubjectName(nextName);
+                        const found = filteredMatchingTopics.find((s) => s.subjectName === nextName);
+                        if (found?.exercises[0]) {
+                          setSelectedExerciseNumber(found.exercises[0].exerciseNumber);
+                        }
+                      }}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-teal-500"
+                    >
+                      {filteredMatchingTopics.length === 0 ? (
+                        <option value="">لا توجد مواضيع محملة</option>
+                      ) : (
+                        filteredMatchingTopics.map((s) => (
+                          <option key={s.id} value={s.subjectName}>
+                            {s.subjectName} ({s.exercises.length} تمارين)
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
 
-              {/* 4. Exercise Number */}
-              <div className="space-y-1">
-                <label className="text-[11px] font-bold text-slate-400 block">4. رقم التمرين:</label>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={selectedExercise?.exerciseNumber || 1}
-                    onChange={(e) => setSelectedExerciseNumber(Number(e.target.value))}
-                    className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-teal-500"
-                  >
-                    {(selectedSubject?.exercises || []).map((ex) => (
-                      <option key={ex.id} value={ex.exerciseNumber}>
-                        تمرين {ex.exerciseNumber} — {getMatchingQuestionPlainText(ex.questionText).slice(0, 32)}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={isLoadingSpoke}
-                    onClick={() => loadSpokeData()}
-                    title="تحديث قائمة التمارين من spoke-2"
-                    className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-teal-400 cursor-pointer shrink-0"
-                  >
-                    <RefreshCw className={`w-4 h-4 ${isLoadingSpoke ? 'animate-spin' : ''}`} />
-                  </button>
-                </div>
-              </div>
+                  {/* 4. Exercise Number */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">4. رقم التمرين:</label>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={selectedExercise?.exerciseNumber || 1}
+                        onChange={(e) => setSelectedExerciseNumber(Number(e.target.value))}
+                        className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-teal-500"
+                      >
+                        {(selectedSubject?.exercises || []).map((ex) => (
+                          <option key={ex.id} value={ex.exerciseNumber}>
+                            تمرين {ex.exerciseNumber} — {getMatchingQuestionPlainText(ex.questionText).slice(0, 32)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isLoadingSpoke}
+                        onClick={() => loadSpokeData()}
+                        title="تحديث قائمة التمارين من spoke-2"
+                        className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-teal-400 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isLoadingSpoke ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* 3. Pronunciation Subject */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">3. موضوع الدرس (النطق):</label>
+                    <select
+                      value={selectedPronSubject?.subjectName || ''}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSelectedPronSubjectName(nextName);
+                        const found = filteredPronTopics.find((s) => s.subjectName === nextName);
+                        if (found?.items[0]) {
+                          setSelectedPronItemId(found.items[0].id);
+                        }
+                      }}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-violet-500"
+                    >
+                      {filteredPronTopics.length === 0 ? (
+                        <option value="">لا توجد دروس نطق محملة</option>
+                      ) : (
+                        filteredPronTopics.map((s) => (
+                          <option key={s.id} value={s.subjectName}>
+                            {s.subjectName} ({s.items.length} مفردات)
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  {/* 4. Pronunciation Word / Letter Item */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">4. الكلمة أو الحرف:</label>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={selectedPronItem?.id || ''}
+                        onChange={(e) => setSelectedPronItemId(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-violet-500"
+                      >
+                        {(selectedPronSubject?.items || []).map((it, idx) => (
+                          <option key={it.id} value={it.id}>
+                            {idx + 1}. {it.word} ({it.category})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isLoadingSpoke}
+                        onClick={() => loadSpokeData()}
+                        title="تحديث قائمة الدروس من spoke-2"
+                        className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-violet-400 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isLoadingSpoke ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
-            {/* Selected Exercise Quick Preview */}
-            {selectedExercise && (
+            {/* Selected Matching Exercise Quick Preview */}
+            {exerciseMode === 'matching' && selectedExercise && (
               <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="font-black text-amber-300">
@@ -1204,11 +1321,53 @@ export default function LiveExerciseManagerPanel({
                 </div>
               </div>
             )}
+
+            {/* Selected Pronunciation Item Quick Preview */}
+            {exerciseMode === 'pronunciation' && selectedPronItem && (
+              <div className="p-3.5 rounded-xl bg-slate-900/90 border border-violet-500/30 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-lg font-black text-white">{selectedPronItem.word}</span>
+                    {selectedPronItem.meaning && (
+                      <span className="text-xs font-bold text-teal-300">({selectedPronItem.meaning})</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-violet-300 font-bold">
+                      {selectedPronItem.category}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-indigo-300 font-bold">
+                      {formatPronunciationDifficultyLabel(selectedPronItem.difficultyLevel)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-amber-300 font-bold">
+                      التكرار: {selectedPronItem.repeatCount}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-sky-300 font-bold">
+                      {selectedPronItem.recordingDuration}ث
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => togglePreviewPronAudio(selectedPronItem)}
+                      className="px-2.5 py-0.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      {isPlayingPreviewAudio ? <Pause className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                      <span>{isPlayingPreviewAudio ? 'إيقاف' : 'استماع'}</span>
+                    </button>
+                  </div>
+                </div>
+                {selectedPronItem.makhrajTip && (
+                  <div className="text-[11px] text-slate-300 bg-slate-950/70 px-3 py-1.5 rounded-lg border border-slate-800">
+                    <strong className="text-violet-300">إرشاد المخرج: </strong>
+                    {selectedPronItem.makhrajTip}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* ==================== SECTION 3: LIVE RESULTS & STUDENT TRACKING ==================== */}
+      {/* ==================== SECTION 3: UNIFIED LIVE RESULTS & STUDENT TRACKING ==================== */}
       <div className="rounded-2xl bg-slate-950/70 border border-slate-800 overflow-hidden">
         <button
           type="button"
@@ -1223,9 +1382,6 @@ export default function LiveExerciseManagerPanel({
             </span>
             <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[11px]">
               متبقي {notSolvedStudents.length}
-            </span>
-            <span className="px-2 py-0.5 rounded-lg bg-rose-500/15 text-rose-300 text-[11px]">
-              غائب {absentStudents.length}
             </span>
           </div>
           {openResultsSection ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
@@ -1259,18 +1415,6 @@ export default function LiveExerciseManagerPanel({
                 >
                   <Clock className="w-3.5 h-3.5" />
                   <span>لم يحلوا بعد ({notSolvedStudents.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setResultsTab((prev) => (prev === 'absent' ? null : 'absent'))}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer ${
-                    resultsTab === 'absent'
-                      ? 'bg-rose-600 text-white'
-                      : 'bg-slate-900 text-slate-300 border border-slate-700'
-                  }`}
-                >
-                  <UserX className="w-3.5 h-3.5" />
-                  <span>غائبون / لم يدخلوا البث ({absentStudents.length})</span>
                 </button>
                 {mode === 'admin' && (
                   <button
@@ -1306,7 +1450,7 @@ export default function LiveExerciseManagerPanel({
               </button>
             </div>
 
-            {/* Tab 1: Solved Students + Snapshots */}
+            {/* Tab 1: Solved Students (Matching + Pronunciation) */}
             {resultsTab === 'solved' && (
               <div className="space-y-2 max-h-80 overflow-y-auto custom-scrollbar">
                 {submissions.length === 0 ? (
@@ -1316,13 +1460,14 @@ export default function LiveExerciseManagerPanel({
                 ) : (
                   submissions.map((sub) => {
                     const imgSrc = sub.snapshotPreview || sub.snapshotUrl;
+                    const isPron = sub.exerciseType === 'pronunciation';
                     return (
                       <div
                         key={sub.id}
                         className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-3"
                       >
-                        <div className="space-y-0.5">
-                          <div className="flex items-center gap-2">
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-xs sm:text-sm font-black text-white">
                               {sub.studentName}
                             </span>
@@ -1331,9 +1476,23 @@ export default function LiveExerciseManagerPanel({
                                 #{sub.sheetNumber}
                               </span>
                             )}
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
+                                isPron
+                                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                                  : 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                              }`}
+                            >
+                              {isPron ? 'نطق' : 'وصل'}
+                            </span>
+                            {sub.grade && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold">
+                                {sub.grade}
+                              </span>
+                            )}
                             {sub.spokeSynced && (
                               <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 text-[10px] font-bold">
-                                answers 2 ✓
+                                spoke-2 ✓
                               </span>
                             )}
                             {sub.formulaString.includes('لم يُجب قبل الإغلاق') && (
@@ -1342,12 +1501,31 @@ export default function LiveExerciseManagerPanel({
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-slate-400 font-mono">
-                            {sub.formulaString}
-                          </div>
+                          {isPron ? (
+                            <div className="text-[11px] text-slate-300 space-y-0.5">
+                              <div>
+                                <span className="text-slate-400">المطلوب: </span>
+                                <strong className="text-white">{sub.targetWord || sub.subjectName}</strong>
+                                {sub.detectedWord && (
+                                  <>
+                                    <span className="text-slate-500 mx-1.5">|</span>
+                                    <span className="text-slate-400">المسموع: </span>
+                                    <span className="text-violet-300 font-bold">{sub.detectedWord}</span>
+                                  </>
+                                )}
+                              </div>
+                              {sub.feedback && (
+                                <div className="text-[10px] text-slate-400">{sub.feedback}</div>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-400 font-mono">
+                              {sub.formulaString}
+                            </div>
+                          )}
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 shrink-0">
                           {imgSrc && (
                             <button
                               type="button"
@@ -1409,130 +1587,106 @@ export default function LiveExerciseManagerPanel({
               </div>
             )}
 
-            {/* Tab 3: Absent Students (Not Entered Live Broadcast vs Active Roster) */}
-            {resultsTab === 'absent' && (
-              <div className="space-y-2.5">
-                <div className="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <div className="flex flex-wrap items-center gap-2 font-bold text-slate-300">
-                    <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-                      المصدر:{' '}
-                      {rosterSource === 'settings'
-                        ? 'ورقة Settings'
-                        : 'spoke-2 (ID registrants)'}
-                    </span>
-                    <span>
-                      المسجلون: {expectedRosterStudents.length} | الحاضرون:{' '}
-                      {Math.max(0, expectedRosterStudents.length - absentStudents.length)} | الغائبون:{' '}
-                      <strong className="text-rose-300">{absentStudents.length}</strong>
-                    </span>
+            {/* Tab 3: Saved Google Sheet History (Unified across exercise types) */}
+            {resultsTab === 'sheet' && (
+              <div className="space-y-2">
+                {sheetHistory.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {[
+                      { id: 'all', label: 'الكل' },
+                      { id: 'matching', label: 'الوصل' },
+                      { id: 'pronunciation', label: 'النطق' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setSheetFilterType(f.id as any)}
+                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                          sheetFilterType === f.id
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-900 text-slate-400 border border-slate-800'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
                   </div>
-                  <button
-                    type="button"
-                    disabled={isLoadingRoster || isLoadingSpoke}
-                    onClick={() => {
-                      if (rosterSource === 'settings') loadSettingsStudents();
-                      else loadSpokeData();
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold flex items-center gap-1 cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={`w-3 h-3 ${isLoadingRoster || isLoadingSpoke ? 'animate-spin' : ''}`}
-                    />
-                    <span>تحديث القائمة</span>
-                  </button>
-                </div>
+                )}
 
                 <div className="space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
-                  {expectedRosterStudents.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">
-                      {rosterSource === 'spoke_registrants'
-                        ? 'لا يوجد طلاب مسجلون مفعّلون مطابقون للبرنامج والفصل المحدد في ورقة ID registrants.'
-                        : 'لا توجد أسماء طلاب محملة من ورقة Settings بعد.'}
+                  {isLoadingSheet ? (
+                    <div className="p-6 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>جاري تحميل سجل ورقة Live-Exercises-Results...</span>
                     </div>
-                  ) : absentStudents.length === 0 ? (
-                    <div className="p-6 text-center text-xs text-emerald-300 bg-emerald-500/10 rounded-xl border border-emerald-500/30 font-bold">
-                      جميع الطلاب المسجلين في القائمة ({expectedRosterStudents.length}) حاضرون في البث حالياً!
+                  ) : sheetError ? (
+                    <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs space-y-2">
+                      <div className="font-black text-amber-300">
+                        {sheetNeedsUpdate
+                          ? '⚠️ رابط Google Apps Script الحالي يحتاج إلى إعادة نشر بإصدار جديد'
+                          : '⚠️ تعذر تحميل سجل الشيت'}
+                      </div>
+                      <p className="leading-relaxed opacity-90">{sheetError}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={loadSheetHistory}
+                          className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer"
+                        >
+                          إعادة المحاولة الآن
+                        </button>
+                      </div>
+                    </div>
+                  ) : sheetHistory.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">
+                      لا توجد سجلات محفوظة في ورقة Live-Exercises-Results بعد.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {absentStudents.map((stu, i) => (
-                        <div
-                          key={`${stu.id}_${stu.name}_${i}`}
-                          className="p-2.5 rounded-xl bg-slate-900 border border-rose-500/20 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 font-bold text-slate-200 truncate">
-                              <UserX className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                              <span className="truncate">{stu.name}</span>
+                    sheetHistory
+                      .filter((row) => {
+                        if (sheetFilterType === 'all') return true;
+                        const rowType =
+                          row.exerciseType === 'pronunciation' || String(row.exerciseTitle || '').startsWith('نطق:')
+                            ? 'pronunciation'
+                            : 'matching';
+                        return rowType === sheetFilterType;
+                      })
+                      .map((row, idx) => {
+                        const isPronRow =
+                          row.exerciseType === 'pronunciation' || String(row.exerciseTitle || '').startsWith('نطق:');
+                        return (
+                          <div
+                            key={row.roundId || idx}
+                            className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 font-black text-white">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                    isPronRow
+                                      ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                                      : 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
+                                  }`}
+                                >
+                                  {isPronRow ? 'نطق' : 'وصل'}
+                                </span>
+                                <span>
+                                  {row.subjectName} — {row.exerciseTitle}
+                                </span>
+                              </div>
+                              <span className="text-[11px] text-slate-400 font-mono">{row.timestamp}</span>
                             </div>
-                            <div className="text-[10px] text-slate-500 truncate pr-5">
-                              {stu.sourceLabel}
-                            </div>
+                            <div className="text-emerald-300 font-bold">{row.summaryText}</div>
+                            {row.notSolvedNames && (
+                              <div className="text-[11px] text-amber-300">
+                                لم يحلوا: {row.notSolvedNames}
+                              </div>
+                            )}
                           </div>
-                          {stu.id && (
-                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400 font-mono text-[10px] shrink-0">
-                              #{stu.id}
-                            </span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
+                        );
+                      })
                   )}
                 </div>
-              </div>
-            )}
-
-            {/* Tab 4: Saved Google Sheet History */}
-            {resultsTab === 'sheet' && (
-              <div className="space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
-                {isLoadingSheet ? (
-                  <div className="p-6 text-center text-xs text-slate-400 flex items-center justify-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>جاري تحميل سجل ورقة Live-Exercises-Results...</span>
-                  </div>
-                ) : sheetError ? (
-                  <div className="p-4 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs space-y-2">
-                    <div className="font-black text-amber-300">
-                      {sheetNeedsUpdate
-                        ? '⚠️ رابط Google Apps Script الحالي يحتاج إلى إعادة نشر بإصدار جديد'
-                        : '⚠️ تعذر تحميل سجل الشيت'}
-                    </div>
-                    <p className="leading-relaxed opacity-90">{sheetError}</p>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={loadSheetHistory}
-                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer"
-                      >
-                        إعادة المحاولة الآن
-                      </button>
-                    </div>
-                  </div>
-                ) : sheetHistory.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">
-                    لا توجد سجلات محفوظة في ورقة Live-Exercises-Results بعد.
-                  </div>
-                ) : (
-                  sheetHistory.map((row, idx) => (
-                    <div
-                      key={row.roundId || idx}
-                      className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-xs"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-black text-white">
-                          {row.subjectName} — {row.exerciseTitle}
-                        </span>
-                        <span className="text-[11px] text-slate-400 font-mono">{row.timestamp}</span>
-                      </div>
-                      <div className="text-emerald-300 font-bold">{row.summaryText}</div>
-                      {row.notSolvedNames && (
-                        <div className="text-[11px] text-amber-300">
-                          لم يحلوا: {row.notSolvedNames}
-                        </div>
-                      )}
-                    </div>
-                  ))
-                )}
               </div>
             )}
           </div>

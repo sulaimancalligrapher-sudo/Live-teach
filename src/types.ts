@@ -398,6 +398,7 @@ export interface LiveSessionState {
   sessionId: string;
   sessionPin?: string;
   isProgramActive?: boolean;
+  programStartedAt?: number | null;
   streamState?: LiveStreamConfig; // Live Camera & WebRTC Audio/Video Stream (VDO.Ninja integration)
   subtitleState?: LiveSubtitleState; // Independent Script-Followed Multilingual Subtitles (PDF-linked + TTS)
   accessMode?: 'restricted' | 'open'; // 'restricted' (default) = verifies student against chosen roster, 'open' = unrestricted guest entry
@@ -981,6 +982,30 @@ export interface SpokeMatchingSubject {
   exercises: SpokeMatchingExercise[];
 }
 
+export interface SpokePronunciationItem {
+  id: string;
+  lessonSubject: string;
+  category: string; // 'الكلمة' | 'الحرف' | 'الجملة' etc.
+  audioUrl?: string;
+  autoReadText?: string;
+  word: string;
+  meaning?: string;
+  makhrajTip?: string;
+  repeatCount: number;
+  difficultyLevel?: 'easy' | 'medium' | 'hard' | string;
+  recordingDuration: number;
+  allowRetry: boolean;
+  maxRetries: number;
+}
+
+export interface SpokePronunciationSubject {
+  id: string;
+  subjectName: string;
+  items: SpokePronunciationItem[];
+}
+
+export type LiveExerciseType = 'matching' | 'pronunciation';
+
 export interface LiveExerciseConnectionAttempt {
   rightId: string;
   leftId: string;
@@ -992,7 +1017,7 @@ export interface LiveExerciseConnectionAttempt {
 
 export interface LiveExerciseActiveState {
   roundId: string;
-  exerciseType: 'matching';
+  exerciseType: LiveExerciseType;
   status: 'idle' | 'active' | 'closed' | 'exited';
   programId?: string;
   programName?: string;
@@ -1002,6 +1027,7 @@ export interface LiveExerciseActiveState {
   exerciseNumber: number;
   questionText: string;
   pairs: SpokeMatchingPair[];
+  pronunciationItem?: SpokePronunciationItem | null;
   lockOnMistake: boolean;
   showMistakeFeedback: boolean;
   allowSmartReassign: boolean;
@@ -1025,6 +1051,7 @@ export interface LiveExerciseConfigState {
 export interface LiveExerciseSubmissionRecord {
   id: string;
   roundId: string;
+  exerciseType?: LiveExerciseType;
   studentKey: string;
   studentName: string;
   sheetNumber: string;
@@ -1035,8 +1062,37 @@ export interface LiveExerciseSubmissionRecord {
   wrongCount: number;
   percentage: number;
   formulaString: string;
+  targetWord?: string;
+  detectedWord?: string;
+  grade?: string;
+  feedback?: string;
+  makhrajAdvice?: string;
+  repetitionsDetected?: number;
+  requiredRepetitions?: number;
+  engineUsed?: string;
   snapshotUrl?: string;
   snapshotPreview?: string;
+  spokeSynced?: boolean;
+  submittedAt: number;
+}
+
+export interface LiveDailyStudentScoreRecord {
+  id: string;
+  sessionId: string;
+  roundId: string;
+  studentKey: string;
+  studentId: string;
+  studentName: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  exerciseType: LiveExerciseType;
+  subjectName: string;
+  exerciseTitle: string;
+  percentage: number;
+  grade?: string;
+  formulaString: string;
   spokeSynced?: boolean;
   submittedAt: number;
 }
@@ -1045,6 +1101,7 @@ export interface LiveExerciseSheetRecord {
   rowIndex?: number;
   timestamp: string;
   roundId: string;
+  exerciseType?: LiveExerciseType | string;
   programName?: string;
   classroomName?: string;
   subjectName: string;
@@ -1057,5 +1114,6 @@ export interface LiveExerciseSheetRecord {
   notSolvedNames?: string;
   snapshotsLinks?: string;
   notes?: string;
+  dailyScoresJson?: string;
 }
 

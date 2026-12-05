@@ -58,6 +58,7 @@ import LiveAttendanceTelegramPanel from './components/LiveAttendanceTelegramPane
 import {
   claimAutomatedTelegramEvent,
   defaultLiveAttendanceConfig,
+  releaseAutomatedTelegramWarningClaim,
   subscribeToLiveExerciseConfig,
   updateLiveAttendanceConfig,
 } from './lib/firebaseLiveService';
@@ -156,6 +157,10 @@ export default function App() {
   const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState | null>(null);
   const [programTelegramNotice, setProgramTelegramNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const telegramWarningBusyRef = useRef(false);
+  const telegramWarningCooldownRef = useRef<{ sessionId: string; lastAttemptAt: number }>({
+    sessionId: '',
+    lastAttemptAt: 0,
+  });
 
   // Unread student chat notifications (highlights Chat button & shows top alert banner)
   const [unreadChatCount, setUnreadChatCount] = useState(0);
@@ -280,17 +285,37 @@ export default function App() {
       const wavesSent = isSameSession ? tracker?.wavesSent || 0 : 0;
       if (wavesSent >= maxWaves) return;
 
-      const baselineTs =
-        isSameSession && tracker?.lastWaveAt
-          ? tracker.lastWaveAt
-          : snapshot.streamState?.startedAt || snapshot.questionTriggeredAt || Date.now();
+      const sidMatch = /^live-(\d{10,})$/.exec(activeSessionId);
+      const parsedSessionTs = sidMatch ? Number(sidMatch[1]) : 0;
+      const sessionStartTs =
+        (typeof snapshot.programStartedAt === 'number' && snapshot.programStartedAt > 0
+          ? snapshot.programStartedAt
+          : 0) ||
+        (parsedSessionTs > 0 ? parsedSessionTs : 0) ||
+        snapshot.streamState?.startedAt ||
+        snapshot.questionTriggeredAt ||
+        0;
 
-      if (Date.now() - baselineTs < intervalMs) return;
+      const baselineTs =
+        wavesSent > 0 && isSameSession && tracker?.lastWaveAt
+          ? tracker.lastWaveAt
+          : sessionStartTs;
+
+      if (!baselineTs || Date.now() - baselineTs < intervalMs) return;
+
+      const now = Date.now();
+      if (
+        telegramWarningCooldownRef.current.sessionId === activeSessionId &&
+        now - telegramWarningCooldownRef.current.lastAttemptAt < 60_000
+      ) {
+        return;
+      }
 
       telegramWarningBusyRef.current = true;
+      const nextWave = wavesSent + 1;
+      let claimed = false;
       try {
-        const nextWave = wavesSent + 1;
-        const claimed = await claimAutomatedTelegramEvent({
+        claimed = await claimAutomatedTelegramEvent({
           sessionId: activeSessionId,
           kind: 'warning',
           waveNumber: nextWave,
@@ -302,23 +327,32 @@ export default function App() {
           stateSnapshot: snapshot,
           waveNumber: nextWave,
         });
-        if (res && res.attempted > 0) {
-          if (res.succeeded > 0) {
-            await updateLiveAttendanceConfig({
-              warningTracker: {
-                sessionId: activeSessionId,
-                wavesSent: nextWave,
-                lastWaveAt: Date.now(),
-                perStudentCounts: tracker?.perStudentCounts || {},
-              },
-            });
-            showProgramNotice(
-              res.failed > 0
-                ? `تحذير غياب تلقائي (${nextWave}/${maxWaves}): أُرسل إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`
-                : `تحذير غياب تلقائي (${nextWave}/${maxWaves}): تم إرسال تنبيه تيليغرام إلى ${res.succeeded} طالب غائب.`,
-              res.failed > 0 ? 'error' : 'success'
-            );
-          } else {
+        if (res && res.attempted > 0 && res.succeeded > 0) {
+          telegramWarningCooldownRef.current = { sessionId: activeSessionId, lastAttemptAt: 0 };
+          await updateLiveAttendanceConfig({
+            warningTracker: {
+              sessionId: activeSessionId,
+              wavesSent: nextWave,
+              lastWaveAt: Date.now(),
+              perStudentCounts: tracker?.perStudentCounts || {},
+            },
+          });
+          showProgramNotice(
+            res.failed > 0
+              ? `تحذير غياب تلقائي (${nextWave}/${maxWaves}): أُرسل إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`
+              : `تحذير غياب تلقائي (${nextWave}/${maxWaves}): تم إرسال تنبيه تيليغرام إلى ${res.succeeded} طالب غائب.`,
+            res.failed > 0 ? 'error' : 'success'
+          );
+        } else {
+          await releaseAutomatedTelegramWarningClaim({
+            sessionId: activeSessionId,
+            waveNumber: nextWave,
+          });
+          telegramWarningCooldownRef.current = {
+            sessionId: activeSessionId,
+            lastAttemptAt: Date.now(),
+          };
+          if (res && res.attempted > 0) {
             showProgramNotice(
               `فشل تحذير الغياب التلقائي (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
               'error'
@@ -327,17 +361,32 @@ export default function App() {
         }
       } catch (warnErr) {
         console.warn('Auto Telegram warning timer error:', warnErr);
+        if (claimed) {
+          await releaseAutomatedTelegramWarningClaim({
+            sessionId: activeSessionId,
+            waveNumber: nextWave,
+          });
+        }
+        telegramWarningCooldownRef.current = {
+          sessionId: activeSessionId,
+          lastAttemptAt: Date.now(),
+        };
       } finally {
         telegramWarningBusyRef.current = false;
       }
     };
 
-    const timerId = setInterval(checkAndDispatchWarning, 20_000);
-    return () => clearInterval(timerId);
+    const initialTimer = setTimeout(checkAndDispatchWarning, 3_000);
+    const timerId = setInterval(checkAndDispatchWarning, 15_000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(timerId);
+    };
   }, [
     pageMode,
     liveSession?.isProgramActive,
     liveSession?.sessionId,
+    liveSession?.programStartedAt,
     liveSession?.attendanceConfig?.telegram?.enabled,
     liveSession?.attendanceConfig?.telegram?.absenceWarningEnabled,
     liveSession?.attendanceConfig?.telegram?.absenceIntervalMinutes,

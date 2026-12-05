@@ -10,6 +10,7 @@ import {
   resolveServerTelegramConfig,
   sendDirectTelegramApi,
   isAllowedGoogleDriveRedirectUrl,
+  evaluatePronunciationWithGemini,
 } from "./api/_shared.ts";
 
 async function startServer() {
@@ -1563,6 +1564,43 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
     } catch (err: any) {
       console.error("/api/tts unexpected error:", err);
       return res.json({ success: false, fallback: 'browser' });
+    }
+  });
+
+  // Evaluate live student Arabic pronunciation audio using Gemini
+  app.post('/api/evaluate-pronunciation', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await evaluatePronunciationWithGemini({
+        targetWord: body.targetWord,
+        category: body.category,
+        makhrajTip: body.makhrajTip,
+        repeatCount: body.repeatCount,
+        difficultyLevel: body.difficultyLevel,
+        spokenText: body.spokenText,
+        audioBase64: body.audioBase64,
+        audioMimeType: body.audioMimeType,
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: result.error || 'Evaluation failed',
+          retryable: Boolean(result.retryable),
+        });
+      }
+
+      return res.json({
+        success: true,
+        transcript: result.transcript || '',
+        evaluation: result.evaluation,
+      });
+    } catch (err: any) {
+      console.error('/api/evaluate-pronunciation unexpected error:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Unexpected evaluation error',
+      });
     }
   });
 

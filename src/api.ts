@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -15,7 +15,7 @@ import {
 
 // الرابط الافتراضي المعتمد حالياً — عند استخراج رابط جديد، غيّر هذا السطر فقط
 export const DEFAULT_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbzCwoZRtJsqA-_tsPsbuGWlbVCq753F1HmNAV3bqepSkXAqOk4wN3PlzHTPHgoF3uqjEw/exec';
+  'https://script.google.com/macros/s/AKfycbwiaZgCf-aU5FGzQL3VJg1UvsSgXOfwaw8iu86ncJmkErVR8D5LOxaU2VF7hfwNs4hxqw/exec';
 
 // قائمة الروابط القديمة لاستبدالها تلقائياً إذا كانت مخزنة مسبقاً في ذاكرة متصفح المستخدم
 const LEGACY_WEB_APP_URL_IDS = [
@@ -4045,6 +4045,160 @@ export async function fetchLiveExerciseResultsFromSheet(): Promise<{
     return { success: false, data: [], message: res?.message || 'تعذر قراءة سجل الشيت' };
   } catch (err: any) {
     return { success: false, data: [], message: err?.message || 'تعذر الاتصال بالشيت' };
+  }
+}
+
+export async function fetchSpokePronunciationApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  subjects: SpokePronunciationSubject[];
+  items: SpokePronunciationItem[];
+  error?: string;
+}> {
+  try {
+    const res = await fetchSpokeGetJson(webhookUrl || '', 'get_pronunciation');
+    if (res && res.success && Array.isArray(res.curriculum)) {
+      const items: SpokePronunciationItem[] = res.curriculum
+        .map((c: any, idx: number): SpokePronunciationItem => ({
+          id: String(c.id || `pron_${idx + 1}`),
+          lessonSubject: String(c.lessonSubject || c.subject || 'عام').trim() || 'عام',
+          category: String(c.category || 'الكلمة').trim() || 'الكلمة',
+          audioUrl: String(c.audioUrl || '').trim(),
+          autoReadText: String(c.autoReadText || '').trim(),
+          word: String(c.word || '').trim(),
+          meaning: String(c.meaning || '').trim(),
+          makhrajTip: String(c.makhrajTip || '').trim(),
+          repeatCount: Math.max(1, Number(c.repeatCount || 1)),
+          difficultyLevel: String(c.difficultyLevel || 'medium').trim(),
+          recordingDuration: Math.max(2, Number(c.recordingDuration || 5)),
+          allowRetry: c.allowRetry !== false,
+          maxRetries: Math.max(0, Number(c.maxRetries ?? 2)),
+        }))
+        .filter((item: SpokePronunciationItem) => item.word !== '');
+
+      const bySubject = new Map<string, SpokePronunciationItem[]>();
+      items.forEach((item) => {
+        const key = item.lessonSubject || 'عام';
+        if (!bySubject.has(key)) bySubject.set(key, []);
+        bySubject.get(key)!.push(item);
+      });
+
+      const subjects: SpokePronunciationSubject[] = Array.from(bySubject.entries()).map(
+        ([subjectName, subItems], sIdx) => ({
+          id: `pron_subj_${sIdx + 1}`,
+          subjectName,
+          items: subItems,
+        })
+      );
+
+      return { success: true, subjects, items };
+    }
+    return {
+      success: false,
+      subjects: [],
+      items: [],
+      error: res?.error || res?.message || 'لم يتم العثور على تمارين النطق في spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      subjects: [],
+      items: [],
+      error: err?.message || 'تعذر جلب تمارين النطق من spoke-2',
+    };
+  }
+}
+
+export async function submitSpokePronunciationAnswerApi(
+  webhookUrl: string,
+  payload: {
+    studentId?: string;
+    studentName: string;
+    word: string;
+    score: number;
+    grade: string;
+    detectedWord: string;
+    engineUsed: string;
+    feedback: string;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanName = String(payload.studentName || '').trim();
+    if (!cleanName) {
+      return { success: false, error: 'اسم الطالب مطلوب للمزامنة مع spoke-2' };
+    }
+    const postPayload = {
+      action: 'record_submission',
+      timestamp: new Date().toLocaleString('ar-SA'),
+      studentId: String(payload.studentId || '').trim(),
+      studentName: cleanName,
+      word: payload.word,
+      score: Number(payload.score || 0),
+      grade: payload.grade || '',
+      detectedWord: payload.detectedWord || '',
+      engineUsed: payload.engineUsed || 'ai',
+      feedback: payload.feedback || '',
+    };
+    const res = await fetchSpokePostJson(webhookUrl, postPayload);
+    return {
+      success: Boolean(res?.success !== false),
+      error: res?.error || res?.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر ترحيل نتيجة النطق إلى spoke-2',
+    };
+  }
+}
+
+export async function evaluatePronunciationAudioApi(payload: {
+  targetWord: string;
+  category?: string;
+  makhrajTip?: string;
+  repeatCount?: number;
+  difficultyLevel?: string;
+  spokenText?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+}): Promise<{
+  success: boolean;
+  transcript?: string;
+  evaluation?: {
+    score: number;
+    grade: string;
+    isMatch: boolean;
+    repetitionsDetected: number;
+    requiredRepetitions: number;
+    feedback: string;
+    makhrajAdvice: string;
+    detectedWord: string;
+    engineUsed: 'ai' | 'speech';
+  };
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/evaluate-pronunciation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json: any = await resp.json().catch(() => null);
+    if (!resp.ok || !json?.success) {
+      return {
+        success: false,
+        error: json?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      success: true,
+      transcript: json.transcript || '',
+      evaluation: json.evaluation,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر الاتصال بخادم التحليل الصوتي',
+    };
   }
 }
 

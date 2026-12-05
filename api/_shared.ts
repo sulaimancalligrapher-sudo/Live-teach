@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export const DEFAULT_SPOKE2_WEBHOOK_URL =
   'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec';
@@ -347,3 +347,156 @@ export async function translateWithHttpFallbacks(
   if (mm) return mm;
   return '';
 }
+
+function getGradeLabelAr(score: number): string {
+  if (score >= 90) return 'ممتاز';
+  if (score >= 78) return 'جيد جداً';
+  if (score >= 65) return 'جيد';
+  if (score >= 50) return 'مقبول';
+  return 'يحتاج إلى إعادة';
+}
+
+export async function evaluatePronunciationWithGemini(params: {
+  targetWord: string;
+  category?: string;
+  makhrajTip?: string;
+  repeatCount?: number;
+  difficultyLevel?: string;
+  spokenText?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+}): Promise<{
+  success: boolean;
+  statusCode: number;
+  transcript?: string;
+  evaluation?: {
+    score: number;
+    grade: string;
+    isMatch: boolean;
+    repetitionsDetected: number;
+    requiredRepetitions: number;
+    feedback: string;
+    makhrajAdvice: string;
+    detectedWord: string;
+    engineUsed: 'ai' | 'speech';
+  };
+  error?: string;
+  retryable?: boolean;
+}> {
+  const targetWord = String(params.targetWord || '').trim();
+  if (!targetWord) {
+    return { success: false, statusCode: 400, error: 'targetWord is required' };
+  }
+
+  const requiredRepetitions = Math.max(1, Number(params.repeatCount || 1));
+  const category = String(params.category || 'الكلمة').trim();
+  const makhrajTip = String(params.makhrajTip || '').trim();
+  const difficultyLevel = String(params.difficultyLevel || 'medium').trim();
+  const spokenText = String(params.spokenText || '').trim();
+  const audioBase64 = String(params.audioBase64 || '').trim();
+  const rawMime = String(params.audioMimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      success: false,
+      statusCode: 503,
+      error: 'خدمة التقييم الذكي غير مهيأة حالياً على الخادم (GEMINI_API_KEY غير متوفر)',
+      retryable: false,
+    };
+  }
+
+  if (!audioBase64 && !spokenText) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'يرجى تسجيل الصوت أو إرسال النص المسموع للتقييم',
+    };
+  }
+
+  const promptText = `أنت معلم لغة عربية وتجويد ومخارج حروف متخصص لتقييم نطق الطلاب غير الناطقين بالعربية.
+المطلوب من الطالب نطقه: «${targetWord}»
+التصنيف: ${category}
+مستوى الصعوبة: ${difficultyLevel}
+عدد التكرارات المطلوب: ${requiredRepetitions}
+${makhrajTip ? `ملاحظة المخرج المتوقعة: ${makhrajTip}` : ''}
+${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): ${spokenText}` : ''}
+
+استمع بدقة للتسجيل الصوتي المرفق قيّمه وفق المعايير التالية:
+1. استخرج النص العربي الفعلي الذي نطقه الطالب (transcript) بدقة كما سُمع (وإن نطق اسم الحرف أو صوته بالنسبة لـ "الحرف" فاعتمده).
+2. احسب عدد المرات الواضحة التي كرر فيها الطالب النطق (repetitionsDetected).
+3. امنح درجة عادلة من 0 إلى 100 (score) تراعي وضوح المخرج، صحة الحركات والحروف، وعدد التكرارات المطلوب (${requiredRepetitions}). إذا كان الصمت تاماً أو كلاماً غير ذي صلة فاجعل الدرجة منخفضة جداً (0-25).
+4. حدد هل النطق مقبول (isMatch: true إذا الدرجة >= 65).
+5. اكتب تعليقاً تعليمياً مشجعاً ومختصراً باللغة العربية الفصحى (feedback) ونصيحة مخرج صوتي محددة باللغة العربية (makhrajAdvice).`;
+
+  try {
+    const parts: any[] = [];
+    if (audioBase64) {
+      parts.push({
+        inlineData: {
+          mimeType: rawMime,
+          data: audioBase64,
+        },
+      });
+    }
+    parts.push({ text: promptText });
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: { parts },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            transcript: { type: Type.STRING, description: 'ما نطقه الطالب بالعربية' },
+            score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
+            isMatch: { type: Type.BOOLEAN, description: 'هل النطق صحيح ومطابق' },
+            repetitionsDetected: { type: Type.INTEGER, description: 'عدد التكرارات المسموعة' },
+            feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية' },
+            makhrajAdvice: { type: Type.STRING, description: 'نصيحة مختصرة لمخرج الحرف بالعربية' },
+          },
+          required: ['transcript', 'score', 'isMatch', 'repetitionsDetected', 'feedback', 'makhrajAdvice'],
+        },
+      },
+    });
+
+    const rawJson = cleanJsonText(response.text || '{}');
+    const parsed = JSON.parse(rawJson || '{}');
+    const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
+    const reps = Math.max(0, Math.round(Number(parsed.repetitionsDetected ?? 0)));
+    const detectedWord = String(parsed.transcript || spokenText || '').trim();
+    const isMatch = Boolean(parsed.isMatch ?? score >= 65);
+
+    return {
+      success: true,
+      statusCode: 200,
+      transcript: detectedWord,
+      evaluation: {
+        score,
+        grade: getGradeLabelAr(score),
+        isMatch,
+        repetitionsDetected: reps,
+        requiredRepetitions,
+        feedback:
+          String(parsed.feedback || '').trim() ||
+          (isMatch ? `نطق جيد جداً للكلمة «${targetWord}»` : `حاول نطق «${targetWord}» بوضوح أكبر`),
+        makhrajAdvice: String(parsed.makhrajAdvice || makhrajTip || '').trim(),
+        detectedWord,
+        engineUsed: 'ai',
+      },
+    };
+  } catch (err: any) {
+    const status = Number(err?.status || err?.code || 500);
+    const retryable = status === 429 || status >= 500;
+    console.warn('evaluatePronunciationWithGemini error:', err?.message || err);
+    return {
+      success: false,
+      statusCode: status >= 400 && status < 600 ? status : 500,
+      error: err?.message || 'تعذر تقييم التسجيل الصوتي عبر Gemini',
+      retryable,
+    };
+  }
+}
+

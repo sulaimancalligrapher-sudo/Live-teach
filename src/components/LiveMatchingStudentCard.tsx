@@ -275,6 +275,7 @@ export default function LiveMatchingStudentCard({
     }
 
     if (
+      activeExercise.exerciseType !== 'pronunciation' &&
       activeExercise.status === 'closed' &&
       activeExercise.roundId &&
       !alreadySubmitted &&
@@ -296,6 +297,7 @@ export default function LiveMatchingStudentCard({
 
       submitLiveMatchingStudentResult({
         roundId: activeExercise.roundId,
+        exerciseType: 'matching',
         studentName,
         sheetNumber,
         subjectName: activeExercise.subjectName,
@@ -308,11 +310,11 @@ export default function LiveMatchingStudentCard({
         spokeSynced: false,
       }).catch(() => {});
     }
-  }, [activeExercise?.status, activeExercise?.roundId, alreadySubmitted, isSubmitting]);
+  }, [activeExercise?.status, activeExercise?.roundId, activeExercise?.exerciseType, alreadySubmitted, isSubmitting]);
 
   // Auto-dismiss active exited notice after 10s & ignore stale exits from old sessions
   useEffect(() => {
-    if (!activeExercise || activeExercise.status !== 'exited' || !activeExercise.roundId) return;
+    if (!activeExercise || activeExercise.exerciseType === 'pronunciation' || activeExercise.status !== 'exited' || !activeExercise.roundId) return;
     const exitedAt = activeExercise.exitedAt || 0;
     const isFresh = exitedAt > 0 && Date.now() - exitedAt <= 60_000;
     if (!isFresh) {
@@ -329,9 +331,14 @@ export default function LiveMatchingStudentCard({
       } catch {}
     }, 10_000);
     return () => clearTimeout(timer);
-  }, [activeExercise?.status, activeExercise?.roundId, activeExercise?.exitedAt]);
+  }, [activeExercise?.status, activeExercise?.roundId, activeExercise?.exitedAt, activeExercise?.exerciseType]);
 
-  if (!activeExercise || activeExercise.status === 'idle' || activeExercise.status === 'closed') {
+  if (
+    !activeExercise ||
+    activeExercise.exerciseType === 'pronunciation' ||
+    activeExercise.status === 'idle' ||
+    activeExercise.status === 'closed'
+  ) {
     return null;
   }
 

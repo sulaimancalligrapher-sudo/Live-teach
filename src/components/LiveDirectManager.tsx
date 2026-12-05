@@ -288,7 +288,7 @@ export default function LiveDirectManager({
       await updateLivePdfLaser(null);
       return;
     }
-    if (now - laserThrottleRef.current > 150) {
+    if (now - laserThrottleRef.current > 220) {
       laserThrottleRef.current = now;
       await updateLivePdfLaser(laser);
     }

@@ -1,6 +1,8 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
+import { spawn } from "child_process";
 import { createServer as createViteServer } from "vite";
 import { Readable } from "stream";
 
@@ -726,19 +728,107 @@ async function startServer() {
     }
   });
 
-  // Google Drive Streaming Proxy Route with Auto Virus Warning Bypass
-  app.get("/api/proxy-drive", async (req, res) => {
-    const driveId = req.query.id as string;
-    if (!driveId) {
-      return res.status(400).send("Missing id parameter");
+  // Bounded LRU cache for transcoded WAV audio (guarantees instant replay & Safari/iOS compatibility)
+  const proxyAudioWavCache = new Map<string, Buffer>();
+  const PROXY_WAV_CACHE_MAX = 60;
+
+  const setProxyWavCache = (key: string, buf: Buffer) => {
+    if (proxyAudioWavCache.has(key)) {
+      proxyAudioWavCache.delete(key);
+    } else if (proxyAudioWavCache.size >= PROXY_WAV_CACHE_MAX) {
+      const oldest = proxyAudioWavCache.keys().next().value;
+      if (oldest !== undefined) proxyAudioWavCache.delete(oldest);
+    }
+    proxyAudioWavCache.set(key, buf);
+  };
+
+  const sendBufferWithRange = (req: express.Request, res: express.Response, buf: Buffer, mimeType: string) => {
+    const total = buf.length;
+    res.setHeader('content-type', mimeType);
+    res.setHeader('accept-ranges', 'bytes');
+    res.setHeader('cache-control', 'public, max-age=3600');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+      const [startStr, endStr] = rangeHeader.trim().replace(/^bytes=/i, '').split('-');
+      const start = startStr ? parseInt(startStr, 10) : 0;
+      const end = endStr ? Math.min(parseInt(endStr, 10), total - 1) : total - 1;
+      if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < total) {
+        const chunk = buf.subarray(start, end + 1);
+        res.setHeader('content-range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('content-length', String(chunk.length));
+        return res.status(206).send(chunk);
+      }
     }
 
+    res.setHeader('content-length', String(total));
+    return res.status(200).send(buf);
+  };
+
+  const transcodeAudioBufferToWav = async (inputBuf: Buffer, driveId: string): Promise<Buffer> => {
+    const unique = `${driveId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const tmpIn = path.join(os.tmpdir(), `spoke_in_${unique}.media`);
+    const tmpOut = path.join(os.tmpdir(), `spoke_out_${unique}.wav`);
     try {
+      await fs.promises.writeFile(tmpIn, inputBuf);
+      await new Promise<void>((resolve, reject) => {
+        const ff = spawn('/usr/bin/ffmpeg', [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          tmpIn,
+          '-vn',
+          '-ar',
+          '16000',
+          '-ac',
+          '1',
+          '-c:a',
+          'pcm_s16le',
+          '-f',
+          'wav',
+          tmpOut,
+        ]);
+        let stderr = '';
+        ff.stderr.on('data', (d) => {
+          stderr += String(d);
+        });
+        ff.on('error', (err) => reject(err));
+        ff.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(stderr || `ffmpeg exited with code ${code}`));
+        });
+      });
+      return await fs.promises.readFile(tmpOut);
+    } finally {
+      await fs.promises.unlink(tmpIn).catch(() => {});
+      await fs.promises.unlink(tmpOut).catch(() => {});
+    }
+  };
+
+  // Google Drive Streaming Proxy Route with Auto Virus Warning Bypass & Optional Safari WAV Transcoding
+  app.get("/api/proxy-drive", async (req, res) => {
+    const driveId = String(req.query.id || '').trim();
+    if (!driveId || !/^[a-zA-Z0-9_-]{4,120}$/.test(driveId)) {
+      return res.status(400).send("Missing or invalid id parameter");
+    }
+    const wantsWav = req.query.transcode === 'wav' || req.query.format === 'wav';
+
+    try {
+      if (wantsWav) {
+        const cachedWav = proxyAudioWavCache.get(driveId);
+        if (cachedWav) {
+          setProxyWavCache(driveId, cachedWav);
+          return sendBufferWithRange(req, res, cachedWav, 'audio/wav');
+        }
+      }
+
       const headers: any = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
       };
       
-      if (req.headers.range) {
+      if (!wantsWav && req.headers.range) {
         headers['Range'] = req.headers.range;
       }
 
@@ -825,6 +915,26 @@ async function startServer() {
         const sContentLength = upstream.headers.get('content-length');
         const sContentRange = upstream.headers.get('content-range');
         const sAcceptRanges = upstream.headers.get('accept-ranges');
+
+        if (wantsWav) {
+          const rawBuf = Buffer.from(await upstream.arrayBuffer());
+          const detected = detectMediaContentType(rawBuf, sContentType) || sContentType || 'audio/webm';
+          if (detected === 'audio/wav') {
+            setProxyWavCache(driveId, rawBuf);
+            return sendBufferWithRange(req, res, rawBuf, 'audio/wav');
+          }
+          if (detected === 'audio/mpeg' || detected === 'audio/mp4') {
+            return sendBufferWithRange(req, res, rawBuf, detected);
+          }
+          try {
+            const wavBuf = await transcodeAudioBufferToWav(rawBuf, driveId);
+            setProxyWavCache(driveId, wavBuf);
+            return sendBufferWithRange(req, res, wavBuf, 'audio/wav');
+          } catch (ffErr: any) {
+            console.warn('ffmpeg WAV transcode fallback to raw audio:', ffErr?.message || ffErr);
+            return sendBufferWithRange(req, res, rawBuf, detected);
+          }
+        }
 
         if (sContentLength) res.setHeader('content-length', sContentLength);
         if (sContentRange) res.setHeader('content-range', sContentRange);

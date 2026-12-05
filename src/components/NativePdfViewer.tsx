@@ -22,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   ExternalLink,
+  Zap,
 } from 'lucide-react';
 
 export interface LivePdfStroke {
@@ -116,6 +117,11 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const currentStrokeRef = useRef<Array<{ x: number; y: number }>>([]);
   const [retryTrigger, setRetryTrigger] = useState(0);
+
+  // CPU/Fan Optimization Mode (default ON for smooth performance alongside WebRTC camera streaming)
+  const [ecoMode, setEcoMode] = useState<boolean>(true);
+  const effectiveDprRef = useRef<number>(1);
+  const lastPointerBroadcastRef = useRef<number>(0);
 
   // Local copy of annotations per page
   const [annotations, setAnnotations] = useState<Record<number, Array<LivePdfStroke>>>(() => realtimeAnnotations || {});
@@ -378,7 +384,7 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
 
     const w = canvas.width;
     const h = canvas.height;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = effectiveDprRef.current || 1;
 
     pageStrokes.forEach((stroke) => {
       if (!stroke.points || stroke.points.length < 2) return;
@@ -462,8 +468,10 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
 
       const viewport = pageObj.getViewport({ scale: finalScale });
 
-      // Match HiDPI devices for razor-sharp Retina presentation
-      const dpr = window.devicePixelRatio || 1;
+      // Cap DPR so HiDPI screens remain crisp without burning 4x-9x CPU/GPU alongside WebRTC video encoding
+      const rawDpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(rawDpr, readOnly ? 1.5 : (ecoMode ? 1 : 1.5));
+      effectiveDprRef.current = dpr;
       const pixelWidth = Math.floor(viewport.width * dpr);
       const pixelHeight = Math.floor(viewport.height * dpr);
       const cssWidth = Math.floor(viewport.width);
@@ -533,7 +541,7 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
         console.warn('PDF Page render interrupted or failed:', renderErr);
       }
     }
-  }, [pdfDoc, currentPage, totalPages, zoomScale, fitMode, readOnly]);
+  }, [pdfDoc, currentPage, totalPages, zoomScale, fitMode, readOnly, ecoMode]);
 
   // Trigger page render on page/zoom/scale changes or debounced window resize
   useEffect(() => {
@@ -668,9 +676,13 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
     if (readOnly || !isTeacherControl) return;
 
     const coords = getNormalizedCoords(e);
+    const now = Date.now();
 
     if (activeTool === 'laser') {
-      broadcastPointer({ ...coords, active: true, timestamp: Date.now(), tool: 'laser' });
+      if (now - lastPointerBroadcastRef.current >= 70) {
+        lastPointerBroadcastRef.current = now;
+        broadcastPointer({ ...coords, active: true, timestamp: now, tool: 'laser' });
+      }
       return;
     }
 
@@ -678,31 +690,34 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
       if (isDrawing) {
         currentStrokeRef.current.push(coords);
 
-        // Broadcast live writing movement in real time!
-        broadcastPointer({
-          ...coords,
-          active: true,
-          timestamp: Date.now(),
-          tool: activeTool,
-          color: penColor,
-          isDrawing: true,
-        });
+        if (now - lastPointerBroadcastRef.current >= 50) {
+          lastPointerBroadcastRef.current = now;
+          broadcastPointer({
+            ...coords,
+            active: true,
+            timestamp: now,
+            tool: activeTool,
+            color: penColor,
+            isDrawing: true,
+          });
+        }
 
         // Draw immediate live stroke segment on teacher canvas
         if (drawingCanvasRef.current) {
           const canvas = drawingCanvasRef.current;
           const ctx = canvas.getContext('2d');
           if (ctx) {
+            const dpr = effectiveDprRef.current || 1;
             ctx.save();
             ctx.beginPath();
             ctx.strokeStyle = penColor;
-            ctx.lineWidth = penWidth * (window.devicePixelRatio || 1);
+            ctx.lineWidth = penWidth * dpr;
             ctx.lineCap = 'round';
             ctx.lineJoin = 'round';
 
             if (activeTool === 'highlighter') {
               ctx.globalAlpha = 0.35;
-              ctx.lineWidth = penWidth * 3 * (window.devicePixelRatio || 1);
+              ctx.lineWidth = penWidth * 3 * dpr;
             } else {
               ctx.globalAlpha = 0.95;
             }
@@ -719,16 +734,18 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
           }
         }
       } else {
-        // Teacher is hovering or pointing with pen (before clicking):
-        // Broadcast pointer position so students see where teacher is pointing with the pen
-        broadcastPointer({
-          ...coords,
-          active: true,
-          timestamp: Date.now(),
-          tool: activeTool,
-          color: penColor,
-          isDrawing: false,
-        });
+        // Teacher is hovering or pointing with pen (throttled to avoid excessive repaints/CPU load)
+        if (now - lastPointerBroadcastRef.current >= 80) {
+          lastPointerBroadcastRef.current = now;
+          broadcastPointer({
+            ...coords,
+            active: true,
+            timestamp: now,
+            tool: activeTool,
+            color: penColor,
+            isDrawing: false,
+          });
+        }
       }
     }
   };
@@ -863,19 +880,19 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
     >
       {/* Top Teacher Control Bar (Annotations, Laser, Colors, Zoom, Fit Mode) */}
       {isTeacherControl && !readOnly && (
-        <div className="absolute top-2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 bg-slate-900/95 backdrop-blur-md rounded-2xl border border-slate-700/80 shadow-2xl max-w-full">
+        <div className="absolute top-2 z-30 flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 bg-slate-900/95 rounded-2xl border border-slate-700/80 shadow-xl max-w-full">
           {/* Unified Pen & Laser Tool (قلم للكتابة والتأشير بالليزر في نفس الوقت) */}
           <button
             type="button"
             onClick={() => setActiveTool('pen')}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl font-bold text-xs transition-all cursor-pointer ${
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl font-bold text-xs transition-colors cursor-pointer ${
               activeTool === 'pen'
-                ? 'bg-gradient-to-r from-indigo-600 via-rose-600 to-indigo-600 text-white shadow-lg shadow-indigo-600/30 ring-2 ring-indigo-400 font-black'
+                ? 'bg-gradient-to-r from-indigo-600 via-rose-600 to-indigo-600 text-white shadow-md ring-2 ring-indigo-400 font-black'
                 : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
             }`}
             title="القلم والليزر المدمج (حرك الفأرة للتأشير بالليزر، واضغط للرسم والكتابة)"
           >
-            <span className="w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse shrink-0" />
+            <span className="w-2.5 h-2.5 rounded-full bg-rose-400 shrink-0" />
             <Palette className="w-3.5 h-3.5 shrink-0" />
             <span>القلم والليزر ✏️🔴</span>
           </button>
@@ -985,6 +1002,26 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
               <ZoomIn className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          <div className="h-4 w-px bg-slate-700 mx-0.5"></div>
+
+          {/* Eco / CPU-saver Mode Toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              lastRenderedKeyRef.current = '';
+              setEcoMode((prev) => !prev);
+            }}
+            className={`flex items-center gap-1 px-2.5 py-1 rounded-xl font-bold text-[11px] border transition-colors cursor-pointer ${
+              ecoMode
+                ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600/30'
+                : 'bg-amber-600/20 text-amber-300 border-amber-500/40 hover:bg-amber-600/30'
+            }`}
+            title="التبديل بين الوضع الخفيف (يقلل استهلاك المعالج وصوت المروحة أثناء البث) والدقة العالية"
+          >
+            <Zap className="w-3 h-3 shrink-0" />
+            <span>{ecoMode ? 'وضع خفيف ⚡' : 'دقة عالية'}</span>
+          </button>
         </div>
       )}
 
@@ -1006,9 +1043,9 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
         ) : (
           <>
             {loading && (
-              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950/80 backdrop-blur-sm">
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950/90">
                 <Loader2 className="w-10 h-10 text-emerald-400 animate-spin" />
-                <div className="text-sm font-semibold text-slate-300">جاري تجهيز وعرض صفحة الـ PDF بدقة فائقة...</div>
+                <div className="text-sm font-semibold text-slate-300">جاري تجهيز وعرض صفحة الـ PDF...</div>
               </div>
             )}
 
@@ -1091,52 +1128,43 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
                 }`}
               />
 
-              {/* Realtime Writing Pen / Laser Dynamic Indicator (Pure visual dot, NO floating text badges) */}
+              {/* Realtime Writing Pen / Laser Dynamic Indicator (Pure visual dot, CPU-light without continuous CSS ping) */}
               {Boolean(currentPointer?.active) && (
                 <div
-                  className="absolute z-20 pointer-events-none -translate-x-1/2 -translate-y-1/2 transition-all duration-75 ease-out"
+                  className="absolute z-20 pointer-events-none -translate-x-1/2 -translate-y-1/2"
                   style={{
                     left: `${(currentPointer?.x ?? 0.5) * 100}%`,
                     top: `${(currentPointer?.y ?? 0.5) * 100}%`,
-                    willChange: 'transform, left, top',
                   }}
                 >
                   {currentPointer?.tool === 'pen' || currentPointer?.tool === 'highlighter' ? (
                     currentPointer?.isDrawing ? (
-                      /* LIVE WRITING / DRAWING: Pure ink nib indicator */
                       <div className="relative flex items-center justify-center">
                         <div
-                          className="w-4 h-4 rounded-full border-2 border-white shadow-lg flex items-center justify-center animate-pulse"
+                          className="w-4 h-4 rounded-full border-2 border-white shadow-md flex items-center justify-center ring-4 ring-white/35"
                           style={{ backgroundColor: currentPointer?.color || penColor }}
                         >
                           <div className="w-1.5 h-1.5 rounded-full bg-white" />
                         </div>
-
-                        <span
-                          className="absolute w-8 h-8 rounded-full border-2 border-white/80 animate-ping"
-                          style={{ borderColor: currentPointer?.color || penColor }}
-                        />
                       </div>
                     ) : (
-                      /* LIVE LASER POINTER BEAM (Merged into Pen): Glowing pulsing laser dot with halo (pure laser dot, no text) */
                       <div className="relative flex items-center justify-center">
                         <span
-                          className="absolute w-8 h-8 rounded-full animate-ping opacity-75"
+                          className="absolute w-7 h-7 rounded-full opacity-35"
                           style={{ backgroundColor: currentPointer?.color || '#ef4444' }}
                         />
                         <div
-                          className="w-4 h-4 rounded-full border-2 border-white shadow-[0_0_15px_#ff0055] flex items-center justify-center"
+                          className="w-4 h-4 rounded-full border-2 border-white shadow-md flex items-center justify-center"
                           style={{ backgroundColor: currentPointer?.color || '#ef4444' }}
                         >
-                          <div className="w-1.5 h-1.5 rounded-full bg-white shadow-sm" />
+                          <div className="w-1.5 h-1.5 rounded-full bg-white" />
                         </div>
                       </div>
                     )
                   ) : (
-                    /* RED PULSING LASER BEAM (Fallback) */
                     <div className="relative flex items-center justify-center">
-                      <span className="absolute w-8 h-8 rounded-full bg-rose-500/40 animate-ping"></span>
-                      <span className="w-4 h-4 rounded-full bg-rose-600 border-2 border-white shadow-[0_0_15px_#ff0055]"></span>
+                      <span className="absolute w-7 h-7 rounded-full bg-rose-500/35"></span>
+                      <span className="w-4 h-4 rounded-full bg-rose-600 border-2 border-white shadow-md"></span>
                     </div>
                   )}
                 </div>
@@ -1148,7 +1176,7 @@ export const NativePdfViewer: React.FC<NativePdfViewerProps> = ({
 
       {/* Floating Bottom Navigation Controls (Page Navigator) - Shown in Teacher Control or standalone mode */}
       {!readOnly && (
-        <div className="sticky bottom-2 z-30 flex items-center gap-3 px-5 py-2 bg-slate-900/90 backdrop-blur-md rounded-2xl border border-slate-800 shadow-xl">
+        <div className="sticky bottom-2 z-30 flex items-center gap-3 px-5 py-2 bg-slate-900/95 rounded-2xl border border-slate-800 shadow-xl">
           <button
             type="button"
             onClick={handlePrevPage}

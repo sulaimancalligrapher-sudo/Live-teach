@@ -186,6 +186,8 @@ export default function App() {
 
   // Live Session Controls & QR Modal State
   const [liveSession, setLiveSession] = useState<LiveSessionState | null>(null);
+  const liveSessionRef = useRef<LiveSessionState | null>(null);
+  liveSessionRef.current = liveSession;
   const [isTogglingProgram, setIsTogglingProgram] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -282,7 +284,22 @@ export default function App() {
         : Promise.resolve({ success: true, students: [] }),
     ]);
 
-    if (!tgRes.success || tgRes.users.length === 0) return null;
+    if (!tgRes.success) {
+      return {
+        attempted: 1,
+        succeeded: 0,
+        failed: 1,
+        lastMessage: tgRes.error || 'تعذر قراءة قائمة تيليغرام_الطلاب من spoke-2',
+      };
+    }
+    if (tgRes.users.length === 0) {
+      return {
+        attempted: 0,
+        succeeded: 0,
+        failed: 0,
+        lastMessage: 'لا يوجد طلاب مربوطون في ورقة تيليغرام_الطلاب',
+      };
+    }
 
     const expected = resolveExpectedAttendanceRoster({
       rosterSource: attCfg.rosterSource,
@@ -336,17 +353,23 @@ export default function App() {
   // Automatic Absence Warning Timer (#3) while program is running
   useEffect(() => {
     if (!liveSession?.isProgramActive) return;
-    const attCfg = liveSession.attendanceConfig || defaultLiveAttendanceConfig;
-    const tg = attCfg.telegram;
-    if (!tg?.enabled || !tg?.absenceWarningEnabled) return;
+    const attCfgInitial = liveSession.attendanceConfig || defaultLiveAttendanceConfig;
+    const tgInitial = attCfgInitial.telegram;
+    if (!tgInitial?.enabled || !tgInitial?.absenceWarningEnabled) return;
 
-    const intervalMs = Math.max(1, tg.absenceIntervalMinutes || 10) * 60_000;
-    const maxWaves = Math.max(1, tg.absenceMaxWarnings || 2);
+    const intervalMs = Math.max(1, tgInitial.absenceIntervalMinutes || 10) * 60_000;
+    const maxWaves = Math.max(1, tgInitial.absenceMaxWarnings || 2);
 
     const checkAndDispatchWarning = async () => {
       if (telegramWarningBusyRef.current) return;
+      const snapshot = liveSessionRef.current;
+      if (!snapshot?.isProgramActive) return;
+      const attCfg = snapshot.attendanceConfig || defaultLiveAttendanceConfig;
+      const tg = attCfg.telegram;
+      if (!tg?.enabled || !tg?.absenceWarningEnabled) return;
+
       const tracker = attCfg.warningTracker;
-      const activeSessionId = liveSession.sessionId || '';
+      const activeSessionId = snapshot.sessionId || '';
       const isSameSession = tracker?.sessionId === activeSessionId;
       const wavesSent = isSameSession ? tracker?.wavesSent || 0 : 0;
       if (wavesSent >= maxWaves) return;
@@ -354,30 +377,40 @@ export default function App() {
       const baselineTs =
         isSameSession && tracker?.lastWaveAt
           ? tracker.lastWaveAt
-          : liveSession.streamState?.startedAt || liveSession.questionTriggeredAt || Date.now();
+          : snapshot.streamState?.startedAt || snapshot.questionTriggeredAt || Date.now();
 
       if (Date.now() - baselineTs < intervalMs) return;
 
       telegramWarningBusyRef.current = true;
       try {
         const nextWave = wavesSent + 1;
-        await updateLiveAttendanceConfig({
-          warningTracker: {
-            sessionId: activeSessionId,
-            wavesSent: nextWave,
-            lastWaveAt: Date.now(),
-            perStudentCounts: tracker?.perStudentCounts || {},
-          },
-        });
         const res = await triggerAutomatedRosterTelegram({
           eventType: 'warning',
-          stateSnapshot: liveSession,
+          stateSnapshot: snapshot,
           waveNumber: nextWave,
         });
         if (res && res.attempted > 0) {
-          showProgramNotice(
-            `تحذير غياب تلقائي (${nextWave}/${maxWaves}): تم إرسال تنبيه تيليغرام إلى ${res.succeeded} طالب غائب.`
-          );
+          if (res.succeeded > 0) {
+            await updateLiveAttendanceConfig({
+              warningTracker: {
+                sessionId: activeSessionId,
+                wavesSent: nextWave,
+                lastWaveAt: Date.now(),
+                perStudentCounts: tracker?.perStudentCounts || {},
+              },
+            });
+            showProgramNotice(
+              res.failed > 0
+                ? `تحذير غياب تلقائي (${nextWave}/${maxWaves}): أُرسل إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`
+                : `تحذير غياب تلقائي (${nextWave}/${maxWaves}): تم إرسال تنبيه تيليغرام إلى ${res.succeeded} طالب غائب.`,
+              res.failed > 0 ? 'error' : 'success'
+            );
+          } else {
+            showProgramNotice(
+              `فشل تحذير الغياب التلقائي (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
+              'error'
+            );
+          }
         }
       } catch (warnErr) {
         console.warn('Auto Telegram warning timer error:', warnErr);
@@ -391,9 +424,10 @@ export default function App() {
   }, [
     liveSession?.isProgramActive,
     liveSession?.sessionId,
-    liveSession?.streamState?.startedAt,
-    liveSession?.attendanceConfig,
-    liveSession?.connectedStudents,
+    liveSession?.attendanceConfig?.telegram?.enabled,
+    liveSession?.attendanceConfig?.telegram?.absenceWarningEnabled,
+    liveSession?.attendanceConfig?.telegram?.absenceIntervalMinutes,
+    liveSession?.attendanceConfig?.telegram?.absenceMaxWarnings,
   ]);
 
   // Auto-revalidate cached Home/Admin sessions when ورقة أدمن user list updates
@@ -531,9 +565,21 @@ export default function App() {
               stateSnapshot: liveSession,
             });
             if (tgEndRes && tgEndRes.attempted > 0) {
-              showProgramNotice(
-                `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} طالب في تيليغرام.`
-              );
+              if (tgEndRes.succeeded === 0) {
+                showProgramNotice(
+                  `فشل إرسال إشعار الغياب (0 من ${tgEndRes.attempted}): ${tgEndRes.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
+                  'error'
+                );
+              } else if (tgEndRes.failed > 0) {
+                showProgramNotice(
+                  `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} من ${tgEndRes.attempted} (فشل ${tgEndRes.failed}: ${tgEndRes.lastMessage || ''})`,
+                  'error'
+                );
+              } else {
+                showProgramNotice(
+                  `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} طالب في تيليغرام.`
+                );
+              }
             }
           } catch (tgErr) {
             console.warn('Telegram end absence summary error:', tgErr);
@@ -554,7 +600,20 @@ export default function App() {
             pinOverride: res.pin,
           })
             .then((tgStartRes) => {
-              if (tgStartRes && tgStartRes.attempted > 0) {
+              if (!tgStartRes) return;
+              if (tgStartRes.attempted === 0 && tgStartRes.lastMessage) {
+                showProgramNotice(tgStartRes.lastMessage, 'error');
+              } else if (tgStartRes.attempted > 0 && tgStartRes.succeeded === 0) {
+                showProgramNotice(
+                  `فشل إرسال دعوة البث عبر تيليغرام (0 من ${tgStartRes.attempted}): ${tgStartRes.lastMessage || 'تأكد من تفعيل البوت'}`,
+                  'error'
+                );
+              } else if (tgStartRes.attempted > 0 && tgStartRes.failed > 0) {
+                showProgramNotice(
+                  `تم بدء البرنامج وإرسال الدعوة إلى ${tgStartRes.succeeded} من ${tgStartRes.attempted} (فشل ${tgStartRes.failed}: ${tgStartRes.lastMessage || ''})`,
+                  'error'
+                );
+              } else if (tgStartRes.attempted > 0) {
                 showProgramNotice(
                   `تم بدء البرنامج وإرسال دعوة البث لـ ${tgStartRes.succeeded} طالب عبر تيليغرام ✅`
                 );

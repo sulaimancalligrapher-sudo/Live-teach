@@ -36,7 +36,11 @@ export function extractSpokeDriveFileId(url?: string): string | null {
   return null;
 }
 
-export function normalizeSpokeMediaUrl(url?: string, type: 'image' | 'audio' = 'image'): string {
+export function normalizeSpokeMediaUrl(
+  url?: string,
+  type: 'image' | 'audio' = 'image',
+  options?: { transcodeWav?: boolean }
+): string {
   if (!url) return '';
   const trimmed = url.trim();
   if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return trimmed;
@@ -46,7 +50,9 @@ export function normalizeSpokeMediaUrl(url?: string, type: 'image' | 'audio' = '
     if (type === 'image') {
       return `https://drive.google.com/thumbnail?id=${driveId}&sz=w1000`;
     }
-    return `/api/proxy-drive?id=${encodeURIComponent(driveId)}`;
+    return options?.transcodeWav
+      ? `/api/proxy-drive?id=${encodeURIComponent(driveId)}&transcode=wav`
+      : `/api/proxy-drive?id=${encodeURIComponent(driveId)}`;
   }
 
   if (trimmed.includes('dropbox.com')) {
@@ -59,6 +65,25 @@ export function normalizeSpokeMediaUrl(url?: string, type: 'image' | 'audio' = '
   }
 
   return trimmed;
+}
+
+export function getAlternativeSpokeAudioUrls(url?: string, preferWav = false): string[] {
+  if (!url) return [];
+  const trimmed = url.trim();
+  if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return [trimmed];
+
+  const driveId = extractSpokeDriveFileId(trimmed);
+  if (driveId) {
+    const rawProxy = `/api/proxy-drive?id=${encodeURIComponent(driveId)}`;
+    const wavProxy = `/api/proxy-drive?id=${encodeURIComponent(driveId)}&transcode=wav`;
+    const directDrive = `https://docs.google.com/uc?export=download&id=${encodeURIComponent(driveId)}`;
+    return preferWav
+      ? [wavProxy, rawProxy, directDrive]
+      : [rawProxy, wavProxy, directDrive];
+  }
+
+  const normalized = normalizeSpokeMediaUrl(trimmed, 'audio');
+  return Array.from(new Set([normalized, trimmed].filter(Boolean)));
 }
 
 export function parseMatchingQuestionBlocks(rawQuestion?: string): QuestionBlock[] {

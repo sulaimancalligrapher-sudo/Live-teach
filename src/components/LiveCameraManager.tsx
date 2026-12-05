@@ -848,17 +848,22 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
 
             {/* Embedded Live Push Window (Muted to eliminate echo!) */}
             {showInPagePreview && (
-              <div className="rounded-2xl overflow-hidden border border-slate-700 bg-black aspect-video relative shadow-2xl mt-4">
-                <div className="absolute top-2 left-2 z-10 bg-slate-950/80 px-2.5 py-1 rounded-lg text-[11px] text-amber-300 flex items-center gap-1.5 border border-slate-800">
-                  <VolumeX className="w-3.5 h-3.5 text-amber-400" />
-                  <span>معاينة صامتة تلقائياً لمنع صدى الصوت</span>
+              <div className="space-y-2 mt-4">
+                <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 font-semibold">
+                  💡 لتخفيف حرارة الجهاز وصوت المروحة عند عرض ملف PDF: اختر «فتح نافذة البث المنبثقة» ثم أخفِ المعاينة المدمجة هنا؛ وسيبقى بثك شغالاً دون تكرار معالجة الفيديو.
                 </div>
-                <iframe
-                  src={teacherMutedPreviewUrl}
-                  title="Teacher Live Stream Broadcast"
-                  allow="camera; microphone; display-capture; autoplay"
-                  className="w-full h-full border-0"
-                />
+                <div className="rounded-2xl overflow-hidden border border-slate-700 bg-black aspect-video relative shadow-2xl">
+                  <div className="absolute top-2 left-2 z-10 bg-slate-950/85 px-2.5 py-1 rounded-lg text-[11px] text-amber-300 flex items-center gap-1.5 border border-slate-800">
+                    <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                    <span>معاينة صامتة تلقائياً لمنع صدى الصوت</span>
+                  </div>
+                  <iframe
+                    src={teacherMutedPreviewUrl}
+                    title="Teacher Live Stream Broadcast"
+                    allow="camera; microphone; display-capture; autoplay"
+                    className="w-full h-full border-0"
+                  />
+                </div>
               </div>
             )}
           </div>

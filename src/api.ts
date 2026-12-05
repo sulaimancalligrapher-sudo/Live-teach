@@ -3698,6 +3698,41 @@ export async function fetchSpokeTelegramUsersApi(webhookUrl?: string): Promise<{
   }
 }
 
+export async function fetchSpokeTelegramConfigApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  hasBotToken: boolean;
+  botUsername?: string;
+  adminChatId?: string;
+  spokeEnabled?: boolean;
+  error?: string;
+}> {
+  try {
+    const json = await fetchSpokeGetJson(webhookUrl || '', 'get_telegram_config');
+    const cfg = json?.config || json?.data || json;
+    if (json && json.success !== false && cfg) {
+      const botToken = String(cfg.botToken || '').trim();
+      return {
+        success: true,
+        hasBotToken: Boolean(botToken),
+        botUsername: String(cfg.botUsername || '').trim() || undefined,
+        adminChatId: String(cfg.adminChatId || '').trim() || undefined,
+        spokeEnabled: Boolean(cfg.enabled),
+      };
+    }
+    return {
+      success: false,
+      hasBotToken: false,
+      error: json?.error || json?.message || 'تعذر قراءة إعدادات تيليغرام من spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      hasBotToken: false,
+      error: err?.message || 'تعذر الاتصال بإعدادات تيليغرام في spoke-2',
+    };
+  }
+}
+
 export async function sendSpokeTelegramNotificationApi(
   webhookUrl: string,
   params: {
@@ -3723,13 +3758,14 @@ export async function sendSpokeTelegramNotificationApi(
         : typeof res?.sentCount === 'number'
         ? res.sentCount
         : undefined;
+    const rawFailed = res?.success === false || (typeof sentCount === 'number' && sentCount <= 0);
     return {
-      success: Boolean(res && res.success !== false),
+      success: Boolean(res) && !rawFailed,
       sentCount,
       message:
         res?.message ||
         res?.error ||
-        (res?.success !== false ? 'تم إرسال إشعار تيليغرام بنجاح' : 'تعذر إرسال إشعار تيليغرام'),
+        (!rawFailed ? 'تم إرسال إشعار تيليغرام بنجاح' : 'تعذر إرسال إشعار تيليغرام'),
     };
   } catch (err: any) {
     return {

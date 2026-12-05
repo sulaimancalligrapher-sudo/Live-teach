@@ -614,7 +614,7 @@ export default function LiveDirectDisplayRoom({}: LiveDirectDisplayRoomProps = {
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.96, y: 30 }}
                   transition={{ type: 'spring', damping: 25, stiffness: 300 }}
-                  className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/85 backdrop-blur-md overflow-y-auto"
+                  className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/95 overflow-y-auto"
                 >
                   <div className="w-full max-w-5xl my-auto">
                     {/* Top indicator that question is floating over PDF */}

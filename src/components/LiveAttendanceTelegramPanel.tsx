@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   Lock,
@@ -33,6 +33,7 @@ import {
   fetchSettingsStudentsFromSheet,
   fetchSpokeRegistrantsApi,
   fetchSpokeScheduleApi,
+  fetchSpokeTelegramConfigApi,
   fetchSpokeTelegramUsersApi,
 } from '../api';
 import {
@@ -77,8 +78,60 @@ export default function LiveAttendanceTelegramPanel({
   const [registrants, setRegistrants] = useState<SpokeRegistrant[]>([]);
   const [settingsStudents, setSettingsStudents] = useState<Array<{ name: string; sheet: string }>>([]);
   const [telegramUsers, setTelegramUsers] = useState<SpokeTelegramUser[]>([]);
+  const [tgBotConfig, setTgBotConfig] = useState<{
+    loaded: boolean;
+    hasBotToken: boolean;
+    botUsername?: string;
+    error?: string;
+  }>({ loaded: false, hasBotToken: true });
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [isSavingConfig, setIsSavingConfig] = useState(false);
+
+  // Local draft inputs to prevent per-keystroke Firestore writes
+  const [draftProgramFilter, setDraftProgramFilter] = useState(
+    attendanceConfig.programFilterQuery || ''
+  );
+  const [draftIntervalMin, setDraftIntervalMin] = useState<string>(
+    String(telegram.absenceIntervalMinutes || 10)
+  );
+  const [draftMaxWarn, setDraftMaxWarn] = useState<string>(
+    String(telegram.absenceMaxWarnings || 2)
+  );
+  const [draftTemplates, setDraftTemplates] = useState({
+    start: telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start,
+    login: telegram.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
+    warning: telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
+    endAbsent: telegram.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent,
+  });
+  const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDraftProgramFilter(attendanceConfig.programFilterQuery || '');
+  }, [attendanceConfig.programFilterQuery]);
+
+  useEffect(() => {
+    setDraftIntervalMin(String(telegram.absenceIntervalMinutes || 10));
+    setDraftMaxWarn(String(telegram.absenceMaxWarnings || 2));
+    setDraftTemplates({
+      start: telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start,
+      login: telegram.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
+      warning: telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
+      endAbsent: telegram.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent,
+    });
+  }, [
+    telegram.absenceIntervalMinutes,
+    telegram.absenceMaxWarnings,
+    telegram.customStartTemplate,
+    telegram.customLoginTemplate,
+    telegram.customWarningTemplate,
+    telegram.customEndAbsentTemplate,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+    };
+  }, []);
 
   // Collapsed by default so student lists only appear when teacher clicks!
   const [activeListTab, setActiveListTab] = useState<
@@ -104,21 +157,28 @@ export default function LiveAttendanceTelegramPanel({
     onNotice?.(text, type);
     setTimeout(() => {
       setStatusBanner((curr) => (curr?.text === text ? null : curr));
-    }, 5500);
+    }, 6500);
   };
 
   const loadAllRosterAndTelegram = async () => {
     setIsLoadingData(true);
     try {
-      const [schedRes, regRes, tgRes, setRes] = await Promise.all([
+      const [schedRes, regRes, tgRes, tgCfgRes, setRes] = await Promise.all([
         fetchSpokeScheduleApi(webhookUrl),
         fetchSpokeRegistrantsApi(webhookUrl),
         fetchSpokeTelegramUsersApi(webhookUrl),
+        fetchSpokeTelegramConfigApi(webhookUrl),
         fetchSettingsStudentsFromSheet(),
       ]);
       if (schedRes.success && schedRes.schedule) setSchedule(schedRes.schedule);
       if (regRes.success) setRegistrants(regRes.registrants);
       if (tgRes.success) setTelegramUsers(tgRes.users);
+      setTgBotConfig({
+        loaded: true,
+        hasBotToken: tgCfgRes.success ? tgCfgRes.hasBotToken : false,
+        botUsername: tgCfgRes.botUsername,
+        error: tgCfgRes.success ? undefined : tgCfgRes.error,
+      });
       if (setRes.success && Array.isArray(setRes.students)) setSettingsStudents(setRes.students);
     } finally {
       setIsLoadingData(false);
@@ -132,7 +192,7 @@ export default function LiveAttendanceTelegramPanel({
   const availablePrograms = useMemo(() => schedule?.programs || [], [schedule]);
 
   const filteredPrograms = useMemo(() => {
-    const q = normalizeArabicText(attendanceConfig.programFilterQuery || '');
+    const q = normalizeArabicText(draftProgramFilter || '');
     if (!q) return availablePrograms;
     return availablePrograms.filter((p) => {
       return (
@@ -141,7 +201,7 @@ export default function LiveAttendanceTelegramPanel({
         normalizeArabicText(p.nameTh || '').includes(q)
       );
     });
-  }, [availablePrograms, attendanceConfig.programFilterQuery]);
+  }, [availablePrograms, draftProgramFilter]);
 
   const availableClassrooms = useMemo(() => {
     const all = schedule?.classrooms || [];
@@ -181,30 +241,47 @@ export default function LiveAttendanceTelegramPanel({
     [expectedRoster]
   );
 
-  // Also include extra telegram users who may not be in the current filtered roster for manual private messaging
+  // Include ALL linked telegram users from تيليغرام_الطلاب alongside current roster so manual private messaging always sees them
   const allTelegramSelectableRoster = useMemo<AttendanceRosterEntry[]>(() => {
-    const map = new Map<string, AttendanceRosterEntry>();
+    const list: AttendanceRosterEntry[] = [...expectedRoster];
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    const seenChatIds = new Set<string>();
+
     for (const r of expectedRoster) {
-      map.set(r.studentId || normalizeArabicText(r.name), r);
+      if (r.studentId) seenIds.add(r.studentId.trim());
+      if (r.name) seenNames.add(normalizeArabicText(r.name));
+      if (r.chatId) seenChatIds.add(String(r.chatId).trim());
     }
-    if (attendanceConfig.programId === 'ALL' && attendanceConfig.rosterSource === 'spoke_registrants') {
-      for (const u of telegramUsers) {
-        const k = u.studentId || normalizeArabicText(u.studentName);
-        if (k && !map.has(k)) {
-          map.set(k, {
-            key: `tg_${k}`,
-            studentId: u.studentId,
-            name: u.studentName || u.telegramUsername || u.chatId,
-            chatId: u.chatId,
-            telegramUsername: u.telegramUsername,
-            telegramLinked: Boolean(u.chatId),
-            notificationsEnabled: u.notificationsEnabled !== false,
-          });
-        }
+
+    for (let idx = 0; idx < telegramUsers.length; idx += 1) {
+      const u = telegramUsers[idx];
+      const sid = String(u.studentId || '').trim();
+      const sname = normalizeArabicText(u.studentName || '');
+      const cid = String(u.chatId || '').trim();
+      const alreadyIncluded =
+        (sid && seenIds.has(sid)) ||
+        (sname && seenNames.has(sname)) ||
+        (cid && seenChatIds.has(cid));
+
+      if (!alreadyIncluded) {
+        const displayName = u.studentName || u.telegramUsername || u.chatId || `Telegram #${idx + 1}`;
+        if (sid) seenIds.add(sid);
+        if (sname) seenNames.add(sname);
+        if (cid) seenChatIds.add(cid);
+        list.push({
+          key: `tg_${sid || cid || idx}_${sname}`,
+          studentId: sid,
+          name: displayName,
+          chatId: cid,
+          telegramUsername: u.telegramUsername,
+          telegramLinked: Boolean(cid),
+          notificationsEnabled: u.notificationsEnabled !== false,
+        });
       }
     }
-    return Array.from(map.values());
-  }, [expectedRoster, telegramUsers, attendanceConfig.programId, attendanceConfig.rosterSource]);
+    return list;
+  }, [expectedRoster, telegramUsers]);
 
   const saveConfigPatch = async (
     patch: Partial<LiveAttendanceConfig>,
@@ -229,6 +306,14 @@ export default function LiveAttendanceTelegramPanel({
         ...tgPatch,
       },
     });
+  };
+
+  const scheduleDebouncedSave = (fn: () => void, delayMs = 700) => {
+    if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+    saveDebounceRef.current = setTimeout(() => {
+      saveDebounceRef.current = null;
+      fn();
+    }, delayMs);
   };
 
   const handleSelectProgram = async (programId: string) => {
@@ -267,6 +352,16 @@ export default function LiveAttendanceTelegramPanel({
       });
       if (res.attempted === 0) {
         notify(res.lastMessage || 'لا يوجد طلاب مربوطون بتيليغرام في المجموعة المحددة', 'error');
+      } else if (res.succeeded === 0) {
+        notify(
+          `فشل الإرسال (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
+          'error'
+        );
+      } else if (res.failed > 0) {
+        notify(
+          `تم الإرسال إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`,
+          'error'
+        );
       } else {
         notify(`تم إرسال إشعار بداية البرنامج إلى ${res.succeeded} من ${res.attempted} طالب ✅`);
       }
@@ -283,7 +378,7 @@ export default function LiveAttendanceTelegramPanel({
       const res = await dispatchSpokeTelegramToRecipients({
         webhookUrl,
         recipients: absentRoster,
-        template: telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
+        template: draftTemplates.warning || telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
         vars: {
           program: programLabel,
           classroom: classroomLabel,
@@ -300,6 +395,11 @@ export default function LiveAttendanceTelegramPanel({
             : res.lastMessage || 'الغائبون الحاليون غير مرتبطين بتيليغرام',
           absentRoster.length === 0 ? 'success' : 'error'
         );
+      } else if (res.succeeded === 0) {
+        notify(
+          `فشل إرسال التحذير (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
+          'error'
+        );
       } else {
         await saveConfigPatch({
           warningTracker: {
@@ -309,7 +409,14 @@ export default function LiveAttendanceTelegramPanel({
             perStudentCounts: attendanceConfig.warningTracker?.perStudentCounts || {},
           },
         });
-        notify(`تم إرسال تحذير الغياب (${nextWave}) إلى ${res.succeeded} من ${res.attempted} غائب ✅`);
+        if (res.failed > 0) {
+          notify(
+            `تم إرسال تحذير الغياب (${nextWave}) إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`,
+            'error'
+          );
+        } else {
+          notify(`تم إرسال تحذير الغياب (${nextWave}) إلى ${res.succeeded} من ${res.attempted} غائب ✅`);
+        }
       }
     } finally {
       setIsSendingTelegram(null);
@@ -372,6 +479,16 @@ export default function LiveAttendanceTelegramPanel({
       });
       if (res.attempted === 0) {
         notify(res.lastMessage || 'الطلاب المحددون غير مرتبطين بتيليغرام في ورقة تيليغرام_الطلاب', 'error');
+      } else if (res.succeeded === 0) {
+        notify(
+          `فشل إرسال الرسالة الخاصة (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
+          'error'
+        );
+      } else if (res.failed > 0) {
+        notify(
+          `تم الإرسال إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`,
+          'error'
+        );
       } else {
         notify(`تم إرسال الرسالة الخاصة إلى ${res.succeeded} من ${res.attempted} طالب ✅`);
       }
@@ -492,8 +609,17 @@ export default function LiveAttendanceTelegramPanel({
               <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-2.5 pointer-events-none" />
               <input
                 type="text"
-                value={attendanceConfig.programFilterQuery || ''}
-                onChange={(e) => saveConfigPatch({ programFilterQuery: e.target.value })}
+                value={draftProgramFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraftProgramFilter(val);
+                  scheduleDebouncedSave(() => saveConfigPatch({ programFilterQuery: val }));
+                }}
+                onBlur={() => {
+                  if (draftProgramFilter !== (attendanceConfig.programFilterQuery || '')) {
+                    saveConfigPatch({ programFilterQuery: draftProgramFilter });
+                  }
+                }}
                 placeholder="تصفية البرامج (مثل: بث)..."
                 className="w-full pr-8 pl-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-indigo-400"
               />
@@ -754,17 +880,35 @@ export default function LiveAttendanceTelegramPanel({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => saveTelegramPatch({ enabled: !telegram.enabled })}
-            className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer ${
-              telegram.enabled
-                ? 'bg-sky-600 text-white shadow-sm'
-                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-            }`}
-          >
-            {telegram.enabled ? 'مفعّل ✓' : 'معطّل'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {tgBotConfig.loaded && (
+              <span
+                className={`px-2.5 py-1 rounded-xl text-[10px] font-bold border ${
+                  tgBotConfig.hasBotToken
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-rose-500/15 border-rose-500/40 text-rose-600 dark:text-rose-300'
+                }`}
+                title={tgBotConfig.error || ''}
+              >
+                {tgBotConfig.hasBotToken
+                  ? `البوت متصل${tgBotConfig.botUsername ? `: @${tgBotConfig.botUsername.replace(/^@/, '')}` : ''} ✓ • المربوطون: ${telegramUsers.length}`
+                  : tgBotConfig.error
+                    ? `⚠️ ${tgBotConfig.error}`
+                    : '⚠️ توكن البوت غير مضبوط في تيليغرام_الإعدادات'}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => saveTelegramPatch({ enabled: !telegram.enabled })}
+              className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer ${
+                telegram.enabled
+                  ? 'bg-sky-600 text-white shadow-sm'
+                  : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              {telegram.enabled ? 'مفعّل ✓' : 'معطّل'}
+            </button>
+          </div>
         </div>
 
         {/* Four automated trigger switches */}
@@ -821,12 +965,20 @@ export default function LiveAttendanceTelegramPanel({
                   type="number"
                   min={1}
                   max={120}
-                  value={telegram.absenceIntervalMinutes}
-                  onChange={(e) =>
-                    saveTelegramPatch({
-                      absenceIntervalMinutes: Math.max(1, Number(e.target.value) || 10),
-                    })
-                  }
+                  value={draftIntervalMin}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraftIntervalMin(val);
+                    const parsed = Math.max(1, Number(val) || 10);
+                    scheduleDebouncedSave(() => saveTelegramPatch({ absenceIntervalMinutes: parsed }));
+                  }}
+                  onBlur={() => {
+                    const parsed = Math.max(1, Number(draftIntervalMin) || 10);
+                    setDraftIntervalMin(String(parsed));
+                    if (parsed !== telegram.absenceIntervalMinutes) {
+                      saveTelegramPatch({ absenceIntervalMinutes: parsed });
+                    }
+                  }}
                   className="w-16 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono text-center text-xs font-bold"
                 />
                 <span className="text-[11px] text-slate-500">دقيقة</span>
@@ -838,12 +990,20 @@ export default function LiveAttendanceTelegramPanel({
                   type="number"
                   min={1}
                   max={10}
-                  value={telegram.absenceMaxWarnings}
-                  onChange={(e) =>
-                    saveTelegramPatch({
-                      absenceMaxWarnings: Math.max(1, Number(e.target.value) || 2),
-                    })
-                  }
+                  value={draftMaxWarn}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraftMaxWarn(val);
+                    const parsed = Math.max(1, Number(val) || 2);
+                    scheduleDebouncedSave(() => saveTelegramPatch({ absenceMaxWarnings: parsed }));
+                  }}
+                  onBlur={() => {
+                    const parsed = Math.max(1, Number(draftMaxWarn) || 2);
+                    setDraftMaxWarn(String(parsed));
+                    if (parsed !== telegram.absenceMaxWarnings) {
+                      saveTelegramPatch({ absenceMaxWarnings: parsed });
+                    }
+                  }}
                   className="w-14 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 font-mono text-center text-xs font-bold"
                 />
                 <span className="text-[11px] text-slate-500">مرات</span>
@@ -923,19 +1083,40 @@ export default function LiveAttendanceTelegramPanel({
         {/* Editable Templates Drawer */}
         {showTemplatesDrawer && (
           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
-            <div className="text-[11px] text-slate-500">
-              المتغيرات المتاحة: <code className="font-mono">{'{name}'}</code>،{' '}
-              <code className="font-mono">{'{program}'}</code>،{' '}
-              <code className="font-mono">{'{link}'}</code>،{' '}
-              <code className="font-mono">{'{pin}'}</code>،{' '}
-              <code className="font-mono">{'{wave}'}</code>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-500">
+                المتغيرات المتاحة: <code className="font-mono">{'{name}'}</code>،{' '}
+                <code className="font-mono">{'{program}'}</code>،{' '}
+                <code className="font-mono">{'{link}'}</code>،{' '}
+                <code className="font-mono">{'{pin}'}</code>،{' '}
+                <code className="font-mono">{'{wave}'}</code>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingConfig}
+                onClick={() =>
+                  saveTelegramPatch({
+                    customStartTemplate: draftTemplates.start,
+                    customLoginTemplate: draftTemplates.login,
+                    customWarningTemplate: draftTemplates.warning,
+                    customEndAbsentTemplate: draftTemplates.endAbsent,
+                  }).then(() => notify('تم حفظ قوالب رسائل تيليغرام بنجاح ✅'))
+                }
+                className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+              >
+                حفظ التغييرات
+              </button>
             </div>
             <div>
               <label className="block font-bold text-[11px] mb-1">رسالة بداية البرنامج</label>
               <textarea
                 rows={2}
-                value={telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start}
-                onChange={(e) => saveTelegramPatch({ customStartTemplate: e.target.value })}
+                value={draftTemplates.start}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraftTemplates((p) => ({ ...p, start: val }));
+                  scheduleDebouncedSave(() => saveTelegramPatch({ customStartTemplate: val }), 900);
+                }}
                 className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
               />
             </div>
@@ -943,8 +1124,12 @@ export default function LiveAttendanceTelegramPanel({
               <label className="block font-bold text-[11px] mb-1">رسالة تأكيد تسجيل الدخول</label>
               <textarea
                 rows={2}
-                value={telegram.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login}
-                onChange={(e) => saveTelegramPatch({ customLoginTemplate: e.target.value })}
+                value={draftTemplates.login}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraftTemplates((p) => ({ ...p, login: val }));
+                  scheduleDebouncedSave(() => saveTelegramPatch({ customLoginTemplate: val }), 900);
+                }}
                 className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
               />
             </div>
@@ -952,8 +1137,12 @@ export default function LiveAttendanceTelegramPanel({
               <label className="block font-bold text-[11px] mb-1">رسالة تحذير الغياب</label>
               <textarea
                 rows={2}
-                value={telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning}
-                onChange={(e) => saveTelegramPatch({ customWarningTemplate: e.target.value })}
+                value={draftTemplates.warning}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraftTemplates((p) => ({ ...p, warning: val }));
+                  scheduleDebouncedSave(() => saveTelegramPatch({ customWarningTemplate: val }), 900);
+                }}
                 className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
               />
             </div>
@@ -961,8 +1150,12 @@ export default function LiveAttendanceTelegramPanel({
               <label className="block font-bold text-[11px] mb-1">رسالة احتساب الغياب عند إنهاء البرنامج</label>
               <textarea
                 rows={2}
-                value={telegram.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent}
-                onChange={(e) => saveTelegramPatch({ customEndAbsentTemplate: e.target.value })}
+                value={draftTemplates.endAbsent}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraftTemplates((p) => ({ ...p, endAbsent: val }));
+                  scheduleDebouncedSave(() => saveTelegramPatch({ customEndAbsentTemplate: val }), 900);
+                }}
                 className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
               />
             </div>

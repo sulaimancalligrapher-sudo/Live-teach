@@ -188,6 +188,18 @@ export function computePresentAndAbsentRoster(
   return { presentRoster, absentRoster };
 }
 
+function escapeTelegramHtmlText(val: string): string {
+  return String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function sanitizeTelegramHtmlMessage(raw: string): string {
+  // Escape stray '&' that are not already HTML entities so URLs like ?page=live-student&pin=1234 remain valid in Telegram HTML mode
+  return String(raw || '').replace(/&(?!amp;|lt;|gt;|quot;|#\d+;|#x[0-9a-f]+;)/gi, '&amp;');
+}
+
 export function formatTelegramTemplate(
   template: string,
   vars: {
@@ -200,15 +212,16 @@ export function formatTelegramTemplate(
     maxWaves?: number;
   }
 ): string {
-  return template
-    .replace(/\{name\}|\{\{name\}\}/g, vars.name || 'طالبنا العزيز')
-    .replace(/\{program\}|\{\{program\}\}/g, vars.program || 'البرنامج المباشر')
-    .replace(/\{classroom\}|\{\{classroom\}\}/g, vars.classroom || 'الفصل')
-    .replace(/\{link\}|\{\{link\}\}/g, vars.link || '')
-    .replace(/\{pin\}|\{\{pin\}\}/g, vars.pin || '---')
+  const formatted = template
+    .replace(/\{name\}|\{\{name\}\}/g, escapeTelegramHtmlText(vars.name || 'طالبنا العزيز'))
+    .replace(/\{program\}|\{\{program\}\}/g, escapeTelegramHtmlText(vars.program || 'البرنامج المباشر'))
+    .replace(/\{classroom\}|\{\{classroom\}\}/g, escapeTelegramHtmlText(vars.classroom || 'الفصل'))
+    .replace(/\{link\}|\{\{link\}\}/g, escapeTelegramHtmlText(vars.link || ''))
+    .replace(/\{pin\}|\{\{pin\}\}/g, escapeTelegramHtmlText(vars.pin || '---'))
     .replace(/\{wave\}|\{\{wave\}\}/g, String(vars.wave ?? 1))
     .replace(/\{maxWaves\}|\{\{maxWaves\}\}/g, String(vars.maxWaves ?? 2))
     .trim();
+  return sanitizeTelegramHtmlMessage(formatted);
 }
 
 export async function dispatchSpokeTelegramToRecipients(params: {
@@ -240,6 +253,7 @@ export async function dispatchSpokeTelegramToRecipients(params: {
   let succeeded = 0;
   let failed = 0;
   let lastMessage = '';
+  let lastErrorMessage = '';
 
   const chunkSize = 4;
   for (let i = 0; i < eligible.length; i += chunkSize) {
@@ -260,10 +274,11 @@ export async function dispatchSpokeTelegramToRecipients(params: {
     for (const r of results) {
       if (r.success) {
         succeeded += 1;
+        if (r.message) lastMessage = r.message;
       } else {
         failed += 1;
+        if (r.message) lastErrorMessage = r.message;
       }
-      if (r.message) lastMessage = r.message;
     }
   }
 
@@ -271,7 +286,7 @@ export async function dispatchSpokeTelegramToRecipients(params: {
     attempted: eligible.length,
     succeeded,
     failed,
-    lastMessage,
+    lastMessage: lastErrorMessage || lastMessage,
   };
 }
 

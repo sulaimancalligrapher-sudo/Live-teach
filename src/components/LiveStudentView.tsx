@@ -829,7 +829,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       if (!regRes.success) {
         return {
           success: false,
-          errorMsg: regRes.error || t('student_not_in_settings_error', 'تعذر التحقق من قائمة المسجلين حالياً'),
+          errorMsg: regRes.error || t('student_roster_verify_failed', 'تعذر التحقق من قائمة المسجلين حالياً'),
         };
       }
 
@@ -875,7 +875,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       if (!fitsProgramClass) {
         return {
           success: false,
-          errorMsg: 'هذا الطالب مسجل في برنامج أو فصل آخر غير المحدد للحصة المباشرة الحالية.',
+          errorMsg: t('student_wrong_program_error', 'هذا الطالب مسجل في برنامج أو فصل آخر غير المحدد للحصة المباشرة الحالية.'),
         };
       }
 
@@ -2266,22 +2266,22 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
               exit={{ opacity: 0, scale: 0.92, y: -20 }}
               transition={{ type: 'spring', damping: 20, stiffness: 280 }}
               className="mb-4 p-4 sm:p-5 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 text-slate-950 rounded-3xl shadow-2xl border-2 border-white/60 relative overflow-hidden"
-              dir="rtl"
+              dir={uiDir}
             >
               <div className="flex items-start gap-3 sm:gap-4">
                 <div className="w-11 h-11 sm:w-13 sm:h-13 rounded-2xl bg-slate-950 text-amber-400 flex items-center justify-center font-black text-2xl shrink-0 shadow-lg shadow-black/30">
                   🎯
                 </div>
-                <div className="flex-1 space-y-1.5 text-right min-w-0">
+                <div className="flex-1 space-y-1.5 text-start min-w-0">
                   <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-950/20 text-slate-950 text-[10px] sm:text-xs font-black">
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>تحدي نهاية البرنامج المباشر</span>
+                    <span>{t('live_quiz_invite_badge', 'تحدي نهاية البرنامج المباشر')}</span>
                   </div>
                   <h4 className="font-black text-sm sm:text-base leading-snug text-slate-950">
-                    المعلم يستعد لإطلاق مسابقة التحدي النهائي! 🎯 هل أنت مستعد؟
+                    {t('live_quiz_invite_title', 'المعلم يستعد لإطلاق مسابقة التحدي النهائي! 🎯 هل أنت مستعد؟')}
                   </h4>
                   <p className="text-xs font-bold text-slate-900/90 leading-relaxed">
-                    اضغط أدناه لتأكيد حضورك والظهور فوراً على شاشة العرض مع زملائك ⚡
+                    {t('live_quiz_invite_desc', 'اضغط أدناه لتأكيد حضورك والظهور فوراً على شاشة العرض مع زملائك ⚡')}
                   </p>
                   <div className="pt-2">
                     <button
@@ -2300,7 +2300,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                       className="w-full py-3 bg-slate-950 hover:bg-slate-900 text-amber-300 font-black text-xs sm:text-sm rounded-2xl shadow-xl flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-95 hover:scale-[1.01]"
                     >
                       <Zap className="w-4 h-4 fill-amber-300 text-amber-300" />
-                      <span>أنا مستعد • دخول التحدي ⚡</span>
+                      <span>{t('live_quiz_invite_btn', 'أنا مستعد • دخول التحدي ⚡')}</span>
                     </button>
                   </div>
                 </div>
@@ -2537,9 +2537,9 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
               <div className="bg-slate-950 px-3 sm:px-4 py-2 sm:py-2.5 border-b border-slate-800 flex items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-2 truncate min-w-0">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                  <span className="text-emerald-400 font-bold shrink-0">شرح مباشر 📖:</span>
+                  <span className="text-emerald-400 font-bold shrink-0">{t('pdf_live_explaining_prefix', 'شرح مباشر 📖:')}</span>
                   <span className="text-slate-200 font-bold truncate">
-                    {sessionState?.pdfTitle || 'ملف الشرح المباشر'}
+                    {sessionState?.pdfTitle || t('pdf_default_title', 'ملف الشرح المباشر')}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -2548,16 +2548,16 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     type="button"
                     onClick={() => setStudentPdfFitMode(prev => prev === 'contain' ? 'width' : 'contain')}
                     className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] border border-slate-700 cursor-pointer transition-all"
-                    title="تبديل وضع العرض (ملاءمة الشاشة / ملء العرض)"
+                    title={studentPdfFitMode === 'contain' ? t('pdf_fit_width_btn', '🔍 ملء العرض') : t('pdf_fit_contain_btn', '📐 احتواء كامل')}
                   >
-                    {studentPdfFitMode === 'contain' ? '🔍 ملء العرض' : '📐 احتواء كامل'}
+                    {studentPdfFitMode === 'contain' ? t('pdf_fit_width_btn', '🔍 ملء العرض') : t('pdf_fit_contain_btn', '📐 احتواء كامل')}
                   </button>
                   {/* Zoom Controls */}
                   <button
                     type="button"
                     onClick={() => setStudentPdfZoom(z => Math.max(0.5, Math.round((z - 0.2) * 10) / 10))}
                     className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                    title="تصغير"
+                    title={t('pdf_zoom_out', 'تصغير')}
                   >
                     <ZoomOut className="w-3.5 h-3.5" />
                   </button>
@@ -2566,12 +2566,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
                     type="button"
                     onClick={() => setStudentPdfZoom(z => Math.min(3.0, Math.round((z + 0.2) * 10) / 10))}
                     className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                    title="تكبير"
+                    title={t('pdf_zoom_in', 'تكبير')}
                   >
                     <ZoomIn className="w-3.5 h-3.5" />
                   </button>
                   <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 text-emerald-300 font-mono text-[11px] font-bold border border-emerald-500/30">
-                    ص {sessionState?.pdfPage || 1}
+                    {t('pdf_page_short', 'ص')} {sessionState?.pdfPage || 1}
                   </span>
                 </div>
               </div>
@@ -2592,7 +2592,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
 
               {/* PDF Footer helper */}
               <div className="px-4 py-2 bg-slate-950/90 border-t border-slate-800/80 text-center text-[11px] text-slate-400">
-                <span>يتم تقليب الصفحات ومؤشر الليزر والشرح تلقائياً بالتزامن مع شاشة الأستاذ 👨‍🏫</span>
+                <span>{t('pdf_student_sync_footer', 'يتم تقليب الصفحات ومؤشر الليزر والشرح تلقائياً بالتزامن مع شاشة الأستاذ 👨‍🏫')}</span>
               </div>
             </motion.div>
           ) : (

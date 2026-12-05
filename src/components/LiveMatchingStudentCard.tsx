@@ -31,6 +31,7 @@ import {
   getAlternativeSpokeAudioUrls,
   renderMatchingSnapshotCanvasDataUrl,
 } from '../lib/matchingExerciseUtils';
+import { decodeWebmOrOggToAudioBuffer } from '../lib/webmOpusDecoder';
 import { uploadImage, submitSpokeMatchingAnswerApi } from '../api';
 import { submitLiveMatchingStudentResult } from '../lib/firebaseLiveService';
 import { useLanguage } from '../translations';
@@ -157,7 +158,8 @@ export default function LiveMatchingStudentCard({
     if (audioRef.current) {
       try {
         audioRef.current.pause();
-        audioRef.current.src = '';
+        audioRef.current.removeAttribute('src');
+        audioRef.current.load();
       } catch {}
       audioRef.current = null;
     }
@@ -498,8 +500,14 @@ export default function LiveMatchingStudentCard({
       if (!res.ok || audioPlayTokenRef.current !== token) return false;
       const arrBuf = await res.arrayBuffer();
       if (!arrBuf || arrBuf.byteLength < 64 || audioPlayTokenRef.current !== token) return false;
-      const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
-      if (audioPlayTokenRef.current !== token) return false;
+
+      let decoded: AudioBuffer | null = null;
+      try {
+        decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+      } catch {
+        decoded = await decodeWebmOrOggToAudioBuffer(arrBuf, ctx).catch(() => null);
+      }
+      if (!decoded || audioPlayTokenRef.current !== token) return false;
 
       const source = ctx.createBufferSource();
       source.buffer = decoded;

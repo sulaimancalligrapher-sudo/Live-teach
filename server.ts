@@ -5,6 +5,12 @@ import os from "os";
 import { spawn } from "child_process";
 import { createServer as createViteServer } from "vite";
 import { Readable } from "stream";
+import {
+  redactTelegramConfigSecrets,
+  resolveServerTelegramConfig,
+  sendDirectTelegramApi,
+  isAllowedGoogleDriveRedirectUrl,
+} from "./api/_shared.ts";
 
 async function startServer() {
   const app = express();
@@ -680,7 +686,10 @@ async function startServer() {
       const text = await response.text();
       try {
         const json = JSON.parse(text);
-        return res.status(response.status).json(json);
+        const safeJson = targetUrl.includes('get_telegram_config')
+          ? redactTelegramConfigSecrets(json)
+          : json;
+        return res.status(response.status).json(safeJson);
       } catch {
         return res.status(response.status).json({
           success: false,
@@ -726,6 +735,64 @@ async function startServer() {
         error: err?.message || 'تعذر إرسال البيانات إلى سكربت spoke-2',
       });
     }
+  });
+
+  // Direct Telegram Bot API dispatcher (reads chatId from spoke-2, sends directly via api.telegram.org)
+  app.get("/api/telegram-send", async (req, res) => {
+    const webhookUrl = String(req.query?.webhookUrl || '').trim() || undefined;
+    const cfg = await resolveServerTelegramConfig(webhookUrl);
+    return res.json({
+      success: Boolean(cfg.botToken),
+      hasBotToken: Boolean(cfg.botToken),
+      botUsername: cfg.botUsername || undefined,
+      adminChatId: cfg.adminChatId || undefined,
+      tokenSource: cfg.tokenSource,
+      error: cfg.error,
+    });
+  });
+
+  app.post("/api/telegram-send", async (req, res) => {
+    const body = req.body || {};
+    const webhookUrl = String(body.webhookUrl || '').trim() || undefined;
+    const cfg = await resolveServerTelegramConfig(webhookUrl);
+
+    if (!cfg.botToken) {
+      return res.json({
+        success: false,
+        sentCount: 0,
+        message: cfg.error || 'توكن بوت تيليغرام غير مضبوط في الإعدادات',
+      });
+    }
+
+    if (body.action === 'test_admin') {
+      const targetAdminChatId = String(body.adminChatId || cfg.adminChatId || '').trim();
+      if (!targetAdminChatId) {
+        return res.json({
+          success: false,
+          sentCount: 0,
+          message: 'يرجى كتابة المعرف الإداري (Admin Chat ID) أولاً أو ضبطه في تيليغرام_الإعدادات',
+        });
+      }
+      const botTag = body.botUsername || cfg.botUsername;
+      const testMessage =
+        String(body.message || '').trim() ||
+        `✅ رسالة اختبار ناجحة من نظام الحصة المباشرة${botTag ? ` (@${String(botTag).replace(/^@/, '')})` : ''}`;
+
+      const result = await sendDirectTelegramApi({
+        botToken: cfg.botToken,
+        chatId: targetAdminChatId,
+        message: testMessage,
+      });
+      return res.json(result);
+    }
+
+    const result = await sendDirectTelegramApi({
+      botToken: cfg.botToken,
+      chatId: String(body.chatId || '').trim(),
+      message: String(body.message || '').trim(),
+      photoUrl: String(body.photoUrl || '').trim() || undefined,
+    });
+    return res.json(result);
   });
 
   // Bounded LRU cache for transcoded WAV audio (guarantees instant replay & Safari/iOS compatibility)
@@ -852,12 +919,13 @@ async function startServer() {
         ) {
           const redirectUrl = response.headers.get('location');
           if (redirectUrl && redirectCount < 5) {
-            if (redirectUrl.startsWith('/')) {
-              const urlObj = new URL(targetUrl);
-              targetUrl = `${urlObj.origin}${redirectUrl}`;
-            } else {
-              targetUrl = redirectUrl;
+            const nextUrl = redirectUrl.startsWith('/')
+              ? `${new URL(targetUrl).origin}${redirectUrl}`
+              : redirectUrl;
+            if (!isAllowedGoogleDriveRedirectUrl(nextUrl)) {
+              return res.status(403).send('Blocked unsafe redirect target');
             }
+            targetUrl = nextUrl;
             redirectCount++;
             continue;
           }
@@ -1018,12 +1086,13 @@ async function startServer() {
             ) {
               const redirectUrl = confirmResponse.headers.get('location');
               if (redirectUrl && confirmRedirectCount < 5) {
-                if (redirectUrl.startsWith('/')) {
-                  const urlObj = new URL(confirmedUrl);
-                  confirmedUrl = `${urlObj.origin}${redirectUrl}`;
-                } else {
-                  confirmedUrl = redirectUrl;
+                const nextUrl = redirectUrl.startsWith('/')
+                  ? `${new URL(confirmedUrl).origin}${redirectUrl}`
+                  : redirectUrl;
+                if (!isAllowedGoogleDriveRedirectUrl(nextUrl)) {
+                  return res.status(403).send('Blocked unsafe redirect target');
                 }
+                confirmedUrl = nextUrl;
                 confirmRedirectCount++;
                 continue;
               }

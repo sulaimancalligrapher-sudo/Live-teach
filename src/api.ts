@@ -3704,16 +3704,35 @@ export async function fetchSpokeTelegramConfigApi(webhookUrl?: string): Promise<
   botUsername?: string;
   adminChatId?: string;
   spokeEnabled?: boolean;
+  tokenSource?: 'env' | 'spoke2' | 'none';
   error?: string;
 }> {
   try {
+    const resolvedUrl = getSpokeWebhookUrl(webhookUrl);
+    const directCfgRes = await fetch(
+      `/api/telegram-send?webhookUrl=${encodeURIComponent(resolvedUrl)}&_t=${Date.now()}`
+    ).catch(() => null);
+    if (directCfgRes && directCfgRes.ok) {
+      const directJson = await directCfgRes.json().catch(() => null);
+      if (directJson) {
+        return {
+          success: Boolean(directJson.success || directJson.hasBotToken),
+          hasBotToken: Boolean(directJson.hasBotToken),
+          botUsername: String(directJson.botUsername || '').trim() || undefined,
+          adminChatId: String(directJson.adminChatId || '').trim() || undefined,
+          tokenSource: directJson.tokenSource,
+          error: directJson.error,
+        };
+      }
+    }
+
     const json = await fetchSpokeGetJson(webhookUrl || '', 'get_telegram_config');
     const cfg = json?.config || json?.data || json;
     if (json && json.success !== false && cfg) {
-      const botToken = String(cfg.botToken || '').trim();
+      const hasToken = Boolean(cfg.hasBotToken || String(cfg.botToken || '').trim());
       return {
         success: true,
-        hasBotToken: Boolean(botToken),
+        hasBotToken: hasToken,
         botUsername: String(cfg.botUsername || '').trim() || undefined,
         adminChatId: String(cfg.adminChatId || '').trim() || undefined,
         spokeEnabled: Boolean(cfg.enabled),
@@ -3733,6 +3752,39 @@ export async function fetchSpokeTelegramConfigApi(webhookUrl?: string): Promise<
   }
 }
 
+export async function testTelegramAdminApi(params: {
+  webhookUrl?: string;
+  adminChatId?: string;
+  botUsername?: string;
+  message?: string;
+}): Promise<{ success: boolean; sentCount?: number; message?: string }> {
+  try {
+    const resolvedUrl = getSpokeWebhookUrl(params.webhookUrl);
+    const res = await fetch('/api/telegram-send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'test_admin',
+        webhookUrl: resolvedUrl,
+        adminChatId: params.adminChatId?.trim() || undefined,
+        botUsername: params.botUsername?.trim() || undefined,
+        message: params.message?.trim() || undefined,
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    if (json) {
+      return {
+        success: Boolean(json.success),
+        sentCount: typeof json.sentCount === 'number' ? json.sentCount : json.success ? 1 : 0,
+        message: json.message || (json.success ? 'تم إرسال رسالة الاختبار بنجاح' : 'تعذر إرسال رسالة الاختبار'),
+      };
+    }
+    return { success: false, message: 'تعذر الوصول إلى خادم تيليغرام' };
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'خطأ أثناء اختبار إرسال تيليغرام' };
+  }
+}
+
 export async function sendSpokeTelegramNotificationApi(
   webhookUrl: string,
   params: {
@@ -3746,6 +3798,36 @@ export async function sendSpokeTelegramNotificationApi(
   }
 ): Promise<{ success: boolean; sentCount?: number; message?: string }> {
   try {
+    const resolvedUrl = getSpokeWebhookUrl(webhookUrl);
+    if (params.chatId && params.chatId.trim()) {
+      try {
+        const directRes = await fetch('/api/telegram-send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            webhookUrl: resolvedUrl,
+            chatId: params.chatId.trim(),
+            message: params.message,
+            photoUrl: params.photoUrl,
+            studentName: params.studentName,
+            studentId: params.studentId,
+          }),
+        });
+        if (directRes.ok) {
+          const directJson = await directRes.json().catch(() => null);
+          if (directJson && typeof directJson.success === 'boolean') {
+            return {
+              success: directJson.success,
+              sentCount: typeof directJson.sentCount === 'number' ? directJson.sentCount : directJson.success ? 1 : 0,
+              message: directJson.message,
+            };
+          }
+        }
+      } catch {
+        // Network error reaching /api/telegram-send -> fall back to spoke-2 webhook
+      }
+    }
+
     const res = await fetchSpokePostJson(webhookUrl || '', {
       action: 'send_telegram_notification',
       sheetName: 'تيليغرام_الطلاب',

@@ -21,6 +21,8 @@
     "html5-qrcode": "^2.3.8",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "ogg-opus-decoder": "^1.7.5",
+    "opus-decoder": "^0.7.12",
     "pdfjs-dist": "^6.4.299",
     "qrcode": "^1.5.4",
     "react": "^19.0.1",

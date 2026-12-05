@@ -428,7 +428,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     if (isJoined && isPinVerified) {
       pingTimer = setInterval(() => {
         pingLiveSession(username, sheetNumber);
-      }, 10000);
+      }, 30000);
     }
 
     const handleBeforeUnload = () => {

@@ -35,6 +35,7 @@ import {
   fetchSpokeScheduleApi,
   fetchSpokeTelegramConfigApi,
   fetchSpokeTelegramUsersApi,
+  testTelegramAdminApi,
 } from '../api';
 import {
   defaultLiveAttendanceConfig,
@@ -82,6 +83,8 @@ export default function LiveAttendanceTelegramPanel({
     loaded: boolean;
     hasBotToken: boolean;
     botUsername?: string;
+    adminChatId?: string;
+    tokenSource?: 'env' | 'spoke2' | 'none';
     error?: string;
   }>({ loaded: false, hasBotToken: true });
   const [isLoadingData, setIsLoadingData] = useState(false);
@@ -91,6 +94,9 @@ export default function LiveAttendanceTelegramPanel({
   const [draftProgramFilter, setDraftProgramFilter] = useState(
     attendanceConfig.programFilterQuery || ''
   );
+  const [draftBotUsername, setDraftBotUsername] = useState<string>(telegram.botUsername || '');
+  const [draftAdminChatId, setDraftAdminChatId] = useState<string>(telegram.adminChatId || '');
+  const [isTestingAdmin, setIsTestingAdmin] = useState(false);
   const [draftIntervalMin, setDraftIntervalMin] = useState<string>(
     String(telegram.absenceIntervalMinutes || 10)
   );
@@ -108,6 +114,22 @@ export default function LiveAttendanceTelegramPanel({
   useEffect(() => {
     setDraftProgramFilter(attendanceConfig.programFilterQuery || '');
   }, [attendanceConfig.programFilterQuery]);
+
+  useEffect(() => {
+    const nextBot = telegram.botUsername !== undefined ? telegram.botUsername : '';
+    const resolved = nextBot || tgBotConfig.botUsername || '';
+    if (resolved || telegram.botUsername !== undefined) {
+      setDraftBotUsername(resolved);
+    }
+  }, [telegram.botUsername, tgBotConfig.botUsername]);
+
+  useEffect(() => {
+    const nextAdmin = telegram.adminChatId !== undefined ? telegram.adminChatId : '';
+    const resolved = nextAdmin || tgBotConfig.adminChatId || '';
+    if (resolved || telegram.adminChatId !== undefined) {
+      setDraftAdminChatId(resolved);
+    }
+  }, [telegram.adminChatId, tgBotConfig.adminChatId]);
 
   useEffect(() => {
     setDraftIntervalMin(String(telegram.absenceIntervalMinutes || 10));
@@ -177,6 +199,8 @@ export default function LiveAttendanceTelegramPanel({
         loaded: true,
         hasBotToken: tgCfgRes.success ? tgCfgRes.hasBotToken : false,
         botUsername: tgCfgRes.botUsername,
+        adminChatId: tgCfgRes.adminChatId,
+        tokenSource: tgCfgRes.tokenSource,
         error: tgCfgRes.success ? undefined : tgCfgRes.error,
       });
       if (setRes.success && Array.isArray(setRes.students)) setSettingsStudents(setRes.students);
@@ -335,6 +359,26 @@ export default function LiveAttendanceTelegramPanel({
   };
 
   const { programLabel, classroomLabel } = getProgramAndClassroomLabels(attendanceConfig, schedule);
+
+  const handleTestAdminTelegram = async () => {
+    const targetAdmin = (draftAdminChatId || tgBotConfig.adminChatId || '').trim();
+    const targetBot = (draftBotUsername || tgBotConfig.botUsername || '').trim();
+    setIsTestingAdmin(true);
+    try {
+      const res = await testTelegramAdminApi({
+        webhookUrl,
+        adminChatId: targetAdmin,
+        botUsername: targetBot,
+      });
+      if (res.success) {
+        notify(res.message || 'تم إرسال رسالة الاختبار إلى المعرف الإداري بنجاح ✅');
+      } else {
+        notify(res.message || 'فشل إرسال رسالة الاختبار للمعرف الإداري', 'error');
+      }
+    } finally {
+      setIsTestingAdmin(false);
+    }
+  };
 
   const handleManualSendProgramStart = async () => {
     setIsSendingTelegram('start');
@@ -875,7 +919,7 @@ export default function LiveAttendanceTelegramPanel({
                 رسائل وإشعارات تيليغرام (تيليغرام_الطلاب)
               </div>
               <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                متصل تلقائياً مع نظام spoke-2 بدون أي تعديل خارجي
+                إرسال مباشر من النظام الحالي باستخدام معرفات الطلاب من تيليغرام_الطلاب
               </div>
             </div>
           </div>
@@ -891,10 +935,18 @@ export default function LiveAttendanceTelegramPanel({
                 title={tgBotConfig.error || ''}
               >
                 {tgBotConfig.hasBotToken
-                  ? `البوت متصل${tgBotConfig.botUsername ? `: @${tgBotConfig.botUsername.replace(/^@/, '')}` : ''} ✓ • المربوطون: ${telegramUsers.length}`
+                  ? `البوت متصل${
+                      draftBotUsername || tgBotConfig.botUsername
+                        ? `: @${(draftBotUsername || tgBotConfig.botUsername || '').replace(/^@/, '')}`
+                        : ''
+                    } • ${
+                      tgBotConfig.tokenSource === 'env'
+                        ? 'توكن الخادم'
+                        : 'متزامن من spoke-2'
+                    } • المربوطون: ${telegramUsers.length}`
                   : tgBotConfig.error
                     ? `⚠️ ${tgBotConfig.error}`
-                    : '⚠️ توكن البوت غير مضبوط في تيليغرام_الإعدادات'}
+                    : '⚠️ توكن البوت غير مضبوط في الخادم أو تيليغرام_الإعدادات'}
               </span>
             )}
             <button
@@ -907,6 +959,73 @@ export default function LiveAttendanceTelegramPanel({
               }`}
             >
               {telegram.enabled ? 'مفعّل ✓' : 'معطّل'}
+            </button>
+          </div>
+        </div>
+
+        {/* Local Bot Username, Admin Chat ID & Quick Test Button */}
+        <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-sky-500/20 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+          <div className="sm:col-span-4">
+            <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+              اسم البوت (Bot Username)
+            </label>
+            <input
+              type="text"
+              dir="ltr"
+              value={draftBotUsername}
+              onChange={(e) => {
+                const val = e.target.value;
+                setDraftBotUsername(val);
+                scheduleDebouncedSave(() => saveTelegramPatch({ botUsername: val.trim() }));
+              }}
+              onBlur={() => {
+                const trimmed = draftBotUsername.trim();
+                if (trimmed !== (telegram.botUsername || '')) {
+                  saveTelegramPatch({ botUsername: trimmed });
+                }
+              }}
+              placeholder="@my_bot"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-sky-400"
+            />
+          </div>
+
+          <div className="sm:col-span-4">
+            <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+              المعرف الإداري (Admin Chat ID)
+            </label>
+            <input
+              type="text"
+              dir="ltr"
+              value={draftAdminChatId}
+              onChange={(e) => {
+                const val = e.target.value;
+                setDraftAdminChatId(val);
+                scheduleDebouncedSave(() => saveTelegramPatch({ adminChatId: val.trim() }));
+              }}
+              onBlur={() => {
+                const trimmed = draftAdminChatId.trim();
+                if (trimmed !== (telegram.adminChatId || '')) {
+                  saveTelegramPatch({ adminChatId: trimmed });
+                }
+              }}
+              placeholder="123456789"
+              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:border-sky-400"
+            />
+          </div>
+
+          <div className="sm:col-span-4">
+            <button
+              type="button"
+              disabled={isTestingAdmin || isSendingTelegram !== null}
+              onClick={handleTestAdminTelegram}
+              className="w-full px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {isTestingAdmin ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span>اختبار إرسال للمعرف الإداري</span>
             </button>
           </div>
         </div>

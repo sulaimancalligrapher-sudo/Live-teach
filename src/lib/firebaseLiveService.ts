@@ -1,6 +1,7 @@
 import { 
   doc, 
   getDoc, 
+  getDocs,
   setDoc, 
   updateDoc, 
   onSnapshot, 
@@ -8,6 +9,7 @@ import {
   runTransaction,
   collection,
   query,
+  limit,
   where
 } from 'firebase/firestore';
 import { db } from './firebase';
@@ -46,6 +48,7 @@ import {
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
+const PRESENCE_COL = collection(db, 'live_sessions', 'main', 'presence');
 const SUBTITLES_DOC_REF = doc(db, 'live_sessions', 'subtitles');
 const ADMIN_ACCESS_DOC_REF = doc(db, 'live_sessions', 'admin_access');
 const VOTING_DOC_REF = doc(db, 'live_sessions', 'voting');
@@ -53,6 +56,91 @@ const VOTING_PARTICIPANTS_COL = collection(db, 'live_sessions', 'voting', 'parti
 const VOTING_VOTES_COL = collection(db, 'live_sessions', 'voting', 'votes');
 const LIVE_EXERCISE_DOC_REF = doc(db, 'live_sessions', 'live_exercise');
 const LIVE_EXERCISE_SUBMISSIONS_COL = collection(db, 'live_sessions', 'live_exercise', 'submissions');
+
+const PRESENCE_ACTIVE_WINDOW_MS = 90_000;
+
+function getPresenceDocId(username: string, sheetNumber?: string): string {
+  const normUser = normalizeArabicText(String(username || '')) || String(username || '').trim().toLowerCase();
+  const cleanSheet = String(sheetNumber || '').trim();
+  const base = cleanSheet ? `${normUser}__${cleanSheet}` : normUser;
+  const encoded = encodeURIComponent(base || 'guest').replace(/%/g, '_');
+  return `stu_${encoded}`.slice(0, 120);
+}
+
+interface PresenceDocRecord {
+  username?: string;
+  sheetNumber?: string;
+  sessionId?: string;
+  joinedAt?: number;
+  lastPing?: number;
+  pinVerified?: boolean;
+  active?: boolean;
+}
+
+function mergePresenceIntoConnectedStudents(
+  rawLegacyStudents: any[],
+  presenceDocs: PresenceDocRecord[],
+  sessionId: string,
+  presenceResetAt: number
+): LiveConnectedStudent[] {
+  const now = Date.now();
+  const byIdentity = new Map<string, LiveConnectedStudent>();
+  const leftKeys = new Set<string>();
+
+  const getKey = (uname: string, sheet?: string) => {
+    const u = normalizeArabicText(uname) || uname.trim().toLowerCase();
+    const s = String(sheet || '').trim();
+    return s ? `${u}::${s}` : u;
+  };
+
+  for (const p of presenceDocs) {
+    const uname = String(p.username || '').trim();
+    if (!uname) continue;
+    const lastActive = Number(p.lastPing || p.joinedAt || 0);
+    const matchesReset = lastActive >= presenceResetAt;
+    const matchesSession = !p.sessionId || !sessionId || p.sessionId === sessionId;
+    const key = getKey(uname, p.sheetNumber);
+    const normU = normalizeArabicText(uname) || uname.toLowerCase();
+
+    if (p.active === false) {
+      leftKeys.add(key);
+      leftKeys.add(normU);
+      continue;
+    }
+
+    if (matchesReset && matchesSession && now - lastActive < PRESENCE_ACTIVE_WINDOW_MS) {
+      byIdentity.set(key, {
+        username: uname,
+        sheetNumber: String(p.sheetNumber || '').trim(),
+        joinedAt: Number(p.joinedAt || lastActive || now),
+        lastPing: lastActive,
+        pinVerified: p.pinVerified !== false,
+      });
+    }
+  }
+
+  for (const s of rawLegacyStudents) {
+    const uname = String(s?.username || '').trim();
+    if (!uname) continue;
+    const lastActive = Number(s?.lastPing || s?.joinedAt || 0);
+    const key = getKey(uname, s?.sheetNumber);
+    const normU = normalizeArabicText(uname) || uname.toLowerCase();
+    if (leftKeys.has(key) || leftKeys.has(normU)) continue;
+    if (lastActive < presenceResetAt || now - lastActive >= PRESENCE_ACTIVE_WINDOW_MS) continue;
+    const existing = byIdentity.get(key);
+    if (!existing || lastActive > existing.lastPing) {
+      byIdentity.set(key, {
+        username: uname,
+        sheetNumber: String(s?.sheetNumber || '').trim(),
+        joinedAt: Number(s?.joinedAt || lastActive || now),
+        lastPing: lastActive,
+        pinVerified: s?.pinVerified !== false,
+      });
+    }
+  }
+
+  return Array.from(byIdentity.values());
+}
 
 export const defaultLiveStreamConfig: LiveStreamConfig = {
   isActive: false,
@@ -90,6 +178,8 @@ export const defaultLiveAttendanceConfig: LiveAttendanceConfig = {
     customLoginTemplate: '',
     customWarningTemplate: '',
     customEndAbsentTemplate: '',
+    botUsername: '',
+    adminChatId: '',
   },
   warningTracker: {
     sessionId: '',
@@ -129,6 +219,8 @@ function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
       customLoginTemplate: String(tg.customLoginTemplate || ''),
       customWarningTemplate: String(tg.customWarningTemplate || ''),
       customEndAbsentTemplate: String(tg.customEndAbsentTemplate || ''),
+      botUsername: String(tg.botUsername || ''),
+      adminChatId: String(tg.adminChatId || ''),
     },
     warningTracker: {
       sessionId: String(wt.sessionId || ''),
@@ -215,106 +307,121 @@ export function getCachedLiveState(): LiveSessionState {
   return cachedState;
 }
 
-// Subscribe to real-time live session updates (replaces SSE)
+function mapFirestoreDocToLiveState(
+  data: any,
+  presenceDocs: PresenceDocRecord[]
+): LiveSessionState {
+  const sessionId = data.sessionId || 'live-main';
+  const presenceResetAt = Number(data.presenceResetAt || 0);
+  const rawStudents = Array.isArray(data.connectedStudents) ? data.connectedStudents : [];
+  const activeStudents = mergePresenceIntoConnectedStudents(
+    rawStudents,
+    presenceDocs,
+    sessionId,
+    presenceResetAt
+  );
+
+  return {
+    sessionId,
+    sessionPin: data.sessionPin || '1234',
+    isProgramActive: Boolean(data.isProgramActive),
+    accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
+    attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
+    showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
+    showPinInRoom: Boolean(data.showPinInRoom),
+    showQrInRoom: Boolean(data.showQrInRoom),
+    showFinishLessonInRoom: Boolean(data.showFinishLessonInRoom),
+    showRevealInRoom: Boolean(data.showRevealInRoom),
+    showResumeInRoom: Boolean(data.showResumeInRoom),
+    showSkipInRoom: Boolean(data.showSkipInRoom),
+    showPlayPauseInRoom: Boolean(data.showPlayPauseInRoom),
+    videoPlaying: Boolean(data.videoPlaying),
+    broadcastVolume: typeof data.broadcastVolume === 'number' ? data.broadcastVolume : 1.0,
+    showOptionCountsInRoom: Boolean(data.showOptionCountsInRoom),
+    showStudentTextAnswersInRoom: Boolean(data.showStudentTextAnswersInRoom),
+    showChatInRoom: Boolean(data.showChatInRoom),
+    showConnectedCountInRoom: Boolean(data.showConnectedCountInRoom),
+    showPdfInRoom: Boolean(data.showPdfInRoom),
+    showPdfToStudents: Boolean(data.showPdfToStudents),
+    pdfUrl: data.pdfUrl || '',
+    pdfTitle: data.pdfTitle || '',
+    pdfPage: typeof data.pdfPage === 'number' ? data.pdfPage : 1,
+    pdfTotalPages: typeof data.pdfTotalPages === 'number' ? data.pdfTotalPages : undefined,
+    pdfLaser: data.pdfLaser || null,
+    pdfFitMode: data.pdfFitMode === 'width' ? 'width' : 'contain',
+    pdfZoom: typeof data.pdfZoom === 'number' ? data.pdfZoom : 1.0,
+    pdfAnnotations: data.pdfAnnotations || {},
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    lessonTitle: data.lessonTitle || '',
+    videoLessonTitle: data.videoLessonTitle || (data.mode === 'video' ? data.lessonTitle : ''),
+    directLessonTitle: data.directLessonTitle || (data.mode === 'direct' ? data.lessonTitle : ''),
+    quizLessonTitle: data.quizLessonTitle || data.quizState?.quizTitle || '',
+    videoUrl: data.videoUrl || '',
+    mode: (data.mode as any) || (data.videoUrl ? 'video' : 'direct'),
+    explanationText: data.explanationText || '',
+    status: data.status || 'idle',
+    currentQuestionIndex: data.currentQuestionIndex !== undefined ? data.currentQuestionIndex : null,
+    currentQuestion: data.currentQuestion || null,
+    questionTriggeredAt: data.questionTriggeredAt || null,
+    timeLimit: data.timeLimit || 30,
+    showResult: data.showResult || 'نعم',
+    connectedStudents: activeStudents,
+    answersForCurrentQuestion: data.answersForCurrentQuestion || {},
+    allSessionAnswers: data.allSessionAnswers || {},
+    videoAnswers: data.videoAnswers || {},
+    directAnswers: data.directAnswers || {},
+    quizState: data.quizState || null,
+    streamState: data.streamState ? {
+      isActive: Boolean(data.streamState.isActive),
+      streamId: data.streamState.streamId || 'room_live_teacher',
+      password: data.streamState.password || '',
+      mode: data.streamState.mode === 'audio' ? 'audio' : 'video',
+      quality: sanitizeStreamQuality(data.streamState.quality),
+      useMeshcast: data.streamState.useMeshcast !== false,
+      enableSubtitles: Boolean(data.streamState.enableSubtitles),
+      liveCaption: data.streamState.liveCaption || '',
+      liveCaptionTh: data.streamState.liveCaptionTh || '',
+      liveCaptionEn: data.streamState.liveCaptionEn || '',
+      liveCaptionUpdatedAt: data.streamState.liveCaptionUpdatedAt || 0,
+      startedAt: data.streamState.startedAt || 0,
+    } : defaultLiveStreamConfig,
+    subtitleState: data.subtitleState ? {
+      showToStudents: Boolean(data.subtitleState.showToStudents),
+      trackingEnabled: Boolean(data.subtitleState.trackingEnabled),
+      filterByPdfPage: data.subtitleState.filterByPdfPage !== false,
+      activeLineId: data.subtitleState.activeLineId || '',
+      activePage: data.subtitleState.activePage || 1,
+      activeLessonTitle: data.subtitleState.activeLessonTitle || '',
+      activeArabic: data.subtitleState.activeArabic || '',
+      activeTh: data.subtitleState.activeTh || '',
+      activeEn: data.subtitleState.activeEn || '',
+      updatedAt: data.subtitleState.updatedAt || 0,
+    } : defaultSubtitleState,
+  };
+}
+
+// Subscribe to real-time live session updates + per-student presence subcollection
 export function subscribeToLiveSession(
   onUpdate: (state: LiveSessionState) => void,
   onError?: (err: any) => void
 ): () => void {
-  // Return unsubscribe function
-  const unsubscribe = onSnapshot(
+  let latestMainData: any = null;
+  let latestPresenceDocs: PresenceDocRecord[] = [];
+
+  const emitMergedState = () => {
+    if (!latestMainData) return;
+    const state = mapFirestoreDocToLiveState(latestMainData, latestPresenceDocs);
+    cachedState = state;
+    onUpdate(state);
+  };
+
+  const unsubMain = onSnapshot(
     LIVE_DOC_REF,
     (snapshot) => {
       if (snapshot.exists()) {
-        const data = snapshot.data() as any;
-        const now = Date.now();
-        const rawStudents = Array.isArray(data.connectedStudents) ? data.connectedStudents : [];
-        // Active heartbeat: lastPing or joinedAt within 60 seconds
-        const activeStudents = rawStudents.filter((s: any) => {
-          const lastActive = s.lastPing || s.joinedAt || 0;
-          return (now - lastActive) < 60000;
-        });
-
-        const state: LiveSessionState = {
-          sessionId: data.sessionId || 'live-main',
-          sessionPin: data.sessionPin || '1234',
-          isProgramActive: Boolean(data.isProgramActive),
-          accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
-          attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
-          showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
-          showPinInRoom: Boolean(data.showPinInRoom),
-          showQrInRoom: Boolean(data.showQrInRoom),
-          showFinishLessonInRoom: Boolean(data.showFinishLessonInRoom),
-          showRevealInRoom: Boolean(data.showRevealInRoom),
-          showResumeInRoom: Boolean(data.showResumeInRoom),
-          showSkipInRoom: Boolean(data.showSkipInRoom),
-          showPlayPauseInRoom: Boolean(data.showPlayPauseInRoom),
-          videoPlaying: Boolean(data.videoPlaying),
-          broadcastVolume: typeof data.broadcastVolume === 'number' ? data.broadcastVolume : 1.0,
-          showOptionCountsInRoom: Boolean(data.showOptionCountsInRoom),
-          showStudentTextAnswersInRoom: Boolean(data.showStudentTextAnswersInRoom),
-          showChatInRoom: Boolean(data.showChatInRoom),
-          showConnectedCountInRoom: Boolean(data.showConnectedCountInRoom),
-          showPdfInRoom: Boolean(data.showPdfInRoom),
-          showPdfToStudents: Boolean(data.showPdfToStudents),
-          pdfUrl: data.pdfUrl || '',
-          pdfTitle: data.pdfTitle || '',
-          pdfPage: typeof data.pdfPage === 'number' ? data.pdfPage : 1,
-          pdfTotalPages: typeof data.pdfTotalPages === 'number' ? data.pdfTotalPages : undefined,
-          pdfLaser: data.pdfLaser || null,
-          pdfFitMode: data.pdfFitMode === 'width' ? 'width' : 'contain',
-          pdfZoom: typeof data.pdfZoom === 'number' ? data.pdfZoom : 1.0,
-          pdfAnnotations: data.pdfAnnotations || {},
-          messages: Array.isArray(data.messages) ? data.messages : [],
-          lessonTitle: data.lessonTitle || '',
-          videoLessonTitle: data.videoLessonTitle || (data.mode === 'video' ? data.lessonTitle : ''),
-          directLessonTitle: data.directLessonTitle || (data.mode === 'direct' ? data.lessonTitle : ''),
-          quizLessonTitle: data.quizLessonTitle || data.quizState?.quizTitle || '',
-          videoUrl: data.videoUrl || '',
-          mode: (data.mode as any) || (data.videoUrl ? 'video' : 'direct'),
-          explanationText: data.explanationText || '',
-          status: data.status || 'idle',
-          currentQuestionIndex: data.currentQuestionIndex !== undefined ? data.currentQuestionIndex : null,
-          currentQuestion: data.currentQuestion || null,
-          questionTriggeredAt: data.questionTriggeredAt || null,
-          timeLimit: data.timeLimit || 30,
-          showResult: data.showResult || 'نعم',
-          connectedStudents: activeStudents,
-          answersForCurrentQuestion: data.answersForCurrentQuestion || {},
-          allSessionAnswers: data.allSessionAnswers || {},
-          videoAnswers: data.videoAnswers || {},
-          directAnswers: data.directAnswers || {},
-          quizState: data.quizState || null,
-          streamState: data.streamState ? {
-            isActive: Boolean(data.streamState.isActive),
-            streamId: data.streamState.streamId || 'room_live_teacher',
-            password: data.streamState.password || '',
-            mode: data.streamState.mode === 'audio' ? 'audio' : 'video',
-            quality: sanitizeStreamQuality(data.streamState.quality),
-            useMeshcast: data.streamState.useMeshcast !== false,
-            enableSubtitles: Boolean(data.streamState.enableSubtitles),
-            liveCaption: data.streamState.liveCaption || '',
-            liveCaptionTh: data.streamState.liveCaptionTh || '',
-            liveCaptionEn: data.streamState.liveCaptionEn || '',
-            liveCaptionUpdatedAt: data.streamState.liveCaptionUpdatedAt || 0,
-            startedAt: data.streamState.startedAt || 0,
-          } : defaultLiveStreamConfig,
-          subtitleState: data.subtitleState ? {
-            showToStudents: Boolean(data.subtitleState.showToStudents),
-            trackingEnabled: Boolean(data.subtitleState.trackingEnabled),
-            filterByPdfPage: data.subtitleState.filterByPdfPage !== false,
-            activeLineId: data.subtitleState.activeLineId || '',
-            activePage: data.subtitleState.activePage || 1,
-            activeLessonTitle: data.subtitleState.activeLessonTitle || '',
-            activeArabic: data.subtitleState.activeArabic || '',
-            activeTh: data.subtitleState.activeTh || '',
-            activeEn: data.subtitleState.activeEn || '',
-            updatedAt: data.subtitleState.updatedAt || 0,
-          } : defaultSubtitleState,
-        };
-        cachedState = state;
-        onUpdate(state);
+        latestMainData = snapshot.data();
+        emitMergedState();
       } else {
-        // Doc does not exist yet, initialize it
         setDoc(LIVE_DOC_REF, {
           ...defaultLiveSessionState,
           createdAt: serverTimestamp(),
@@ -330,98 +437,36 @@ export function subscribeToLiveSession(
     }
   );
 
-  return unsubscribe;
+  const unsubPresence = onSnapshot(
+    query(PRESENCE_COL, limit(250)),
+    (snapshot) => {
+      latestPresenceDocs = snapshot.docs.map((d) => d.data() as PresenceDocRecord);
+      emitMergedState();
+    },
+    (err) => {
+      console.warn('Presence listener warning:', err);
+    }
+  );
+
+  return () => {
+    unsubMain();
+    unsubPresence();
+  };
 }
 
 // Fetch current session state once
 export async function getLiveSessionState(): Promise<LiveSessionState | null> {
   try {
-    const snap = await getDoc(LIVE_DOC_REF);
+    const [snap, presenceSnap] = await Promise.all([
+      getDoc(LIVE_DOC_REF),
+      getDocs(query(PRESENCE_COL, limit(250))).catch(() => null),
+    ]);
     if (snap.exists()) {
       const data = snap.data() as any;
-      const now = Date.now();
-      const rawStudents = Array.isArray(data.connectedStudents) ? data.connectedStudents : [];
-      const activeStudents = rawStudents.filter((s: any) => {
-        const lastActive = s.lastPing || s.joinedAt || 0;
-        return (now - lastActive) < 60000;
-      });
-
-      const state: LiveSessionState = {
-        sessionId: data.sessionId || 'live-main',
-        sessionPin: data.sessionPin || '1234',
-        isProgramActive: Boolean(data.isProgramActive),
-        accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
-        attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
-        showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
-        showPinInRoom: Boolean(data.showPinInRoom),
-        showQrInRoom: Boolean(data.showQrInRoom),
-        showFinishLessonInRoom: Boolean(data.showFinishLessonInRoom),
-        showRevealInRoom: Boolean(data.showRevealInRoom),
-        showResumeInRoom: Boolean(data.showResumeInRoom),
-        showSkipInRoom: Boolean(data.showSkipInRoom),
-        showPlayPauseInRoom: Boolean(data.showPlayPauseInRoom),
-        videoPlaying: Boolean(data.videoPlaying),
-        showOptionCountsInRoom: Boolean(data.showOptionCountsInRoom),
-        showStudentTextAnswersInRoom: Boolean(data.showStudentTextAnswersInRoom),
-        showChatInRoom: Boolean(data.showChatInRoom),
-        showConnectedCountInRoom: Boolean(data.showConnectedCountInRoom),
-        showPdfInRoom: Boolean(data.showPdfInRoom),
-        showPdfToStudents: Boolean(data.showPdfToStudents),
-        pdfUrl: data.pdfUrl || '',
-        pdfTitle: data.pdfTitle || '',
-        pdfPage: typeof data.pdfPage === 'number' ? data.pdfPage : 1,
-        pdfTotalPages: typeof data.pdfTotalPages === 'number' ? data.pdfTotalPages : undefined,
-        pdfLaser: data.pdfLaser || null,
-        pdfFitMode: data.pdfFitMode === 'width' ? 'width' : 'contain',
-        pdfZoom: typeof data.pdfZoom === 'number' ? data.pdfZoom : 1.0,
-        pdfAnnotations: data.pdfAnnotations || {},
-        messages: Array.isArray(data.messages) ? data.messages : [],
-        lessonTitle: data.lessonTitle || '',
-        videoLessonTitle: data.videoLessonTitle || (data.mode === 'video' ? data.lessonTitle : ''),
-        directLessonTitle: data.directLessonTitle || (data.mode === 'direct' ? data.lessonTitle : ''),
-        quizLessonTitle: data.quizLessonTitle || data.quizState?.quizTitle || '',
-        videoUrl: data.videoUrl || '',
-        mode: (data.mode as any) || (data.videoUrl ? 'video' : 'direct'),
-        explanationText: data.explanationText || '',
-        status: data.status || 'idle',
-        currentQuestionIndex: data.currentQuestionIndex !== undefined ? data.currentQuestionIndex : null,
-        currentQuestion: data.currentQuestion || null,
-        questionTriggeredAt: data.questionTriggeredAt || null,
-        timeLimit: data.timeLimit || 30,
-        showResult: data.showResult || 'نعم',
-        connectedStudents: activeStudents,
-        answersForCurrentQuestion: data.answersForCurrentQuestion || {},
-        allSessionAnswers: data.allSessionAnswers || {},
-        videoAnswers: data.videoAnswers || {},
-        directAnswers: data.directAnswers || {},
-        quizState: data.quizState || null,
-        streamState: data.streamState ? {
-          isActive: Boolean(data.streamState.isActive),
-          streamId: data.streamState.streamId || 'room_live_teacher',
-          password: data.streamState.password || '',
-          mode: data.streamState.mode === 'audio' ? 'audio' : 'video',
-          quality: sanitizeStreamQuality(data.streamState.quality),
-          useMeshcast: data.streamState.useMeshcast !== false,
-          enableSubtitles: Boolean(data.streamState.enableSubtitles),
-          liveCaption: data.streamState.liveCaption || '',
-          liveCaptionTh: data.streamState.liveCaptionTh || '',
-          liveCaptionEn: data.streamState.liveCaptionEn || '',
-          liveCaptionUpdatedAt: data.streamState.liveCaptionUpdatedAt || 0,
-          startedAt: data.streamState.startedAt || 0,
-        } : defaultLiveStreamConfig,
-        subtitleState: data.subtitleState ? {
-          showToStudents: Boolean(data.subtitleState.showToStudents),
-          trackingEnabled: Boolean(data.subtitleState.trackingEnabled),
-          filterByPdfPage: data.subtitleState.filterByPdfPage !== false,
-          activeLineId: data.subtitleState.activeLineId || '',
-          activePage: data.subtitleState.activePage || 1,
-          activeLessonTitle: data.subtitleState.activeLessonTitle || '',
-          activeArabic: data.subtitleState.activeArabic || '',
-          activeTh: data.subtitleState.activeTh || '',
-          activeEn: data.subtitleState.activeEn || '',
-          updatedAt: data.subtitleState.updatedAt || 0,
-        } : defaultSubtitleState,
-      };
+      const presenceDocs: PresenceDocRecord[] = presenceSnap
+        ? presenceSnap.docs.map((d) => d.data() as PresenceDocRecord)
+        : [];
+      const state = mapFirestoreDocToLiveState(data, presenceDocs);
       cachedState = state;
       return state;
     } else {
@@ -469,6 +514,7 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
 
     await setDoc(LIVE_DOC_REF, {
       ...updatedState,
+      presenceResetAt: Date.now(),
       updatedAt: serverTimestamp(),
     }, { merge: true });
 
@@ -500,6 +546,7 @@ export async function endLiveProgram(): Promise<{ success: boolean; state?: Live
 
     await setDoc(LIVE_DOC_REF, {
       ...updatedState,
+      presenceResetAt: Date.now(),
       updatedAt: serverTimestamp(),
     }, { merge: true });
 
@@ -550,6 +597,7 @@ export async function clearSessionAnswersMemory(): Promise<{ success: boolean; s
 
     await setDoc(LIVE_DOC_REF, {
       ...resetPayload,
+      presenceResetAt: Date.now(),
       updatedAt: serverTimestamp(),
     }, { merge: true });
 
@@ -577,180 +625,117 @@ export async function updateLivePin(customPin?: string): Promise<{ success: bool
   }
 }
 
-// Student joins session (Atomic transaction to prevent concurrent student overwriting)
+// Student joins session via isolated per-student presence document (eliminates transaction contention)
 export async function joinLiveSession(
   username: string, 
   sheetNumber: string, 
   pin?: string
 ): Promise<{ success: boolean; state?: LiveSessionState; pinVerified?: boolean; error?: string }> {
   try {
-    let resultState: LiveSessionState | null = null;
-    let isPinValid = true;
-    let failureError: string | null = null;
+    const snap = await getDoc(LIVE_DOC_REF);
+    if (!snap.exists()) {
+      return { success: false, error: 'تعذر الاتصال بقاعدة بيانات الحصة المباشرة.' };
+    }
 
-    await runTransaction(db, async (transaction) => {
-      const snap = await transaction.get(LIVE_DOC_REF);
-      if (!snap.exists()) {
-        failureError = 'تعذر الاتصال بقاعدة بيانات الحصة المباشرة.';
-        return;
-      }
+    const currentData = snap.data() as any;
+    const isActive = Boolean(currentData.isProgramActive) || 
+      (currentData.status !== 'program_ended' && currentData.status !== 'idle' && Boolean(currentData.lessonTitle));
 
-      const currentData = snap.data() as any;
-      const isActive = Boolean(currentData.isProgramActive) || 
-        (currentData.status !== 'program_ended' && currentData.status !== 'idle' && Boolean(currentData.lessonTitle));
-
-      if (!isActive) {
-        failureError = 'الحصة المباشرة مغلقة حالياً من قِبل المعلم. يرجى الانتظار حتى يبدأ المعلم الحصة.';
-        return;
-      }
-
-      // Verify PIN if set
-      const expectedPin = String(currentData.sessionPin || '').trim();
-      const enteredPin = (pin || '').trim();
-      if (expectedPin && expectedPin.length > 0) {
-        if (!enteredPin || enteredPin !== expectedPin) {
-          isPinValid = false;
-          failureError = 'رمز الدخول غير صحيح! يرجى إدخال الرمز المعروض على شاشة الفصل.';
-          return;
-        }
-      }
-
-      const cleanUser = String(username || '').trim();
-      const cleanSheet = String(sheetNumber || '').trim();
-      const normUser = cleanUser.toLowerCase();
-
-      const existingStudents: LiveConnectedStudent[] = Array.isArray(currentData.connectedStudents) 
-        ? currentData.connectedStudents 
-        : [];
-
-      const oldStudent = existingStudents.find(
-        (s) => String(s.username || '').trim().toLowerCase() === normUser || 
-               (cleanSheet && String(s.sheetNumber || '').trim() === cleanSheet)
-      );
-
-      const effectiveSheetNumber = cleanSheet || (oldStudent ? String(oldStudent.sheetNumber || '').trim() : '');
-
-      const filtered = existingStudents.filter((s) => {
-        const sUser = String(s.username || '').trim().toLowerCase();
-        const sSheet = String(s.sheetNumber || '').trim();
-        if (sUser === normUser) return false;
-        if (effectiveSheetNumber && sSheet && effectiveSheetNumber === sSheet) return false;
-        return true;
-      });
-
-      const newStudent: LiveConnectedStudent = {
-        username: cleanUser,
-        sheetNumber: effectiveSheetNumber,
-        joinedAt: oldStudent ? oldStudent.joinedAt : Date.now(),
-        lastPing: Date.now(),
+    if (!isActive) {
+      return {
+        success: false,
         pinVerified: true,
+        error: 'الحصة المباشرة مغلقة حالياً من قِبل المعلم. يرجى الانتظار حتى يبدأ المعلم الحصة.',
       };
-
-      const updatedStudents = [...filtered, newStudent];
-
-      transaction.update(LIVE_DOC_REF, {
-        connectedStudents: updatedStudents,
-        updatedAt: serverTimestamp(),
-      });
-
-      resultState = {
-        sessionId: currentData.sessionId || 'live-main',
-        sessionPin: currentData.sessionPin || '1234',
-        isProgramActive: Boolean(currentData.isProgramActive),
-        showLessonsListInRoom: Boolean(currentData.showLessonsListInRoom),
-        showPinInRoom: Boolean(currentData.showPinInRoom),
-        showQrInRoom: Boolean(currentData.showQrInRoom),
-        showFinishLessonInRoom: Boolean(currentData.showFinishLessonInRoom),
-        showRevealInRoom: Boolean(currentData.showRevealInRoom),
-        showResumeInRoom: Boolean(currentData.showResumeInRoom),
-        showSkipInRoom: Boolean(currentData.showSkipInRoom),
-        showPlayPauseInRoom: Boolean(currentData.showPlayPauseInRoom),
-        videoPlaying: Boolean(currentData.videoPlaying),
-        showOptionCountsInRoom: Boolean(currentData.showOptionCountsInRoom),
-        showStudentTextAnswersInRoom: Boolean(currentData.showStudentTextAnswersInRoom),
-        showChatInRoom: Boolean(currentData.showChatInRoom),
-        showConnectedCountInRoom: Boolean(currentData.showConnectedCountInRoom),
-        showPdfInRoom: Boolean(currentData.showPdfInRoom),
-        pdfUrl: currentData.pdfUrl || '',
-        pdfTitle: currentData.pdfTitle || '',
-        pdfPage: typeof currentData.pdfPage === 'number' ? currentData.pdfPage : 1,
-        pdfTotalPages: typeof currentData.pdfTotalPages === 'number' ? currentData.pdfTotalPages : undefined,
-        pdfLaser: currentData.pdfLaser || null,
-        pdfFitMode: currentData.pdfFitMode === 'width' ? 'width' : 'contain',
-        pdfZoom: typeof currentData.pdfZoom === 'number' ? currentData.pdfZoom : 1.0,
-        pdfAnnotations: currentData.pdfAnnotations || {},
-        messages: Array.isArray(currentData.messages) ? currentData.messages : [],
-        lessonTitle: currentData.lessonTitle || '',
-        videoUrl: currentData.videoUrl || '',
-        status: currentData.status || 'idle',
-        currentQuestionIndex: currentData.currentQuestionIndex !== undefined ? currentData.currentQuestionIndex : null,
-        currentQuestion: currentData.currentQuestion || null,
-        questionTriggeredAt: currentData.questionTriggeredAt || null,
-        timeLimit: currentData.timeLimit || 30,
-        showResult: currentData.showResult || 'نعم',
-        connectedStudents: updatedStudents,
-        answersForCurrentQuestion: currentData.answersForCurrentQuestion || {},
-        allSessionAnswers: currentData.allSessionAnswers || {},
-        quizState: currentData.quizState || null,
-      };
-    });
-
-    if (failureError) {
-      return { success: false, pinVerified: isPinValid, error: failureError };
     }
 
-    if (resultState) {
-      cachedState = resultState;
-      return { success: true, state: resultState, pinVerified: true };
+    const expectedPin = String(currentData.sessionPin || '').trim();
+    const enteredPin = (pin || '').trim();
+    if (expectedPin && expectedPin.length > 0 && enteredPin !== expectedPin) {
+      return {
+        success: false,
+        pinVerified: false,
+        error: 'رمز الدخول غير صحيح! يرجى إدخال الرمز المعروض على شاشة الفصل.',
+      };
     }
 
-    return { success: false, error: 'حدث خطأ أثناء الانضمام' };
+    const cleanUser = String(username || '').trim();
+    const cleanSheet = String(sheetNumber || '').trim();
+    const activeSessionId = currentData.sessionId || 'live-main';
+    const docId = getPresenceDocId(cleanUser, cleanSheet);
+    const now = Date.now();
+
+    await setDoc(
+      doc(PRESENCE_COL, docId),
+      {
+        username: cleanUser,
+        sheetNumber: cleanSheet,
+        sessionId: activeSessionId,
+        joinedAt: now,
+        lastPing: now,
+        pinVerified: true,
+        active: true,
+      },
+      { merge: true }
+    );
+
+    const existingState = mapFirestoreDocToLiveState(currentData, [
+      {
+        username: cleanUser,
+        sheetNumber: cleanSheet,
+        sessionId: activeSessionId,
+        joinedAt: now,
+        lastPing: now,
+        pinVerified: true,
+        active: true,
+      },
+    ]);
+    cachedState = existingState;
+    return { success: true, state: existingState, pinVerified: true };
   } catch (error: any) {
     console.error('Failed to join live session:', error);
     return { success: false, error: error?.message || 'حدث خطأ أثناء الانضمام' };
   }
 }
 
-// Student heartbeat ping (atomic transaction to never overwrite peers)
+// Student heartbeat ping on isolated per-student presence doc (zero contention, zero 400 errors)
 export async function pingLiveSession(username: string, sheetNumber?: string): Promise<void> {
   try {
-    const cleanUser = String(username || '').trim().toLowerCase();
+    const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
-
-    await runTransaction(db, async (transaction) => {
-      const snap = await transaction.get(LIVE_DOC_REF);
-      if (!snap.exists()) return;
-      const data = snap.data() as any;
-      const students: LiveConnectedStudent[] = Array.isArray(data.connectedStudents) 
-        ? [...data.connectedStudents] 
-        : [];
-
-      const idx = students.findIndex((s) => String(s.username || '').trim().toLowerCase() === cleanUser);
-      if (idx !== -1) {
-        students[idx] = { 
-          ...students[idx], 
-          lastPing: Date.now(),
-          sheetNumber: sheetNumber ? String(sheetNumber).trim() : students[idx].sheetNumber 
-        };
-        transaction.update(LIVE_DOC_REF, { connectedStudents: students });
-      }
-    });
+    const cleanSheet = String(sheetNumber || '').trim();
+    const docId = getPresenceDocId(cleanUser, cleanSheet);
+    await setDoc(
+      doc(PRESENCE_COL, docId),
+      {
+        username: cleanUser,
+        sheetNumber: cleanSheet,
+        sessionId: cachedState.sessionId || 'live-main',
+        lastPing: Date.now(),
+        pinVerified: true,
+        active: true,
+      },
+      { merge: true }
+    );
   } catch {}
 }
 
-// Student leaves
+// Student leaves cleanly on isolated presence doc
 export async function leaveLiveSession(username: string, sheetNumber?: string): Promise<void> {
   try {
-    const state = await getLiveSessionState();
-    if (!state) return;
-    const cleanUser = String(username || '').trim().toLowerCase();
-    const updatedStudents = (state.connectedStudents || []).filter(
-      (s) => String(s.username || '').trim().toLowerCase() !== cleanUser
+    const cleanUser = String(username || '').trim();
+    if (!cleanUser) return;
+    const docId = getPresenceDocId(cleanUser, sheetNumber);
+    await setDoc(
+      doc(PRESENCE_COL, docId),
+      {
+        username: cleanUser,
+        sheetNumber: String(sheetNumber || '').trim(),
+        active: false,
+        lastPing: 0,
+      },
+      { merge: true }
     );
-    await updateDoc(LIVE_DOC_REF, {
-      connectedStudents: updatedStudents,
-      updatedAt: serverTimestamp(),
-    });
   } catch {}
 }
 
@@ -759,6 +744,7 @@ export async function clearConnectedStudents(): Promise<{ success: boolean }> {
   try {
     await updateDoc(LIVE_DOC_REF, {
       connectedStudents: [],
+      presenceResetAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
     cachedState = { ...cachedState, connectedStudents: [] };

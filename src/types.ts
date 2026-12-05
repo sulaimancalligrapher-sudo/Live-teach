@@ -324,6 +324,8 @@ export interface LiveAttendanceTelegramSettings {
   customLoginTemplate?: string;
   customWarningTemplate?: string;
   customEndAbsentTemplate?: string;
+  botUsername?: string;
+  adminChatId?: string;
 }
 
 export interface LiveAttendanceConfig {

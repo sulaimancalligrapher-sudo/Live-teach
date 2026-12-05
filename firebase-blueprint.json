@@ -20,7 +20,20 @@
         "subtitleState": { "type": "object", "nullable": true },
         "accessMode": { "type": "string", "nullable": true },
         "attendanceConfig": { "type": "object", "nullable": true },
+        "presenceResetAt": { "type": "number", "nullable": true },
         "updatedAt": { "type": "number" }
+      }
+    },
+    "LivePresence": {
+      "collection": "live_sessions/main/presence",
+      "fields": {
+        "username": { "type": "string" },
+        "sheetNumber": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "joinedAt": { "type": "number" },
+        "lastPing": { "type": "number" },
+        "pinVerified": { "type": "boolean" },
+        "active": { "type": "boolean" }
       }
     },
     "LiveSubtitlesCatalog": {

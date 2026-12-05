@@ -346,6 +346,11 @@ export default function LiveAttendanceTelegramPanel({
 
       if (!alreadyIncluded) {
         const displayName = u.studentName || u.telegramUsername || u.chatId || `Telegram #${idx + 1}`;
+        const matchedReg = registrants.find(
+          (r) =>
+            (sid && r.id === sid) ||
+            (sname && normalizeArabicText(r.name) === sname)
+        );
         if (sid) seenIds.add(sid);
         if (sname) seenNames.add(sname);
         if (cid) seenChatIds.add(cid);
@@ -357,11 +362,12 @@ export default function LiveAttendanceTelegramPanel({
           telegramUsername: u.telegramUsername,
           telegramLinked: Boolean(cid),
           notificationsEnabled: u.notificationsEnabled !== false,
+          preferredLang: matchedReg?.preferredLang || 'ar',
         });
       }
     }
     return list;
-  }, [expectedRoster, telegramUsers]);
+  }, [expectedRoster, telegramUsers, registrants]);
 
   const saveConfigPatch = async (
     patch: Partial<LiveAttendanceConfig>,
@@ -1067,6 +1073,11 @@ export default function LiveAttendanceTelegramPanel({
                   >
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-slate-800 dark:text-slate-100">{s.name}</span>
+                      {s.preferredLang && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold">
+                          {s.preferredLang === 'th' ? '🇹🇭 TH' : s.preferredLang === 'en' ? '🇬🇧 EN' : '🇸🇦 AR'}
+                        </span>
+                      )}
                       {s.telegramLinked && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 font-bold">
                           تيليغرام ✈️
@@ -1286,7 +1297,7 @@ export default function LiveAttendanceTelegramPanel({
                 لغة إرسال رسائل تيليغرام
               </div>
               <div className="text-[10px] text-slate-500">
-                اختر لغة الرسالة أو إرسالها تلقائياً حسب لغة دخول الطالب في الحصة
+                اختر لغة الرسالة أو إرسالها تلقائياً حسب لغة الطالب في ورقة ID registrants
               </div>
             </div>
           </div>
@@ -1695,6 +1706,11 @@ export default function LiveAttendanceTelegramPanel({
                       >
                         <span className="truncate font-bold text-[11px]">{stu.name}</span>
                         <span className="flex items-center gap-1 shrink-0 text-[10px]">
+                          {stu.preferredLang && (
+                            <span className="text-[9px] px-1 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold">
+                              {stu.preferredLang === 'th' ? 'TH' : stu.preferredLang === 'en' ? 'EN' : 'AR'}
+                            </span>
+                          )}
                           {stu.telegramLinked ? (
                             <span className="text-sky-500">✈️</span>
                           ) : (

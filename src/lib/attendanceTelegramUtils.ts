@@ -252,6 +252,15 @@ export function matchRegistrantToSelection(
   return classOk;
 }
 
+function normalizeTelegramPrefLang(val: any): TelegramMessageLang {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'th' || s.startsWith('th') || s.includes('thai') || s.includes('تايل')) return 'th';
+  if (s === 'en' || s.startsWith('en') || s.includes('eng') || s.includes('إنج') || s.includes('انج')) {
+    return 'en';
+  }
+  return 'ar';
+}
+
 export function resolveExpectedAttendanceRoster(params: {
   rosterSource: 'spoke_registrants' | 'settings';
   registrants: SpokeRegistrant[];
@@ -331,6 +340,7 @@ export function resolveExpectedAttendanceRoster(params: {
         telegramUsername: tg?.telegramUsername,
         telegramLinked: Boolean(tg?.chatId),
         notificationsEnabled: tg ? tg.notificationsEnabled !== false : false,
+        preferredLang: normalizeTelegramPrefLang(r.preferredLang),
       };
     });
 }

@@ -978,7 +978,7 @@ export default function LiveExerciseManagerPanel({
                 }`}
               >
                 <Eye className="w-3.5 h-3.5" />
-                <span>إظهار الدرجة للطالب: {activeEx.showResultsToStudents ? 'نعم' : 'لا'}</span>
+                <span>إظهار الكلمة والدرجة للطالب: {activeEx.showResultsToStudents ? 'نعم' : 'لا'}</span>
               </button>
 
               {exerciseMode === 'matching' && (

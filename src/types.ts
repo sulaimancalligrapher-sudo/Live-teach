@@ -954,6 +954,7 @@ export interface SpokeRegistrant {
   status: string;
   programId: string;
   classroomId: string;
+  preferredLang?: 'ar' | 'th' | 'en';
 }
 
 export interface SpokeMatchingPair {

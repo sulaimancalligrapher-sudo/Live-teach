@@ -3634,7 +3634,11 @@ export async function fetchSpokeRegistrantsApi(webhookUrl?: string): Promise<{
   error?: string;
 }> {
   try {
-    const json = await fetchSpokeGetJson(webhookUrl || '', 'get_registrants');
+    // spoke-2's POST get_registrants handler returns Column P (preferredLang), while GET omits it.
+    let json = await fetchSpokePostJson(webhookUrl || '', { action: 'get_registrants' }).catch(() => null);
+    if (!json || !json.success || !Array.isArray(json.registrants)) {
+      json = await fetchSpokeGetJson(webhookUrl || '', 'get_registrants');
+    }
     if (json && json.success && Array.isArray(json.registrants)) {
       const registrants = json.registrants
         .filter((r: any) => r && (r.id || r.name))
@@ -3644,6 +3648,9 @@ export async function fetchSpokeRegistrantsApi(webhookUrl?: string): Promise<{
           status: String(r.status || '').trim(),
           programId: String(r.programId || '').trim(),
           classroomId: String(r.classroomId || '').trim(),
+          preferredLang: normalizeLanguage(
+            r.preferredLang ?? r.lang ?? r.language ?? r.preferredLanguage
+          ),
         }));
       return { success: true, registrants };
     }

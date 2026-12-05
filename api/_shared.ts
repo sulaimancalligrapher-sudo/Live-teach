@@ -276,7 +276,9 @@ export function cleanJsonText(raw: string): string {
 
 export function getGeminiClient(): GoogleGenAI | null {
   const env = (globalThis as any).process?.env || {};
-  const apiKey = env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY;
+  const apiKey = String(
+    env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY || ''
+  ).trim();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -393,8 +395,14 @@ export async function evaluatePronunciationWithGemini(params: {
   const makhrajTip = String(params.makhrajTip || '').trim();
   const difficultyLevel = String(params.difficultyLevel || 'medium').trim();
   const spokenText = String(params.spokenText || '').trim();
-  const audioBase64 = String(params.audioBase64 || '').trim();
-  const rawMime = String(params.audioMimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  let audioBase64 = String(params.audioBase64 || '').trim();
+  const base64CommaIdx = audioBase64.indexOf(',');
+  if (base64CommaIdx !== -1) {
+    audioBase64 = audioBase64.slice(base64CommaIdx + 1).trim();
+  }
+  let rawMime = String(params.audioMimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+  if (rawMime === 'audio/x-m4a' || rawMime === 'audio/m4a') rawMime = 'audio/mp4';
+  if (!rawMime || rawMime === 'audio/*') rawMime = 'audio/webm';
 
   const ai = getGeminiClient();
   if (!ai) {

@@ -914,7 +914,13 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       } catch {}
 
       const webhook = attCfg?.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
-      const tgRes = await fetchSpokeTelegramUsersApi(webhook);
+      const useSpokeRoster = (attCfg?.rosterSource || 'spoke_registrants') === 'spoke_registrants';
+      const [tgRes, regRes] = await Promise.all([
+        fetchSpokeTelegramUsersApi(webhook),
+        useSpokeRoster
+          ? fetchSpokeRegistrantsApi(webhook)
+          : Promise.resolve({ success: false, registrants: [] }),
+      ]);
       if (!tgRes.success || tgRes.users.length === 0) return;
 
       const normName = normalizeArabicText(cleanUser);
@@ -925,8 +931,18 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       );
       if (!matchedTg || !matchedTg.chatId || matchedTg.notificationsEnabled === false) return;
 
+      const matchedReg = (regRes.registrants || []).find(
+        (r) =>
+          (cleanSheet && r.id === cleanSheet) ||
+          (normName && normalizeArabicText(r.name) === normName)
+      );
+      const uiLang = (language === 'th' || language === 'en' ? language : 'ar') as 'ar' | 'th' | 'en';
+      const regPrefLang = matchedReg?.preferredLang;
+      const effectiveStudentLang =
+        regPrefLang && regPrefLang !== 'ar' ? regPrefLang : uiLang;
+
       const msg = formatTelegramTemplate(
-        resolveLocalizedTemplateString('login', tg, language as 'ar' | 'th' | 'en'),
+        resolveLocalizedTemplateString('login', tg, effectiveStudentLang),
         {
           name: cleanUser,
           program: attCfg?.programName || 'البرنامج المباشر',

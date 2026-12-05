@@ -232,6 +232,7 @@ export interface LiveConnectedStudent {
   joinedAt: number;
   lastPing: number;
   pinVerified?: boolean;
+  preferredLang?: 'ar' | 'th' | 'en';
 }
 
 export interface LiveStudentAnswerSubmission {
@@ -312,6 +313,30 @@ export interface LiveSubtitleState {
   updatedAt?: number;
 }
 
+export type TelegramMessageLang = 'ar' | 'th' | 'en';
+export type TelegramSendLanguageMode =
+  | 'ar'
+  | 'th'
+  | 'en'
+  | 'ar_th'
+  | 'ar_en'
+  | 'all'
+  | 'student_pref';
+
+export interface TelegramLocalizedText {
+  ar?: string;
+  th?: string;
+  en?: string;
+}
+
+export interface TelegramCustomPresetMessage {
+  id: string;
+  title: string;
+  ar: string;
+  th?: string;
+  en?: string;
+}
+
 export interface LiveAttendanceTelegramSettings {
   enabled: boolean;
   sendOnProgramStart: boolean;
@@ -319,11 +344,22 @@ export interface LiveAttendanceTelegramSettings {
   absenceWarningEnabled: boolean;
   absenceIntervalMinutes: number;
   absenceMaxWarnings: number;
+  sendThankYouOnEnd?: boolean;
   sendAbsentSummaryOnEnd: boolean;
+  sendLanguageMode?: TelegramSendLanguageMode;
   customStartTemplate?: string;
   customLoginTemplate?: string;
   customWarningTemplate?: string;
+  customThankYouTemplate?: string;
   customEndAbsentTemplate?: string;
+  localizedTemplates?: {
+    start?: TelegramLocalizedText;
+    login?: TelegramLocalizedText;
+    warning?: TelegramLocalizedText;
+    thankYou?: TelegramLocalizedText;
+    endAbsent?: TelegramLocalizedText;
+  };
+  customPresets?: TelegramCustomPresetMessage[];
   botUsername?: string;
   adminChatId?: string;
 }
@@ -342,6 +378,11 @@ export interface LiveAttendanceConfig {
     wavesSent: number;
     lastWaveAt: number;
     perStudentCounts: Record<string, number>;
+  };
+  telegramDispatchLock?: {
+    sessionId: string;
+    lastWarningWaveClaimed?: number;
+    endDispatchedSessionId?: string;
   };
 }
 

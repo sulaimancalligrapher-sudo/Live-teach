@@ -120,6 +120,10 @@ import LiveChatModal from './LiveChatModal';
 import { NativePdfViewer } from './NativePdfViewer';
 import QuizManagerPanel from './QuizManagerPanel';
 import { showAppConfirm } from './AppDialog';
+import {
+  dispatchProgramEndTelegramNotifications,
+  dispatchProgramStartTelegramNotifications,
+} from '../lib/attendanceTelegramUtils';
 
 interface LiveDirectManagerProps {
   onOpenDisplayScreen?: () => void;
@@ -919,6 +923,13 @@ export default function LiveDirectManager({
           });
         }
         showNotice(`تم بدء الحصة المباشرة بنجاح! رمز الحضور للطلاب هو (${res.pin}) `, 'success');
+        if (res.state) {
+          void dispatchProgramStartTelegramNotifications({
+            stateSnapshot: res.state,
+            pinOverride: res.pin,
+            onNotice: (txt, tp) => showNotice(txt, tp || 'info'),
+          }).catch(() => {});
+        }
       }
     } catch (e: any) {
       console.error('Failed to start live session:', e);
@@ -1213,62 +1224,72 @@ export default function LiveDirectManager({
     setShowEndConfirmModal(false);
     setIsTogglingProgram(true);
     try {
-      // Finalize student answers before saving: unattempted questions are marked 'خطأ' only now
+      // Snapshot answers and present roster BEFORE clearing live session
       const recordsToSave = buildDirectAnswerRecords(true);
-      let savedCount = 0;
+      const snapshotBeforeEnd = sessionState ? { ...sessionState } : null;
+      const connectedBeforeEnd = [...(snapshotBeforeEnd?.connectedStudents || [])];
+      const videoAnswersSnapshot = snapshotBeforeEnd?.videoAnswers || null;
 
-      // Auto-save student answers to Google Sheets Answers-Live
-      if (recordsToSave.length > 0) {
-        try {
-          const res = await recordLiveAnswersBatchDirect(recordsToSave);
-          if (res && res.success) {
-            savedCount = res.count ?? recordsToSave.length;
-            showNotice(`تم توثيق إجابات ${savedCount} طالب في ورقة Answers-Live بنجاح `, 'success');
-          } else {
-            showNotice(`تنبيه: تعذر الحفظ في Google Sheets: ${res?.message || 'تحقق من الرابط في الإعدادات'}`, 'error');
-          }
-        } catch (saveErr: any) {
-          console.error('Auto-save answers on end session error:', saveErr);
-          showNotice(`فشل إرسال الإجابات إلى الشيت: ${saveErr?.message || ''}`, 'error');
-        }
+      // 1. End program and close session IMMEDIATELY so UI never freezes waiting on Sheets/Telegram
+      await endLiveProgram();
+      await finishLiveSession().catch(() => {});
+      showNotice('تم إنهاء الحصة المباشرة وإغلاق القاعة وتحديث الشاشة بنجاح ', 'success');
+
+      // 2. Dispatch automated Telegram thank-you & absent summary in background
+      if (snapshotBeforeEnd) {
+        void dispatchProgramEndTelegramNotifications({
+          stateSnapshot: snapshotBeforeEnd,
+          connectedStudentsSnapshot: connectedBeforeEnd,
+          onNotice: (txt, tp) => showNotice(txt, tp || 'info'),
+        }).catch(() => {});
       }
 
-      // Dual-channel auto-save: If video answers were recorded earlier, save them to Answers-T so nothing is lost!
-      if (sessionState?.videoAnswers && Object.keys(sessionState.videoAnswers).length > 0) {
-        try {
-          const videoRecordsToSave: any[] = [];
-          const nowTimestamp = new Date().toLocaleString('ar-SA');
-          Object.entries(sessionState.videoAnswers).forEach(([vLessonTitle, studentsMap]) => {
-            if (!studentsMap || Object.keys(studentsMap).length === 0) return;
-            Object.entries(studentsMap).forEach(([studentKey, ansMap]) => {
-              const u = studentKey.includes('_') ? studentKey.split('_')[0] : studentKey;
-              const num = studentKey.includes('_') ? studentKey.split('_').slice(1).join('_') : '';
-              videoRecordsToSave.push({
-                timestamp: nowTimestamp,
-                sheetNumber: num,
-                username: u,
-                lessonTitle: vLessonTitle,
-                answers: ansMap || {},
+      // 3. Auto-save answers to Google Sheets in background
+      void (async () => {
+        if (recordsToSave.length > 0) {
+          try {
+            const res = await recordLiveAnswersBatchDirect(recordsToSave);
+            if (res && res.success) {
+              const savedCount = res.count ?? recordsToSave.length;
+              showNotice(`تم توثيق إجابات ${savedCount} طالب في ورقة Answers-Live بنجاح `, 'success');
+            } else {
+              showNotice(`تنبيه: تعذر الحفظ في Google Sheets: ${res?.message || 'تحقق من الرابط في الإعدادات'}`, 'error');
+            }
+          } catch (saveErr: any) {
+            console.error('Auto-save answers on end session error:', saveErr);
+            showNotice(`فشل إرسال الإجابات إلى الشيت: ${saveErr?.message || ''}`, 'error');
+          }
+        }
+
+        if (videoAnswersSnapshot && Object.keys(videoAnswersSnapshot).length > 0) {
+          try {
+            const videoRecordsToSave: any[] = [];
+            const nowTimestamp = new Date().toLocaleString('ar-SA');
+            Object.entries(videoAnswersSnapshot).forEach(([vLessonTitle, studentsMap]) => {
+              if (!studentsMap || Object.keys(studentsMap).length === 0) return;
+              Object.entries(studentsMap).forEach(([studentKey, ansMap]) => {
+                const u = studentKey.includes('_') ? studentKey.split('_')[0] : studentKey;
+                const num = studentKey.includes('_') ? studentKey.split('_').slice(1).join('_') : '';
+                videoRecordsToSave.push({
+                  timestamp: nowTimestamp,
+                  sheetNumber: num,
+                  username: u,
+                  lessonTitle: vLessonTitle,
+                  answers: ansMap || {},
+                });
               });
             });
-          });
-          if (videoRecordsToSave.length > 0) {
-            await recordLiveAnswersBatchT(videoRecordsToSave);
-            console.log(`Dual-save: Auto-saved ${videoRecordsToSave.length} video answers to Answers-T`);
+            if (videoRecordsToSave.length > 0) {
+              await recordLiveAnswersBatchT(videoRecordsToSave);
+              console.log(`Dual-save: Auto-saved ${videoRecordsToSave.length} video answers to Answers-T`);
+            }
+          } catch (vErr) {
+            console.warn('Dual-save video answers error:', vErr);
           }
-        } catch (vErr) {
-          console.warn('Dual-save video answers error:', vErr);
         }
-      }
 
-      await endLiveProgram();
-      await finishLiveSession();
-      if (savedCount > 0) {
-        showNotice(`تم حفظ إجابات ${savedCount} طالب وإنهاء الحصة المباشرة وتحديث الشاشة بنجاح `, 'success');
-      } else {
-        showNotice('تم إنهاء الحصة المباشرة وإغلاق القاعة وتحديث الشاشة بنجاح ', 'success');
-      }
-      await loadAnswers().catch(() => {});
+        await loadAnswers().catch(() => {});
+      })();
     } catch (e: any) {
       console.error('Failed to end live program:', e);
       showNotice('حدث خطأ أثناء إنهاء الحصة: ' + (e?.message || 'خطأ في الاتصال'), 'error');

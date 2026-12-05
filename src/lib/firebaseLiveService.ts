@@ -27,6 +27,7 @@ import {
   LiveStreamConfig,
   LiveStreamQuality,
   LiveAttendanceConfig,
+  LiveAttendanceTelegramSettings,
   ScriptSubtitleLine,
   LiveSubtitleState,
   AdminSheetUser,
@@ -75,6 +76,11 @@ interface PresenceDocRecord {
   lastPing?: number;
   pinVerified?: boolean;
   active?: boolean;
+  preferredLang?: 'ar' | 'th' | 'en';
+}
+
+function normalizePreferredLang(raw: any): 'ar' | 'th' | 'en' {
+  return raw === 'th' || raw === 'en' ? raw : 'ar';
 }
 
 function mergePresenceIntoConnectedStudents(
@@ -115,6 +121,7 @@ function mergePresenceIntoConnectedStudents(
         joinedAt: Number(p.joinedAt || lastActive || now),
         lastPing: lastActive,
         pinVerified: p.pinVerified !== false,
+        preferredLang: normalizePreferredLang(p.preferredLang),
       });
     }
   }
@@ -135,6 +142,7 @@ function mergePresenceIntoConnectedStudents(
         joinedAt: Number(s?.joinedAt || lastActive || now),
         lastPing: lastActive,
         pinVerified: s?.pinVerified !== false,
+        preferredLang: normalizePreferredLang(s?.preferredLang),
       });
     }
   }
@@ -173,11 +181,16 @@ export const defaultLiveAttendanceConfig: LiveAttendanceConfig = {
     absenceWarningEnabled: false,
     absenceIntervalMinutes: 10,
     absenceMaxWarnings: 2,
+    sendThankYouOnEnd: false,
     sendAbsentSummaryOnEnd: false,
+    sendLanguageMode: 'ar',
     customStartTemplate: '',
     customLoginTemplate: '',
     customWarningTemplate: '',
+    customThankYouTemplate: '',
     customEndAbsentTemplate: '',
+    localizedTemplates: {},
+    customPresets: [],
     botUsername: '',
     adminChatId: '',
   },
@@ -187,15 +200,47 @@ export const defaultLiveAttendanceConfig: LiveAttendanceConfig = {
     lastWaveAt: 0,
     perStudentCounts: {},
   },
+  telegramDispatchLock: {
+    sessionId: '',
+    lastWarningWaveClaimed: 0,
+    endDispatchedSessionId: '',
+  },
 };
 
 function sanitizeStreamQuality(q: any): LiveStreamQuality {
   return q === 'low' || q === 'high' ? q : 'medium';
 }
 
+function sanitizeSendLangMode(mode: any): NonNullable<LiveAttendanceConfig['telegram']['sendLanguageMode']> {
+  if (
+    mode === 'ar' ||
+    mode === 'th' ||
+    mode === 'en' ||
+    mode === 'ar_th' ||
+    mode === 'ar_en' ||
+    mode === 'all' ||
+    mode === 'student_pref'
+  ) {
+    return mode;
+  }
+  return 'ar';
+}
+
+function sanitizeLocalizedBlock(raw: any): { ar: string; th: string; en: string } {
+  return {
+    ar: String(raw?.ar || ''),
+    th: String(raw?.th || ''),
+    en: String(raw?.en || ''),
+  };
+}
+
 function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
   const tg = raw?.telegram || {};
   const wt = raw?.warningTracker || {};
+  const lock = raw?.telegramDispatchLock || {};
+  const loc = tg.localizedTemplates || {};
+  const rawPresets = Array.isArray(tg.customPresets) ? tg.customPresets : [];
+
   return {
     rosterSource: raw?.rosterSource === 'settings' ? 'settings' : 'spoke_registrants',
     spokeWebhookUrl:
@@ -214,11 +259,30 @@ function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
       absenceWarningEnabled: Boolean(tg.absenceWarningEnabled),
       absenceIntervalMinutes: Math.max(1, Number(tg.absenceIntervalMinutes || 10)),
       absenceMaxWarnings: Math.max(1, Number(tg.absenceMaxWarnings || 2)),
+      sendThankYouOnEnd: Boolean(tg.sendThankYouOnEnd),
       sendAbsentSummaryOnEnd: Boolean(tg.sendAbsentSummaryOnEnd),
+      sendLanguageMode: sanitizeSendLangMode(tg.sendLanguageMode),
       customStartTemplate: String(tg.customStartTemplate || ''),
       customLoginTemplate: String(tg.customLoginTemplate || ''),
       customWarningTemplate: String(tg.customWarningTemplate || ''),
+      customThankYouTemplate: String(tg.customThankYouTemplate || ''),
       customEndAbsentTemplate: String(tg.customEndAbsentTemplate || ''),
+      localizedTemplates: {
+        start: sanitizeLocalizedBlock(loc.start),
+        login: sanitizeLocalizedBlock(loc.login),
+        warning: sanitizeLocalizedBlock(loc.warning),
+        thankYou: sanitizeLocalizedBlock(loc.thankYou),
+        endAbsent: sanitizeLocalizedBlock(loc.endAbsent),
+      },
+      customPresets: rawPresets
+        .filter((p: any) => p && (p.title || p.ar || p.th || p.en))
+        .map((p: any, idx: number) => ({
+          id: String(p.id || `preset_${idx + 1}`),
+          title: String(p.title || `قالب ${idx + 1}`),
+          ar: String(p.ar || ''),
+          th: String(p.th || ''),
+          en: String(p.en || ''),
+        })),
       botUsername: String(tg.botUsername || ''),
       adminChatId: String(tg.adminChatId || ''),
     },
@@ -230,6 +294,11 @@ function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
         wt.perStudentCounts && typeof wt.perStudentCounts === 'object'
           ? wt.perStudentCounts
           : {},
+    },
+    telegramDispatchLock: {
+      sessionId: String(lock.sessionId || ''),
+      lastWarningWaveClaimed: Number(lock.lastWarningWaveClaimed || 0),
+      endDispatchedSessionId: String(lock.endDispatchedSessionId || ''),
     },
   };
 }
@@ -539,8 +608,18 @@ export async function endLiveProgram(): Promise<{ success: boolean; state?: Live
       currentQuestionIndex: null,
       questionTriggeredAt: null,
       streamState: {
-        ...(cachedState.streamState || defaultLiveStreamConfig),
-        isActive: false,
+        isActive: Boolean(false),
+        streamId: cachedState.streamState?.streamId || defaultLiveStreamConfig.streamId,
+        password: cachedState.streamState?.password || '',
+        mode: cachedState.streamState?.mode === 'audio' ? 'audio' : 'video',
+        quality: sanitizeStreamQuality(cachedState.streamState?.quality),
+        useMeshcast: cachedState.streamState?.useMeshcast !== false,
+        enableSubtitles: Boolean(cachedState.streamState?.enableSubtitles),
+        liveCaption: cachedState.streamState?.liveCaption || '',
+        liveCaptionTh: cachedState.streamState?.liveCaptionTh || '',
+        liveCaptionEn: cachedState.streamState?.liveCaptionEn || '',
+        liveCaptionUpdatedAt: Number(cachedState.streamState?.liveCaptionUpdatedAt || 0),
+        startedAt: 0,
       },
     };
 
@@ -550,29 +629,36 @@ export async function endLiveProgram(): Promise<{ success: boolean; state?: Live
       updatedAt: serverTimestamp(),
     }, { merge: true });
 
-    // Also clear any active/closed live exercise so student cards and monitor results start fresh next session
-    try {
-      const existingEx = await getLiveExerciseConfig();
-      const freshRoundId = `ex_idle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      await setDoc(LIVE_EXERCISE_DOC_REF, {
-        ...existingEx,
-        activeExercise: {
-          ...existingEx.activeExercise,
-          roundId: freshRoundId,
-          status: 'idle',
-          subjectName: '',
-          questionText: '',
-          pairs: [],
-          startedAt: null,
-          closedAt: null,
-          exitedAt: null,
-        },
-        updatedAt: Date.now(),
-        serverUpdatedAt: serverTimestamp(),
-      });
-    } catch (exErr) {
-      console.warn('Reset live_exercise on endLiveProgram warning:', exErr);
-    }
+    // Also clear any active/closed live exercise with a safety timeout so slow networks never stall ending
+    const resetExercisePromise = (async () => {
+      try {
+        const existingEx = await getLiveExerciseConfig();
+        const freshRoundId = `ex_idle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        await setDoc(LIVE_EXERCISE_DOC_REF, {
+          ...existingEx,
+          activeExercise: {
+            ...existingEx.activeExercise,
+            roundId: freshRoundId,
+            status: 'idle',
+            subjectName: '',
+            questionText: '',
+            pairs: [],
+            startedAt: null,
+            closedAt: null,
+            exitedAt: null,
+          },
+          updatedAt: Date.now(),
+          serverUpdatedAt: serverTimestamp(),
+        });
+      } catch (exErr) {
+        console.warn('Reset live_exercise on endLiveProgram warning:', exErr);
+      }
+    })();
+
+    await Promise.race([
+      resetExercisePromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
 
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, state: cachedState };
@@ -629,7 +715,8 @@ export async function updateLivePin(customPin?: string): Promise<{ success: bool
 export async function joinLiveSession(
   username: string, 
   sheetNumber: string, 
-  pin?: string
+  pin?: string,
+  preferredLang: 'ar' | 'th' | 'en' = 'ar'
 ): Promise<{ success: boolean; state?: LiveSessionState; pinVerified?: boolean; error?: string }> {
   try {
     const snap = await getDoc(LIVE_DOC_REF);
@@ -664,6 +751,7 @@ export async function joinLiveSession(
     const activeSessionId = currentData.sessionId || 'live-main';
     const docId = getPresenceDocId(cleanUser, cleanSheet);
     const now = Date.now();
+    const langNorm = normalizePreferredLang(preferredLang);
 
     await setDoc(
       doc(PRESENCE_COL, docId),
@@ -675,6 +763,7 @@ export async function joinLiveSession(
         lastPing: now,
         pinVerified: true,
         active: true,
+        preferredLang: langNorm,
       },
       { merge: true }
     );
@@ -688,6 +777,7 @@ export async function joinLiveSession(
         lastPing: now,
         pinVerified: true,
         active: true,
+        preferredLang: langNorm,
       },
     ]);
     cachedState = existingState;
@@ -699,7 +789,11 @@ export async function joinLiveSession(
 }
 
 // Student heartbeat ping on isolated per-student presence doc (zero contention, zero 400 errors)
-export async function pingLiveSession(username: string, sheetNumber?: string): Promise<void> {
+export async function pingLiveSession(
+  username: string,
+  sheetNumber?: string,
+  preferredLang: 'ar' | 'th' | 'en' = 'ar'
+): Promise<void> {
   try {
     const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
@@ -714,6 +808,7 @@ export async function pingLiveSession(username: string, sheetNumber?: string): P
         lastPing: Date.now(),
         pinVerified: true,
         active: true,
+        preferredLang: normalizePreferredLang(preferredLang),
       },
       { merge: true }
     );
@@ -1364,12 +1459,39 @@ export async function updateLiveAttendanceConfig(
     const currentRaw = snap.exists() ? (snap.data() as any)?.attendanceConfig : cachedState.attendanceConfig;
     const current = sanitizeAttendanceConfig(currentRaw);
 
-    const merged: LiveAttendanceConfig = {
+    const partialTg: Partial<LiveAttendanceTelegramSettings> = partial.telegram || {};
+    const mergedLocalized = partialTg.localizedTemplates
+      ? {
+          start: sanitizeLocalizedBlock({
+            ...(current.telegram.localizedTemplates?.start || {}),
+            ...(partialTg.localizedTemplates.start || {}),
+          }),
+          login: sanitizeLocalizedBlock({
+            ...(current.telegram.localizedTemplates?.login || {}),
+            ...(partialTg.localizedTemplates.login || {}),
+          }),
+          warning: sanitizeLocalizedBlock({
+            ...(current.telegram.localizedTemplates?.warning || {}),
+            ...(partialTg.localizedTemplates.warning || {}),
+          }),
+          thankYou: sanitizeLocalizedBlock({
+            ...(current.telegram.localizedTemplates?.thankYou || {}),
+            ...(partialTg.localizedTemplates.thankYou || {}),
+          }),
+          endAbsent: sanitizeLocalizedBlock({
+            ...(current.telegram.localizedTemplates?.endAbsent || {}),
+            ...(partialTg.localizedTemplates.endAbsent || {}),
+          }),
+        }
+      : current.telegram.localizedTemplates;
+
+    const merged: LiveAttendanceConfig = sanitizeAttendanceConfig({
       ...current,
       ...partial,
       telegram: {
         ...current.telegram,
-        ...(partial.telegram || {}),
+        ...partialTg,
+        localizedTemplates: mergedLocalized,
       },
       warningTracker: partial.warningTracker
         ? {
@@ -1381,7 +1503,13 @@ export async function updateLiveAttendanceConfig(
             },
           }
         : current.warningTracker,
-    };
+      telegramDispatchLock: partial.telegramDispatchLock
+        ? {
+            ...(current.telegramDispatchLock || { sessionId: '' }),
+            ...partial.telegramDispatchLock,
+          }
+        : current.telegramDispatchLock,
+    });
 
     const payload: Record<string, any> = {
       attendanceConfig: merged,
@@ -1417,6 +1545,76 @@ export async function updateLiveAttendanceConfig(
   } catch (error: any) {
     console.error('Failed to update attendanceConfig in Firebase:', error);
     return { success: false };
+  }
+}
+
+// Atomic transaction claim so opening ?live=control and ?Admin=controlroom2026 simultaneously never double-sends automated Telegram batches
+export async function claimAutomatedTelegramEvent(params: {
+  sessionId: string;
+  kind: 'warning' | 'end';
+  waveNumber?: number;
+}): Promise<boolean> {
+  const cleanSession = String(params.sessionId || '').trim();
+  if (!cleanSession) return true;
+  try {
+    const claimed = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(LIVE_DOC_REF);
+      if (!snap.exists()) return false;
+      const data = snap.data() as any;
+      const currentAtt = sanitizeAttendanceConfig(data?.attendanceConfig);
+      const lock = currentAtt.telegramDispatchLock || {
+        sessionId: '',
+        lastWarningWaveClaimed: 0,
+        endDispatchedSessionId: '',
+      };
+
+      if (params.kind === 'end') {
+        if (lock.endDispatchedSessionId === cleanSession) {
+          return false;
+        }
+        tx.set(
+          LIVE_DOC_REF,
+          {
+            attendanceConfig: {
+              ...currentAtt,
+              telegramDispatchLock: {
+                ...lock,
+                endDispatchedSessionId: cleanSession,
+              },
+            },
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        return true;
+      }
+
+      const wave = Number(params.waveNumber || 1);
+      const prevClaimedWave = lock.sessionId === cleanSession ? Number(lock.lastWarningWaveClaimed || 0) : 0;
+      if (wave <= prevClaimedWave) {
+        return false;
+      }
+      tx.set(
+        LIVE_DOC_REF,
+        {
+          attendanceConfig: {
+            ...currentAtt,
+            telegramDispatchLock: {
+              ...lock,
+              sessionId: cleanSession,
+              lastWarningWaveClaimed: wave,
+            },
+          },
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return true;
+    });
+    return Boolean(claimed);
+  } catch (err) {
+    console.warn('claimAutomatedTelegramEvent warning:', err);
+    return true;
   }
 }
 

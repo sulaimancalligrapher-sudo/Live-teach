@@ -34,10 +34,6 @@ import {
   fetchAdminUsersFromSheet,
   subscribeToVotingConfig,
   SPOKE2_DEFAULT_WEBHOOK_URL,
-  fetchSettingsStudentsFromSheet,
-  fetchSpokeRegistrantsApi,
-  fetchSpokeScheduleApi,
-  fetchSpokeTelegramUsersApi
 } from './api';
 import { showAppConfirm } from './components/AppDialog';
 import AdminPanel from './components/AdminPanel';
@@ -60,16 +56,15 @@ import GuestVoteView from './components/GuestVoteView';
 import LiveExerciseManagerPanel from './components/LiveExerciseManagerPanel';
 import LiveAttendanceTelegramPanel from './components/LiveAttendanceTelegramPanel';
 import {
+  claimAutomatedTelegramEvent,
   defaultLiveAttendanceConfig,
   subscribeToLiveExerciseConfig,
   updateLiveAttendanceConfig,
 } from './lib/firebaseLiveService';
 import {
-  DEFAULT_TELEGRAM_TEMPLATES,
-  computePresentAndAbsentRoster,
-  dispatchSpokeTelegramToRecipients,
-  getProgramAndClassroomLabels,
-  resolveExpectedAttendanceRoster,
+  dispatchProgramEndTelegramNotifications,
+  dispatchProgramStartTelegramNotifications,
+  triggerAutomatedRosterTelegram,
 } from './lib/attendanceTelegramUtils';
 import { useLanguage } from './translations';
 
@@ -260,98 +255,9 @@ export default function App() {
     }, 6000);
   };
 
-  // Helper to resolve current expected roster and send automated Telegram event (#1 start / #3 warning / #4 end)
-  const triggerAutomatedRosterTelegram = async (params: {
-    eventType: 'start' | 'warning' | 'end';
-    stateSnapshot: LiveSessionState;
-    pinOverride?: string;
-    waveNumber?: number;
-  }) => {
-    const { eventType, stateSnapshot, pinOverride, waveNumber } = params;
-    const attCfg = stateSnapshot.attendanceConfig || defaultLiveAttendanceConfig;
-    const tg = attCfg.telegram;
-    if (!tg?.enabled) return null;
-
-    const webhook = attCfg.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
-    const [schedRes, regRes, tgRes, setRes] = await Promise.all([
-      fetchSpokeScheduleApi(webhook),
-      attCfg.rosterSource === 'spoke_registrants'
-        ? fetchSpokeRegistrantsApi(webhook)
-        : Promise.resolve({ success: true, registrants: [] }),
-      fetchSpokeTelegramUsersApi(webhook),
-      attCfg.rosterSource === 'settings'
-        ? fetchSettingsStudentsFromSheet()
-        : Promise.resolve({ success: true, students: [] }),
-    ]);
-
-    if (!tgRes.success) {
-      return {
-        attempted: 1,
-        succeeded: 0,
-        failed: 1,
-        lastMessage: tgRes.error || 'تعذر قراءة قائمة تيليغرام_الطلاب من spoke-2',
-      };
-    }
-    if (tgRes.users.length === 0) {
-      return {
-        attempted: 0,
-        succeeded: 0,
-        failed: 0,
-        lastMessage: 'لا يوجد طلاب مربوطون في ورقة تيليغرام_الطلاب',
-      };
-    }
-
-    const expected = resolveExpectedAttendanceRoster({
-      rosterSource: attCfg.rosterSource,
-      registrants: regRes.registrants || [],
-      settingsStudents: setRes.students || [],
-      telegramUsers: tgRes.users,
-      schedule: schedRes.schedule,
-      selectedProgramId: attCfg.programId,
-      selectedClassroomId: attCfg.classroomId,
-    });
-
-    const { absentRoster } = computePresentAndAbsentRoster(
-      expected,
-      stateSnapshot.connectedStudents || []
-    );
-
-    const { programLabel, classroomLabel } = getProgramAndClassroomLabels(attCfg, schedRes.schedule);
-    const activePin = pinOverride || stateSnapshot.sessionPin || '';
-    const linkWithPin =
-      typeof window !== 'undefined'
-        ? `${window.location.origin}/?page=live-student${activePin ? `&pin=${encodeURIComponent(activePin)}` : ''}`
-        : '';
-
-    const recipients = eventType === 'start' ? expected : absentRoster;
-    const template =
-      eventType === 'start'
-        ? tg.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start
-        : eventType === 'warning'
-          ? tg.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning
-          : tg.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent;
-
-    if (recipients.length === 0) {
-      return { attempted: 0, succeeded: 0, failed: 0 };
-    }
-
-    return dispatchSpokeTelegramToRecipients({
-      webhookUrl: webhook,
-      recipients,
-      template,
-      vars: {
-        program: programLabel,
-        classroom: classroomLabel,
-        link: linkWithPin,
-        pin: activePin || '---',
-        wave: waveNumber || 1,
-        maxWaves: tg.absenceMaxWarnings || 2,
-      },
-    });
-  };
-
-  // Automatic Absence Warning Timer (#3) while program is running
+  // Automatic Absence Warning Timer (#3) while program is running (only on control/admin screens, protected by atomic lock)
   useEffect(() => {
+    if (pageMode !== 'control' && pageMode !== 'admin') return;
     if (!liveSession?.isProgramActive) return;
     const attCfgInitial = liveSession.attendanceConfig || defaultLiveAttendanceConfig;
     const tgInitial = attCfgInitial.telegram;
@@ -384,6 +290,13 @@ export default function App() {
       telegramWarningBusyRef.current = true;
       try {
         const nextWave = wavesSent + 1;
+        const claimed = await claimAutomatedTelegramEvent({
+          sessionId: activeSessionId,
+          kind: 'warning',
+          waveNumber: nextWave,
+        });
+        if (!claimed) return;
+
         const res = await triggerAutomatedRosterTelegram({
           eventType: 'warning',
           stateSnapshot: snapshot,
@@ -422,6 +335,7 @@ export default function App() {
     const timerId = setInterval(checkAndDispatchWarning, 20_000);
     return () => clearInterval(timerId);
   }, [
+    pageMode,
     liveSession?.isProgramActive,
     liveSession?.sessionId,
     liveSession?.attendanceConfig?.telegram?.enabled,
@@ -553,77 +467,39 @@ export default function App() {
     setIsTogglingProgram(true);
     try {
       if (running) {
-        // Trigger Telegram #4 (Absent summary notice) before clearing live session
-        if (
-          liveSession &&
-          liveSession.attendanceConfig?.telegram?.enabled &&
-          liveSession.attendanceConfig?.telegram?.sendAbsentSummaryOnEnd
-        ) {
-          try {
-            const tgEndRes = await triggerAutomatedRosterTelegram({
-              eventType: 'end',
-              stateSnapshot: liveSession,
-            });
-            if (tgEndRes && tgEndRes.attempted > 0) {
-              if (tgEndRes.succeeded === 0) {
-                showProgramNotice(
-                  `فشل إرسال إشعار الغياب (0 من ${tgEndRes.attempted}): ${tgEndRes.lastMessage || 'تأكد من تفعيل البوت وبدء الطالب محادثة /start'}`,
-                  'error'
-                );
-              } else if (tgEndRes.failed > 0) {
-                showProgramNotice(
-                  `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} من ${tgEndRes.attempted} (فشل ${tgEndRes.failed}: ${tgEndRes.lastMessage || ''})`,
-                  'error'
-                );
-              } else {
-                showProgramNotice(
-                  `تم إنهاء البرنامج وإرسال إشعار الغياب إلى ${tgEndRes.succeeded} طالب في تيليغرام.`
-                );
-              }
-            }
-          } catch (tgErr) {
-            console.warn('Telegram end absence summary error:', tgErr);
-          }
-        }
+        // Snapshot connected roster BEFORE endLiveProgram clears connectedStudents
+        const snapshotBeforeEnd = liveSessionRef.current || liveSession;
+        const connectedBeforeEnd = [...(snapshotBeforeEnd?.connectedStudents || [])];
+
+        // 1. End program in Firestore IMMEDIATELY so all control/admin/student screens close instantly
         await endLiveProgram();
+        showProgramNotice('تم إنهاء البرنامج وإغلاق القاعة بنجاح ✅');
+
+        // 2. Dispatch automated Telegram thank-you + absent notices in background (guarded by multi-device lock)
+        if (snapshotBeforeEnd) {
+          void dispatchProgramEndTelegramNotifications({
+            stateSnapshot: snapshotBeforeEnd,
+            connectedStudentsSnapshot: connectedBeforeEnd,
+            onNotice: showProgramNotice,
+          }).catch(() => {});
+        }
       } else {
         const res = await startLiveProgram();
-        if (
-          res.success &&
-          res.state &&
-          res.state.attendanceConfig?.telegram?.enabled &&
-          res.state.attendanceConfig?.telegram?.sendOnProgramStart
-        ) {
-          triggerAutomatedRosterTelegram({
-            eventType: 'start',
+        if (res.success && res.state) {
+          showProgramNotice(`تم بدء البرنامج المباشر بنجاح (رمز الدخول: ${res.pin || '---'}) ✅`);
+          void dispatchProgramStartTelegramNotifications({
             stateSnapshot: res.state,
             pinOverride: res.pin,
-          })
-            .then((tgStartRes) => {
-              if (!tgStartRes) return;
-              if (tgStartRes.attempted === 0 && tgStartRes.lastMessage) {
-                showProgramNotice(tgStartRes.lastMessage, 'error');
-              } else if (tgStartRes.attempted > 0 && tgStartRes.succeeded === 0) {
-                showProgramNotice(
-                  `فشل إرسال دعوة البث عبر تيليغرام (0 من ${tgStartRes.attempted}): ${tgStartRes.lastMessage || 'تأكد من تفعيل البوت'}`,
-                  'error'
-                );
-              } else if (tgStartRes.attempted > 0 && tgStartRes.failed > 0) {
-                showProgramNotice(
-                  `تم بدء البرنامج وإرسال الدعوة إلى ${tgStartRes.succeeded} من ${tgStartRes.attempted} (فشل ${tgStartRes.failed}: ${tgStartRes.lastMessage || ''})`,
-                  'error'
-                );
-              } else if (tgStartRes.attempted > 0) {
-                showProgramNotice(
-                  `تم بدء البرنامج وإرسال دعوة البث لـ ${tgStartRes.succeeded} طالب عبر تيليغرام ✅`
-                );
-              }
-            })
-            .catch(() => {});
+            onNotice: showProgramNotice,
+          }).catch(() => {});
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Program toggle failed:', err);
+      showProgramNotice(
+        `تعذر ${running ? 'إنهاء' : 'بدء'} البرنامج: ${err?.message || 'خطأ غير متوقع'}`,
+        'error'
+      );
     } finally {
       setIsTogglingProgram(false);
     }

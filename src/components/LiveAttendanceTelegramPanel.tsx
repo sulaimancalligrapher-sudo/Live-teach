@@ -18,6 +18,12 @@ import {
   ChevronDown,
   ChevronUp,
   UserCheck,
+  Globe,
+  Heart,
+  Pencil,
+  Trash2,
+  Plus,
+  Languages,
 } from 'lucide-react';
 import {
   LiveAttendanceConfig,
@@ -26,6 +32,9 @@ import {
   SpokeRegistrant,
   SpokeScheduleData,
   SpokeTelegramUser,
+  TelegramCustomPresetMessage,
+  TelegramMessageLang,
+  TelegramSendLanguageMode,
   normalizeArabicText,
 } from '../types';
 import {
@@ -43,11 +52,14 @@ import {
 } from '../lib/firebaseLiveService';
 import {
   AttendanceRosterEntry,
-  DEFAULT_TELEGRAM_TEMPLATES,
+  DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES,
+  TelegramTemplateKey,
+  buildPresentThankYouRecipients,
   computePresentAndAbsentRoster,
   dispatchSpokeTelegramToRecipients,
   getProgramAndClassroomLabels,
   resolveExpectedAttendanceRoster,
+  translateTelegramTextWithVariables,
 } from '../lib/attendanceTelegramUtils';
 
 interface LiveAttendanceTelegramPanelProps {
@@ -103,12 +115,43 @@ export default function LiveAttendanceTelegramPanel({
   const [draftMaxWarn, setDraftMaxWarn] = useState<string>(
     String(telegram.absenceMaxWarnings || 2)
   );
-  const [draftTemplates, setDraftTemplates] = useState({
-    start: telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start,
-    login: telegram.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
-    warning: telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
-    endAbsent: telegram.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent,
-  });
+  const buildInitialLocalizedDrafts = (): Record<
+    TelegramTemplateKey,
+    { ar: string; th: string; en: string }
+  > => {
+    const loc = telegram.localizedTemplates || {};
+    return {
+      start: {
+        ar: loc.start?.ar || telegram.customStartTemplate || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.start.ar,
+        th: loc.start?.th || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.start.th,
+        en: loc.start?.en || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.start.en,
+      },
+      login: {
+        ar: loc.login?.ar || telegram.customLoginTemplate || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.login.ar,
+        th: loc.login?.th || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.login.th,
+        en: loc.login?.en || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.login.en,
+      },
+      warning: {
+        ar: loc.warning?.ar || telegram.customWarningTemplate || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.warning.ar,
+        th: loc.warning?.th || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.warning.th,
+        en: loc.warning?.en || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.warning.en,
+      },
+      thankYou: {
+        ar: loc.thankYou?.ar || telegram.customThankYouTemplate || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.thankYou.ar,
+        th: loc.thankYou?.th || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.thankYou.th,
+        en: loc.thankYou?.en || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.thankYou.en,
+      },
+      endAbsent: {
+        ar: loc.endAbsent?.ar || telegram.customEndAbsentTemplate || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.endAbsent.ar,
+        th: loc.endAbsent?.th || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.endAbsent.th,
+        en: loc.endAbsent?.en || DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.endAbsent.en,
+      },
+    };
+  };
+
+  const [draftTemplates, setDraftTemplates] = useState(buildInitialLocalizedDrafts);
+  const [templateEditorLang, setTemplateEditorLang] = useState<TelegramMessageLang>('ar');
+  const [isTranslatingTemplates, setIsTranslatingTemplates] = useState(false);
   const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -134,19 +177,16 @@ export default function LiveAttendanceTelegramPanel({
   useEffect(() => {
     setDraftIntervalMin(String(telegram.absenceIntervalMinutes || 10));
     setDraftMaxWarn(String(telegram.absenceMaxWarnings || 2));
-    setDraftTemplates({
-      start: telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start,
-      login: telegram.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
-      warning: telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
-      endAbsent: telegram.customEndAbsentTemplate || DEFAULT_TELEGRAM_TEMPLATES.endAbsent,
-    });
+    setDraftTemplates(buildInitialLocalizedDrafts());
   }, [
     telegram.absenceIntervalMinutes,
     telegram.absenceMaxWarnings,
     telegram.customStartTemplate,
     telegram.customLoginTemplate,
     telegram.customWarningTemplate,
+    telegram.customThankYouTemplate,
     telegram.customEndAbsentTemplate,
+    telegram.localizedTemplates,
   ]);
 
   useEffect(() => {
@@ -164,13 +204,24 @@ export default function LiveAttendanceTelegramPanel({
   const [showTemplatesDrawer, setShowTemplatesDrawer] = useState(false);
   const [showCustomSender, setShowCustomSender] = useState(false);
 
-  // Custom private/group message state
+  // Custom private/group message state (with multilingual + saved presets add/edit)
   const [customGroupFilter, setCustomGroupFilter] = useState<'absent' | 'present' | 'all' | 'custom'>('absent');
   const [customSearchQuery, setCustomSearchQuery] = useState('');
   const [selectedCustomKeys, setSelectedCustomKeys] = useState<string[]>([]);
+  const [customEditorLang, setCustomEditorLang] = useState<TelegramMessageLang>('ar');
   const [customMessage, setCustomMessage] = useState(
     'السلام عليكم {name} 👋\nتذكير من الحصة المباشرة لبرنامج {program}.'
   );
+  const [customMessageTh, setCustomMessageTh] = useState(
+    'อัสสลามุอะลัยกุม {name} 👋\nแจ้งเตือนจากการเรียนสดโปรแกรม {program}'
+  );
+  const [customMessageEn, setCustomMessageEn] = useState(
+    'Assalamu Alaikum {name} 👋\nReminder from the live class for {program}.'
+  );
+  const [isTranslatingCustom, setIsTranslatingCustom] = useState(false);
+  const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
+  const [presetTitleDraft, setPresetTitleDraft] = useState('');
+  const [showPresetForm, setShowPresetForm] = useState(false);
   const [isSendingTelegram, setIsSendingTelegram] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
@@ -258,6 +309,11 @@ export default function LiveAttendanceTelegramPanel({
   const { presentRoster, absentRoster } = useMemo(
     () => computePresentAndAbsentRoster(expectedRoster, connectedStudents),
     [expectedRoster, connectedStudents]
+  );
+
+  const presentThankYouRecipients = useMemo(
+    () => buildPresentThankYouRecipients(expectedRoster, connectedStudents, telegramUsers),
+    [expectedRoster, connectedStudents, telegramUsers]
   );
 
   const telegramLinkedCount = useMemo(
@@ -380,13 +436,86 @@ export default function LiveAttendanceTelegramPanel({
     }
   };
 
+  const buildEffectiveTelegramForSave = (nextTemplates = draftTemplates) => ({
+    ...telegram,
+    customStartTemplate: nextTemplates.start.ar,
+    customLoginTemplate: nextTemplates.login.ar,
+    customWarningTemplate: nextTemplates.warning.ar,
+    customThankYouTemplate: nextTemplates.thankYou.ar,
+    customEndAbsentTemplate: nextTemplates.endAbsent.ar,
+    localizedTemplates: {
+      start: { ...nextTemplates.start },
+      login: { ...nextTemplates.login },
+      warning: { ...nextTemplates.warning },
+      thankYou: { ...nextTemplates.thankYou },
+      endAbsent: { ...nextTemplates.endAbsent },
+    },
+  });
+
+  const handleTemplateFieldChange = (
+    key: TelegramTemplateKey,
+    lang: TelegramMessageLang,
+    val: string
+  ) => {
+    setDraftTemplates((prev) => {
+      const next = {
+        ...prev,
+        [key]: {
+          ...prev[key],
+          [lang]: val,
+        },
+      };
+      scheduleDebouncedSave(
+        () => saveTelegramPatch(buildEffectiveTelegramForSave(next)),
+        900
+      );
+      return next;
+    });
+  };
+
+  const handleAutoTranslateAllTemplates = async () => {
+    setIsTranslatingTemplates(true);
+    try {
+      const keys: TelegramTemplateKey[] = ['start', 'login', 'warning', 'thankYou', 'endAbsent'];
+      const results = await Promise.all(
+        keys.map(async (k) => {
+          const res = await translateTelegramTextWithVariables(draftTemplates[k].ar);
+          return { key: k, res };
+        })
+      );
+      const next = { ...draftTemplates };
+      let translatedCount = 0;
+      for (const item of results) {
+        if (item.res.success) {
+          next[item.key] = {
+            ar: next[item.key].ar,
+            th: item.res.th || next[item.key].th,
+            en: item.res.en || next[item.key].en,
+          };
+          translatedCount += 1;
+        }
+      }
+      setDraftTemplates(next);
+      if (translatedCount > 0) {
+        await saveTelegramPatch(buildEffectiveTelegramForSave(next));
+        notify(`تمت ترجمة وحفظ ${translatedCount} قوالب تلقائياً إلى التايلاندية والإنجليزية ✅`);
+      } else {
+        notify('تعذر الترجمة التلقائية الآن، يمكنك كتابة الترجمة يدوياً وحفظها.', 'error');
+      }
+    } finally {
+      setIsTranslatingTemplates(false);
+    }
+  };
+
   const handleManualSendProgramStart = async () => {
     setIsSendingTelegram('start');
     try {
+      const tgForSend = buildEffectiveTelegramForSave(draftTemplates);
       const res = await dispatchSpokeTelegramToRecipients({
         webhookUrl,
         recipients: expectedRoster,
-        template: telegram.customStartTemplate || DEFAULT_TELEGRAM_TEMPLATES.start,
+        templateKey: 'start',
+        tgSettings: tgForSend,
         vars: {
           program: programLabel,
           classroom: classroomLabel,
@@ -419,10 +548,12 @@ export default function LiveAttendanceTelegramPanel({
     try {
       const currentWaves = attendanceConfig.warningTracker?.wavesSent || 0;
       const nextWave = currentWaves + 1;
+      const tgForSend = buildEffectiveTelegramForSave(draftTemplates);
       const res = await dispatchSpokeTelegramToRecipients({
         webhookUrl,
         recipients: absentRoster,
-        template: draftTemplates.warning || telegram.customWarningTemplate || DEFAULT_TELEGRAM_TEMPLATES.warning,
+        templateKey: 'warning',
+        tgSettings: tgForSend,
         vars: {
           program: programLabel,
           classroom: classroomLabel,
@@ -467,6 +598,47 @@ export default function LiveAttendanceTelegramPanel({
     }
   };
 
+  const handleManualSendThankYou = async () => {
+    setIsSendingTelegram('thankYou');
+    try {
+      const tgForSend = buildEffectiveTelegramForSave(draftTemplates);
+      const res = await dispatchSpokeTelegramToRecipients({
+        webhookUrl,
+        recipients: presentThankYouRecipients,
+        templateKey: 'thankYou',
+        tgSettings: tgForSend,
+        vars: {
+          program: programLabel,
+          classroom: classroomLabel,
+          link: studentJoinUrl,
+          pin: sessionState?.sessionPin || '---',
+        },
+      });
+      if (res.attempted === 0) {
+        notify(
+          presentThankYouRecipients.length === 0
+            ? 'لا يوجد طلاب حاضرون متصلون في القاعة حالياً'
+            : res.lastMessage || 'الحاضرون غير مرتبطين بتيليغرام',
+          'error'
+        );
+      } else if (res.succeeded === 0) {
+        notify(
+          `فشل إرسال رسالة الشكر (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت'}`,
+          'error'
+        );
+      } else if (res.failed > 0) {
+        notify(
+          `تم إرسال الشكر إلى ${res.succeeded} من ${res.attempted} طالب (فشل ${res.failed}: ${res.lastMessage || ''})`,
+          'error'
+        );
+      } else {
+        notify(`تم إرسال رسالة الشكر إلى ${res.succeeded} من ${res.attempted} طالب حاضر 🌟`);
+      }
+    } finally {
+      setIsSendingTelegram(null);
+    }
+  };
+
   // Filtered students for custom private/group picker
   const filteredCustomPool = useMemo(() => {
     const base =
@@ -499,8 +671,78 @@ export default function LiveAttendanceTelegramPanel({
     return filteredCustomPool;
   }, [customGroupFilter, selectedCustomKeys, allTelegramSelectableRoster, filteredCustomPool]);
 
-  const handleSendCustomMessage = async () => {
+  const handleAutoTranslateCustomMessage = async () => {
     if (!customMessage.trim()) {
+      notify('يرجى كتابة النص العربي أولاً ليتم ترجمته', 'error');
+      return;
+    }
+    setIsTranslatingCustom(true);
+    try {
+      const res = await translateTelegramTextWithVariables(customMessage);
+      if (res.success) {
+        if (res.th) setCustomMessageTh(res.th);
+        if (res.en) setCustomMessageEn(res.en);
+        notify('تمت ترجمة الرسالة الخاصة إلى التايلاندية والإنجليزية ✅');
+      } else {
+        notify(res.error || 'تعذر الترجمة التلقائية', 'error');
+      }
+    } finally {
+      setIsTranslatingCustom(false);
+    }
+  };
+
+  const handleSaveCustomPreset = async () => {
+    const title = presetTitleDraft.trim();
+    if (!title) {
+      notify('أدخل عنواناً للرسالة المخصصة', 'error');
+      return;
+    }
+    if (!customMessage.trim() && !customMessageTh.trim() && !customMessageEn.trim()) {
+      notify('يرجى كتابة نص الرسالة قبل الحفظ', 'error');
+      return;
+    }
+    const existing = telegram.customPresets || [];
+    const nextItem: TelegramCustomPresetMessage = {
+      id: editingPresetId || `preset_${Date.now()}`,
+      title,
+      ar: customMessage.trim(),
+      th: customMessageTh.trim(),
+      en: customMessageEn.trim(),
+    };
+    const nextList = editingPresetId
+      ? existing.map((p) => (p.id === editingPresetId ? nextItem : p))
+      : [...existing, nextItem];
+    await saveTelegramPatch({ customPresets: nextList });
+    setEditingPresetId(null);
+    setPresetTitleDraft('');
+    setShowPresetForm(false);
+    notify(editingPresetId ? 'تم تحديث القالب المخصص ✅' : 'تمت إضافة القالب المخصص ✅');
+  };
+
+  const handleDeleteCustomPreset = async (presetId: string) => {
+    const nextList = (telegram.customPresets || []).filter((p) => p.id !== presetId);
+    await saveTelegramPatch({ customPresets: nextList });
+    if (editingPresetId === presetId) {
+      setEditingPresetId(null);
+      setPresetTitleDraft('');
+      setShowPresetForm(false);
+    }
+    notify('تم حذف القالب المخصص');
+  };
+
+  const handleApplyPreset = (preset: TelegramCustomPresetMessage, editAfterLoad = false) => {
+    setCustomMessage(preset.ar || '');
+    setCustomMessageTh(preset.th || '');
+    setCustomMessageEn(preset.en || '');
+    if (editAfterLoad) {
+      setEditingPresetId(preset.id);
+      setPresetTitleDraft(preset.title);
+      setShowPresetForm(true);
+    }
+  };
+
+  const handleSendCustomMessage = async () => {
+    if (!customMessage.trim() && !customMessageTh.trim() && !customMessageEn.trim()) {
       notify('يرجى كتابة نص الرسالة الخاصة أولاً', 'error');
       return;
     }
@@ -513,7 +755,12 @@ export default function LiveAttendanceTelegramPanel({
       const res = await dispatchSpokeTelegramToRecipients({
         webhookUrl,
         recipients: effectiveCustomRecipients,
-        template: customMessage,
+        localizedCustom: {
+          ar: customMessage,
+          th: customMessageTh,
+          en: customMessageEn,
+        },
+        tgSettings: telegram,
         vars: {
           program: programLabel,
           classroom: classroomLabel,
@@ -1030,7 +1277,40 @@ export default function LiveAttendanceTelegramPanel({
           </div>
         </div>
 
-        {/* Four automated trigger switches */}
+        {/* Language Mode Selector for Telegram Messages */}
+        <div className="p-2.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-sky-500/20 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Globe className="w-4 h-4 text-sky-500 shrink-0" />
+            <div>
+              <div className="text-xs font-black text-slate-800 dark:text-slate-100">
+                لغة إرسال رسائل تيليغرام
+              </div>
+              <div className="text-[10px] text-slate-500">
+                اختر لغة الرسالة أو إرسالها تلقائياً حسب لغة دخول الطالب في الحصة
+              </div>
+            </div>
+          </div>
+
+          <select
+            value={telegram.sendLanguageMode || 'ar'}
+            onChange={(e) =>
+              saveTelegramPatch({
+                sendLanguageMode: e.target.value as TelegramSendLanguageMode,
+              })
+            }
+            className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-400"
+          >
+            <option value="ar">العربية فقط</option>
+            <option value="th">التايلاندية فقط (ภาษาไทย)</option>
+            <option value="en">الإنجليزية فقط (English)</option>
+            <option value="ar_th">ثنائي اللغة (عربي + تايلاندي)</option>
+            <option value="ar_en">ثنائي اللغة (عربي + إنجليزي)</option>
+            <option value="all">جميع اللغات (عربي + تايلاندي + إنجليزي)</option>
+            <option value="student_pref">حسب لغة كل طالب تلقائياً</option>
+          </select>
+        </div>
+
+        {/* Five automated trigger switches */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer">
             <div>
@@ -1136,11 +1416,29 @@ export default function LiveAttendanceTelegramPanel({
             </div>
           </div>
 
+          <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-emerald-500/30 cursor-pointer sm:col-span-2">
+            <div>
+              <div className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                <Heart className="w-3.5 h-3.5 text-emerald-500" />
+                <span>4) رسالة شكر تلقائية للحاضرين عند «إنهاء البرنامج»</span>
+              </div>
+              <div className="text-[10px] text-slate-500">
+                تُرسل تلقائياً للطلاب الذين حضروا وسجلوا دخولهم بمجرد إنهاء البرنامج
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={telegram.sendThankYouOnEnd !== false}
+              onChange={(e) => saveTelegramPatch({ sendThankYouOnEnd: e.target.checked })}
+              className="w-4 h-4 accent-emerald-600"
+            />
+          </label>
+
           <label className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer sm:col-span-2">
             <div>
               <div className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
-                <span>4) رسالة احتساب الغياب عند «إنهاء البرنامج»</span>
+                <span>5) رسالة احتساب الغياب عند «إنهاء البرنامج»</span>
               </div>
               <div className="text-[10px] text-slate-500">
                 تُرسل تلقائياً للطلاب الذين استمر غيابهم حتى لحظة إنهاء البرنامج
@@ -1174,7 +1472,17 @@ export default function LiveAttendanceTelegramPanel({
             className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
             {isSendingTelegram === 'warning' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
-            <span>إرسال تحذير للغائبين ({absentRoster.length})</span>
+            <span>تحذير الغائبين ({absentRoster.length})</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isSendingTelegram !== null}
+            onClick={handleManualSendThankYou}
+            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            {isSendingTelegram === 'thankYou' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Heart className="w-3.5 h-3.5" />}
+            <span>شكر الحاضرين ({presentThankYouRecipients.length})</span>
           </button>
 
           <button
@@ -1187,107 +1495,126 @@ export default function LiveAttendanceTelegramPanel({
             }`}
           >
             <MessageSquare className="w-3.5 h-3.5" />
-            <span>5) رسالة خاصة لطالب / مجموعة</span>
+            <span>رسالة خاصة / إضافة قوالب</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowTemplatesDrawer((p) => !p)}
-            className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
+            className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer ${
+              showTemplatesDrawer
+                ? 'bg-sky-600 text-white border-sky-500'
+                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+            }`}
           >
-            تعديل نصوص الرسائل
+            <Languages className="w-3.5 h-3.5" />
+            <span>تعديل وترجمة نصوص الرسائل</span>
           </button>
         </div>
 
-        {/* Editable Templates Drawer */}
+        {/* Multilingual Editable Templates Drawer */}
         {showTemplatesDrawer && (
-          <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs">
+          <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-[11px] text-slate-500">
-                المتغيرات المتاحة: <code className="font-mono">{'{name}'}</code>،{' '}
-                <code className="font-mono">{'{program}'}</code>،{' '}
-                <code className="font-mono">{'{link}'}</code>،{' '}
-                <code className="font-mono">{'{pin}'}</code>،{' '}
-                <code className="font-mono">{'{wave}'}</code>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'ar', label: 'العربية (AR)' },
+                    { id: 'th', label: 'التايلاندية (TH)' },
+                    { id: 'en', label: 'الإنجليزية (EN)' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setTemplateEditorLang(tab.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                      templateEditorLang === tab.id
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
-              <button
-                type="button"
-                disabled={isSavingConfig}
-                onClick={() =>
-                  saveTelegramPatch({
-                    customStartTemplate: draftTemplates.start,
-                    customLoginTemplate: draftTemplates.login,
-                    customWarningTemplate: draftTemplates.warning,
-                    customEndAbsentTemplate: draftTemplates.endAbsent,
-                  }).then(() => notify('تم حفظ قوالب رسائل تيليغرام بنجاح ✅'))
-                }
-                className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
-              >
-                حفظ التغييرات
-              </button>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isTranslatingTemplates || isSavingConfig}
+                  onClick={handleAutoTranslateAllTemplates}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 text-[11px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {isTranslatingTemplates ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Languages className="w-3 h-3" />
+                  )}
+                  <span>ترجمة الكل من العربية (TH + EN)</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isSavingConfig}
+                  onClick={() =>
+                    saveTelegramPatch(buildEffectiveTelegramForSave(draftTemplates)).then(() =>
+                      notify('تم حفظ جميع قوالب رسائل تيليغرام ولغاتها بنجاح ✅')
+                    )
+                  }
+                  className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  حفظ التغييرات
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="block font-bold text-[11px] mb-1">رسالة بداية البرنامج</label>
-              <textarea
-                rows={2}
-                value={draftTemplates.start}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDraftTemplates((p) => ({ ...p, start: val }));
-                  scheduleDebouncedSave(() => saveTelegramPatch({ customStartTemplate: val }), 900);
-                }}
-                className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-              />
+
+            <div className="text-[11px] text-slate-500">
+              المتغيرات المتاحة: <code className="font-mono">{'{name}'}</code>،{' '}
+              <code className="font-mono">{'{program}'}</code>،{' '}
+              <code className="font-mono">{'{classroom}'}</code>،{' '}
+              <code className="font-mono">{'{link}'}</code>،{' '}
+              <code className="font-mono">{'{pin}'}</code>،{' '}
+              <code className="font-mono">{'{wave}'}</code>
             </div>
-            <div>
-              <label className="block font-bold text-[11px] mb-1">رسالة تأكيد تسجيل الدخول</label>
-              <textarea
-                rows={2}
-                value={draftTemplates.login}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDraftTemplates((p) => ({ ...p, login: val }));
-                  scheduleDebouncedSave(() => saveTelegramPatch({ customLoginTemplate: val }), 900);
-                }}
-                className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block font-bold text-[11px] mb-1">رسالة تحذير الغياب</label>
-              <textarea
-                rows={2}
-                value={draftTemplates.warning}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDraftTemplates((p) => ({ ...p, warning: val }));
-                  scheduleDebouncedSave(() => saveTelegramPatch({ customWarningTemplate: val }), 900);
-                }}
-                className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block font-bold text-[11px] mb-1">رسالة احتساب الغياب عند إنهاء البرنامج</label>
-              <textarea
-                rows={2}
-                value={draftTemplates.endAbsent}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setDraftTemplates((p) => ({ ...p, endAbsent: val }));
-                  scheduleDebouncedSave(() => saveTelegramPatch({ customEndAbsentTemplate: val }), 900);
-                }}
-                className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-              />
-            </div>
+
+            {(
+              [
+                { key: 'start', label: '1) رسالة بداية البرنامج' },
+                { key: 'login', label: '2) رسالة تأكيد تسجيل الدخول' },
+                { key: 'warning', label: '3) رسالة تحذير الغياب' },
+                { key: 'thankYou', label: '4) رسالة الشكر التلقائية عند إنهاء البرنامج' },
+                { key: 'endAbsent', label: '5) رسالة احتساب الغياب عند إنهاء البرنامج' },
+              ] as Array<{ key: TelegramTemplateKey; label: string }>
+            ).map((item) => (
+              <div key={item.key}>
+                <label className="block font-bold text-[11px] mb-1 text-slate-700 dark:text-slate-200">
+                  {item.label}{' '}
+                  <span className="text-[10px] font-mono text-sky-600 dark:text-sky-400">
+                    ({templateEditorLang.toUpperCase()})
+                  </span>
+                </label>
+                <textarea
+                  rows={2}
+                  dir={templateEditorLang === 'ar' ? 'rtl' : 'ltr'}
+                  value={draftTemplates[item.key][templateEditorLang]}
+                  onChange={(e) =>
+                    handleTemplateFieldChange(item.key, templateEditorLang, e.target.value)
+                  }
+                  className="w-full p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+              </div>
+            ))}
           </div>
         )}
 
-        {/* Feature 5: Private / Group Message Composer */}
+        {/* Feature 5 + Presets Manager: Private / Group Message Composer */}
         {showCustomSender && (
           <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-500/40 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-black text-indigo-600 dark:text-indigo-300 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>إرسال رسالة خاصة لطالب معين أو مجموعة طلاب</span>
+                <span>إرسال رسالة خاصة وإدارة القوالب المخصصة</span>
               </span>
               <span className="text-[10px] text-slate-500">
                 المستهدفون: <b className="font-mono">{effectiveCustomRecipients.length}</b> طالب
@@ -1382,10 +1709,138 @@ export default function LiveAttendanceTelegramPanel({
               </div>
             )}
 
+            {/* Saved Custom Presets (Add / Edit / Delete / Load) */}
+            {(telegram.customPresets || []).length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div className="text-[10px] font-bold text-slate-500">القوالب المحفوظة (انقر للتعبئة أو التعديل):</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(telegram.customPresets || []).map((preset) => (
+                    <div
+                      key={preset.id}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-2 py-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleApplyPreset(preset, false)}
+                        className="text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-500 cursor-pointer"
+                      >
+                        {preset.title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleApplyPreset(preset, true)}
+                        title="تعديل القالب"
+                        className="text-slate-400 hover:text-amber-500 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomPreset(preset.id)}
+                        title="حذف القالب"
+                        className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Multilingual Tabs + Translate Button for Custom Message */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { id: 'ar', label: 'عربي (AR)' },
+                    { id: 'th', label: 'تايلاندي (TH)' },
+                    { id: 'en', label: 'إنجليزي (EN)' },
+                  ] as const
+                ).map((tItem) => (
+                  <button
+                    key={tItem.id}
+                    type="button"
+                    onClick={() => setCustomEditorLang(tItem.id)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-black cursor-pointer ${
+                      customEditorLang === tItem.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {tItem.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isTranslatingCustom}
+                  onClick={handleAutoTranslateCustomMessage}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-[10px] font-black flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  {isTranslatingCustom ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Languages className="w-3 h-3" />
+                  )}
+                  <span>ترجمة للتايلاندية والإنجليزية</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPresetForm((prev) => !prev);
+                    if (showPresetForm) {
+                      setEditingPresetId(null);
+                      setPresetTitleDraft('');
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>{editingPresetId ? 'تحديث القالب' : 'حفظ كقالب جديد'}</span>
+                </button>
+              </div>
+            </div>
+
+            {showPresetForm && (
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-indigo-500/30 flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={presetTitleDraft}
+                  onChange={(e) => setPresetTitleDraft(e.target.value)}
+                  placeholder="اسم القالب المخصص (مثال: تذكير الواجب)..."
+                  className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={isSavingConfig}
+                  onClick={handleSaveCustomPreset}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {editingPresetId ? 'حفظ التعديل' : 'إضافة للقوالب'}
+                </button>
+              </div>
+            )}
+
             <textarea
               rows={3}
-              value={customMessage}
-              onChange={(e) => setCustomMessage(e.target.value)}
+              dir={customEditorLang === 'ar' ? 'rtl' : 'ltr'}
+              value={
+                customEditorLang === 'ar'
+                  ? customMessage
+                  : customEditorLang === 'th'
+                    ? customMessageTh
+                    : customMessageEn
+              }
+              onChange={(e) => {
+                const v = e.target.value;
+                if (customEditorLang === 'ar') setCustomMessage(v);
+                else if (customEditorLang === 'th') setCustomMessageTh(v);
+                else setCustomMessageEn(v);
+              }}
               placeholder="اكتب رسالتك الخاصة هنا... يمكنك استخدام {name} و {program} و {link}"
               className="w-full p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs focus:outline-none focus:border-indigo-400"
             />
@@ -1394,22 +1849,34 @@ export default function LiveAttendanceTelegramPanel({
               <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     setCustomMessage(
                       `تنبيه سريع {name}: الحصة المباشرة لبرنامج {program} بدأت الآن تفضل بالدخول: {link}`
-                    )
-                  }
+                    );
+                    setCustomMessageTh(
+                      `แจ้งเตือนด่วน {name}: การเรียนสดโปรแกรม {program} เริ่มแล้ว กรุณาเข้าสู่ระบบ: {link}`
+                    );
+                    setCustomMessageEn(
+                      `Quick reminder {name}: The live class for {program} has started. Join here: {link}`
+                    );
+                  }}
                   className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[10px] font-bold cursor-pointer"
                 >
                   قالب دعوة سريع
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     setCustomMessage(
                       `أحسنت يا {name} 🌟 شكراً لتفاعلك المميز في حصة {program}.`
-                    )
-                  }
+                    );
+                    setCustomMessageTh(
+                      `เก่งมากคุณ {name} 🌟 ขอบคุณสำหรับการมีส่วนร่วมที่ยอดเยี่ยมในคาบ {program}`
+                    );
+                    setCustomMessageEn(
+                      `Well done {name} 🌟 Thank you for your active participation in {program}.`
+                    );
+                  }}
                   className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[10px] font-bold cursor-pointer"
                 >
                   قالب شكر وتقدير

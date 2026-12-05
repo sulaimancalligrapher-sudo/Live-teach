@@ -29,6 +29,10 @@ import {
 } from '../api';
 import LiveChatModal from './LiveChatModal';
 import { showAppAlert, showAppConfirm } from './AppDialog';
+import {
+  dispatchProgramEndTelegramNotifications,
+  dispatchProgramStartTelegramNotifications,
+} from '../lib/attendanceTelegramUtils';
 
 interface LiveClassManagerProps {
   onStartTeacherTheater?: (lesson: LiveLessonRow) => void;
@@ -861,8 +865,13 @@ export default function LiveClassManager({
       if (res.success && res.state) {
         setSessionState(res.state);
         setProgramToast(`تم بدء البرنامج وتوليد رمز الحضور (${res.pin}) بنجاح 🚀`);
+        void dispatchProgramStartTelegramNotifications({
+          stateSnapshot: res.state,
+          pinOverride: res.pin,
+          onNotice: (txt) => setProgramToast(txt),
+        }).catch(() => {});
       }
-      setTimeout(() => setProgramToast(null), 4000);
+      setTimeout(() => setProgramToast(null), 5000);
     } catch (e: any) {
       console.error('Failed to start program:', e);
       setProgramToast('تعذر بدء البرنامج: ' + (e?.message || 'خطأ في الشبكة'));
@@ -876,64 +885,80 @@ export default function LiveClassManager({
     setShowEndConfirmModal(false);
     setIsTogglingProgram(true);
     try {
-      // 1. Refresh latest session state from Firebase to ensure we have all student answers
-      const latestState = await getLiveSessionState() || sessionStateRef.current || sessionState;
-      if (latestState) {
-        sessionStateRef.current = latestState;
-        setSessionState(latestState);
-      }
+      // 1. Capture latest session state snapshot quickly (max 2s wait so slow network cannot stall ending)
+      const latestState =
+        (await Promise.race([
+          getLiveSessionState().catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        ])) ||
+        sessionStateRef.current ||
+        sessionState;
 
-      // 2. Auto-save all student answers to Google Sheets Answers-T (unanswered marked as 'خطأ')
-      let savedCount = 0;
-      try {
-        const saveRes = await saveCurrentLessonAnswersToSheets(latestState);
-        savedCount = saveRes.count;
-      } catch (saveErr) {
-        console.warn('Auto-saving before ending program encountered an issue:', saveErr);
-      }
+      const connectedBeforeEnd = [...(latestState?.connectedStudents || [])];
 
-      // Dual-channel auto-save: If direct lecture answers were recorded earlier, save them to Answers-Live!
-      if (latestState?.directAnswers && Object.keys(latestState.directAnswers).length > 0) {
-        try {
-          const directRecordsToSave: any[] = [];
-          const nowTimestamp = new Date().toLocaleString('ar-SA');
-          Object.entries(latestState.directAnswers).forEach(([dLessonTitle, studentsMap]) => {
-            if (!studentsMap || Object.keys(studentsMap).length === 0) return;
-            Object.entries(studentsMap).forEach(([studentKey, ansMap]) => {
-              const u = studentKey.includes('_') ? studentKey.split('_')[0] : studentKey;
-              const num = studentKey.includes('_') ? studentKey.split('_').slice(1).join('_') : '';
-              directRecordsToSave.push({
-                timestamp: nowTimestamp,
-                sheetNumber: num,
-                username: u,
-                studentName: u,
-                lessonTitle: dLessonTitle,
-                answers: ansMap || {},
-              });
-            });
-          });
-          if (directRecordsToSave.length > 0) {
-            await recordLiveAnswersBatchDirect(directRecordsToSave);
-            console.log(`Dual-save: Auto-saved ${directRecordsToSave.length} direct answers to Answers-Live`);
-          }
-        } catch (dErr) {
-          console.warn('Dual-save direct answers error:', dErr);
-        }
-      }
-
-      // 3. End live program for all systems and close student access
+      // 2. End live program IMMEDIATELY across all devices & close student access
       const res = await endLiveProgram();
       if (res.success && res.state) {
         setSessionState(res.state);
       }
+      setProgramToast('تم إنهاء البرنامج وإغلاق القاعة لجميع المشتركين بنجاح 🛑');
+      setTimeout(() => setProgramToast(null), 5000);
 
-      if (savedCount > 0) {
-        setProgramToast(`تم توثيق إجابات ${savedCount} طالب في ورقة Answers-T وإنهاء البرنامج بنجاح 🛑`);
-      } else {
-        setProgramToast('تم إنهاء البرنامج وإغلاق القاعة لجميع المشتركين بنجاح 🛑');
+      // 3. Dispatch automated Telegram thank-you & absent summary + Google Sheets auto-save in background
+      if (latestState) {
+        void dispatchProgramEndTelegramNotifications({
+          stateSnapshot: latestState,
+          connectedStudentsSnapshot: connectedBeforeEnd,
+          onNotice: (txt) => {
+            setProgramToast(txt);
+            setTimeout(() => setProgramToast((cur) => (cur === txt ? null : cur)), 5500);
+          },
+        }).catch(() => {});
       }
-      setTimeout(() => setProgramToast(null), 4000);
-      await loadAnswers().catch(() => {});
+
+      void (async () => {
+        let savedCount = 0;
+        try {
+          const saveRes = await saveCurrentLessonAnswersToSheets(latestState);
+          savedCount = saveRes.count;
+        } catch (saveErr) {
+          console.warn('Auto-saving before ending program encountered an issue:', saveErr);
+        }
+
+        if (latestState?.directAnswers && Object.keys(latestState.directAnswers).length > 0) {
+          try {
+            const directRecordsToSave: any[] = [];
+            const nowTimestamp = new Date().toLocaleString('ar-SA');
+            Object.entries(latestState.directAnswers).forEach(([dLessonTitle, studentsMap]) => {
+              if (!studentsMap || Object.keys(studentsMap).length === 0) return;
+              Object.entries(studentsMap).forEach(([studentKey, ansMap]) => {
+                const u = studentKey.includes('_') ? studentKey.split('_')[0] : studentKey;
+                const num = studentKey.includes('_') ? studentKey.split('_').slice(1).join('_') : '';
+                directRecordsToSave.push({
+                  timestamp: nowTimestamp,
+                  sheetNumber: num,
+                  username: u,
+                  studentName: u,
+                  lessonTitle: dLessonTitle,
+                  answers: ansMap || {},
+                });
+              });
+            });
+            if (directRecordsToSave.length > 0) {
+              await recordLiveAnswersBatchDirect(directRecordsToSave);
+              console.log(`Dual-save: Auto-saved ${directRecordsToSave.length} direct answers to Answers-Live`);
+            }
+          } catch (dErr) {
+            console.warn('Dual-save direct answers error:', dErr);
+          }
+        }
+
+        if (savedCount > 0) {
+          setProgramToast(`تم توثيق إجابات ${savedCount} طالب في ورقة Answers-T ✅`);
+          setTimeout(() => setProgramToast(null), 4000);
+        }
+        await loadAnswers().catch(() => {});
+      })();
     } catch (e: any) {
       console.error('Failed to end program:', e);
       setProgramToast('تعذر إنهاء البرنامج: ' + (e?.message || 'خطأ في الشبكة'));

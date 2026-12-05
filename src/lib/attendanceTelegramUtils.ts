@@ -1,12 +1,35 @@
 import {
   LiveAttendanceConfig,
+  LiveAttendanceTelegramSettings,
   LiveConnectedStudent,
+  LiveSessionState,
   SpokeRegistrant,
   SpokeScheduleData,
   SpokeTelegramUser,
+  TelegramLocalizedText,
+  TelegramMessageLang,
+  TelegramSendLanguageMode,
   normalizeArabicText,
 } from '../types';
-import { sendSpokeTelegramNotificationApi } from '../api';
+import {
+  SPOKE2_DEFAULT_WEBHOOK_URL,
+  fetchSettingsStudentsFromSheet,
+  fetchSpokeRegistrantsApi,
+  fetchSpokeScheduleApi,
+  fetchSpokeTelegramUsersApi,
+  sendSpokeTelegramNotificationApi,
+} from '../api';
+import {
+  claimAutomatedTelegramEvent,
+  defaultLiveAttendanceConfig,
+} from './firebaseLiveService';
+
+export type TelegramTemplateKey =
+  | 'start'
+  | 'login'
+  | 'warning'
+  | 'thankYou'
+  | 'endAbsent';
 
 export interface AttendanceRosterEntry {
   key: string;
@@ -18,6 +41,164 @@ export interface AttendanceRosterEntry {
   telegramUsername?: string;
   telegramLinked: boolean;
   notificationsEnabled: boolean;
+  preferredLang?: TelegramMessageLang;
+}
+
+export const DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES: Record<
+  TelegramTemplateKey,
+  Required<TelegramLocalizedText>
+> = {
+  start: {
+    ar: 'السلام عليكم {name} 👋\nبدأت الآن الحصة المباشرة لبرنامج: {program} ({classroom})\nرمز الدخول: {pin}\nرابط الدخول المباشر:\n{link}',
+    th: 'อัสสลามุอะลัยกุม {name} 👋\nการเรียนสดเริ่มขึ้นแล้วสำหรับโปรแกรม: {program} ({classroom})\nรหัสเข้าเรียน: {pin}\nลิงก์เข้าเรียนสด:\n{link}',
+    en: 'Assalamu Alaikum {name} 👋\nThe live session has started for: {program} ({classroom})\nEntry PIN: {pin}\nDirect Join Link:\n{link}',
+  },
+  login: {
+    ar: 'مرحباً {name} ✅\nتم تأكيد تسجيل دخولك وحضورك بنجاح في الحصة المباشرة لبرنامج {program}.',
+    th: 'สวัสดี {name} ✅\nยืนยันการเข้าสู่ระบบและเช็คชื่อเข้าเรียนสดในโปรแกรม {program} เรียบร้อยแล้ว',
+    en: 'Hello {name} ✅\nYour login and attendance for the live session ({program}) have been confirmed.',
+  },
+  warning: {
+    ar: 'تنبيه حضور ({wave}/{maxWaves}) ⏰\nالطالب/ة {name}: لم نرصد دخولك بعد في حصة {program}.\nتفضل بالدخول عبر الرابط:\n{link}\nالرمز: {pin}',
+    th: 'แจ้งเตือนการเข้าเรียน ({wave}/{maxWaves}) ⏰\nคุณ {name}: เรายังไม่พบการเข้าเรียนของคุณในคาบ {program}\nกรุณาเข้าเรียนผ่านลิงก์:\n{link}\nรหัส: {pin}',
+    en: 'Attendance Reminder ({wave}/{maxWaves}) ⏰\n{name}: We have not detected your entry in {program} yet.\nPlease join via:\n{link}\nPIN: {pin}',
+  },
+  thankYou: {
+    ar: 'شكراً لحضورك وتفاعلك يا {name} 🌟\nانتهت حصة اليوم من برنامج {program} ({classroom}) بنجاح، ونسعد برؤيتك في الحصة القادمة!',
+    th: 'ขอบคุณสำหรับการเข้าร่วมและการมีส่วนร่วมของคุณ {name} 🌟\nการเรียนสดในโปรแกรม {program} ({classroom}) จบลงด้วยดี แล้วพบกันใหม่ในคาบถัดไป!',
+    en: "Thank you for attending and participating, {name} 🌟\nToday's live session for {program} ({classroom}) has ended. See you in the next class!",
+  },
+  endAbsent: {
+    ar: 'إشعار غياب 📋\nالطالب/ة {name}: انتهت حصة اليوم ({program}) وتم تسجيل عدم دخولك للبث المباشر.',
+    th: 'แจ้งการขาดเรียน 📋\nคุณ {name}: คาบเรียนวันนี้ ({program}) จบลงแล้ว และระบบบันทึกว่าคุณไม่ได้เข้าร่วมการเรียนสด',
+    en: 'Absence Notice 📋\n{name}: Today’s live session ({program}) has ended and your absence was recorded.',
+  },
+};
+
+export const DEFAULT_TELEGRAM_TEMPLATES = {
+  start: DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.start.ar,
+  login: DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.login.ar,
+  warning: DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.warning.ar,
+  thankYou: DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.thankYou.ar,
+  endAbsent: DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES.endAbsent.ar,
+};
+
+export function getSingleLangTemplateText(
+  key: TelegramTemplateKey,
+  tg: LiveAttendanceTelegramSettings | undefined,
+  lang: TelegramMessageLang
+): string {
+  const loc = tg?.localizedTemplates?.[key];
+  const locVal = loc?.[lang]?.trim();
+  if (locVal) return locVal;
+
+  if (lang === 'ar') {
+    const legacy =
+      key === 'start'
+        ? tg?.customStartTemplate
+        : key === 'login'
+          ? tg?.customLoginTemplate
+          : key === 'warning'
+            ? tg?.customWarningTemplate
+            : key === 'thankYou'
+              ? tg?.customThankYouTemplate
+              : tg?.customEndAbsentTemplate;
+    if (legacy && legacy.trim()) return legacy.trim();
+  }
+
+  return DEFAULT_MULTILINGUAL_TELEGRAM_TEMPLATES[key][lang];
+}
+
+export function resolveLocalizedTemplateString(
+  key: TelegramTemplateKey,
+  tg: LiveAttendanceTelegramSettings | undefined,
+  studentPreferredLang?: TelegramMessageLang
+): string {
+  const mode: TelegramSendLanguageMode = tg?.sendLanguageMode || 'ar';
+  const arText = getSingleLangTemplateText(key, tg, 'ar');
+  const thText = getSingleLangTemplateText(key, tg, 'th');
+  const enText = getSingleLangTemplateText(key, tg, 'en');
+
+  if (mode === 'th') return thText || arText;
+  if (mode === 'en') return enText || arText;
+  if (mode === 'ar_th') return thText && thText !== arText ? `${arText}\n\n${thText}` : arText;
+  if (mode === 'ar_en') return enText && enText !== arText ? `${arText}\n\n${enText}` : arText;
+  if (mode === 'all') {
+    const parts = [arText, thText, enText].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
+    return parts.join('\n\n');
+  }
+  if (mode === 'student_pref') {
+    const p = studentPreferredLang || 'ar';
+    if (p === 'th') return thText || arText;
+    if (p === 'en') return enText || arText;
+    return arText;
+  }
+  return arText;
+}
+
+export function combineCustomMultilingualText(
+  texts: { ar?: string; th?: string; en?: string },
+  mode: TelegramSendLanguageMode = 'ar',
+  studentPreferredLang?: TelegramMessageLang
+): string {
+  const arText = String(texts.ar || '').trim();
+  const thText = String(texts.th || '').trim();
+  const enText = String(texts.en || '').trim();
+
+  if (mode === 'th') return thText || arText || enText;
+  if (mode === 'en') return enText || arText || thText;
+  if (mode === 'ar_th') return [arText, thText].filter(Boolean).join('\n\n') || enText;
+  if (mode === 'ar_en') return [arText, enText].filter(Boolean).join('\n\n') || thText;
+  if (mode === 'all') return [arText, thText, enText].filter(Boolean).join('\n\n');
+  if (mode === 'student_pref') {
+    const p = studentPreferredLang || 'ar';
+    if (p === 'th') return thText || arText || enText;
+    if (p === 'en') return enText || arText || thText;
+    return arText || thText || enText;
+  }
+  return arText || thText || enText;
+}
+
+export async function translateTelegramTextWithVariables(
+  sourceArabicText: string
+): Promise<{ success: boolean; th?: string; en?: string; error?: string }> {
+  const raw = String(sourceArabicText || '').trim();
+  if (!raw) return { success: false, error: 'النص العربي فارغ' };
+
+  const tokens: string[] = [];
+  const tokenized = raw.replace(/\{\{?[a-zA-Z0-9_]+\}?\}/g, (match) => {
+    const idx = tokens.length;
+    tokens.push(match);
+    return `__VAR_${idx}__`;
+  });
+
+  const restoreTokens = (translated: string) =>
+    String(translated || '').replace(/__\s*VAR_(\d+)\s*__/gi, (full, idxStr) => {
+      const idx = Number(idxStr);
+      return tokens[idx] !== undefined ? tokens[idx] : full;
+    });
+
+  try {
+    const res = await fetch('/api/translate-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ key: 'msg', ar: tokenized }],
+      }),
+    });
+    const json = await res.json().catch(() => null);
+    const pair = json?.translations?.msg;
+    if (json?.success && pair && (pair.th || pair.en)) {
+      return {
+        success: true,
+        th: restoreTokens(pair.th || ''),
+        en: restoreTokens(pair.en || ''),
+      };
+    }
+    return { success: false, error: json?.error || 'تعذر الترجمة التلقائية الآن' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'خطأ في الاتصال بخدمة الترجمة' };
+  }
 }
 
 export function isRegistrantActiveStatus(status?: string): boolean {
@@ -154,19 +335,26 @@ export function resolveExpectedAttendanceRoster(params: {
     });
 }
 
-export function isStudentInConnectedList(
+function findMatchingConnectedStudent(
   entry: { studentId?: string; sheetNumber?: string; name?: string; username?: string },
   connectedStudents: LiveConnectedStudent[]
-): boolean {
+): LiveConnectedStudent | undefined {
   const entryId = (entry.studentId || entry.sheetNumber || '').trim();
   const entryName = normalizeArabicText(entry.name || entry.username || '');
-  return connectedStudents.some((c) => {
+  return connectedStudents.find((c) => {
     const cId = (c.sheetNumber || '').trim();
     const cName = normalizeArabicText(c.username || '');
     if (entryId && cId && entryId === cId) return true;
     if (entryName && cName && entryName === cName) return true;
     return false;
   });
+}
+
+export function isStudentInConnectedList(
+  entry: { studentId?: string; sheetNumber?: string; name?: string; username?: string },
+  connectedStudents: LiveConnectedStudent[]
+): boolean {
+  return Boolean(findMatchingConnectedStudent(entry, connectedStudents));
 }
 
 export function computePresentAndAbsentRoster(
@@ -179,13 +367,63 @@ export function computePresentAndAbsentRoster(
   const presentRoster: AttendanceRosterEntry[] = [];
   const absentRoster: AttendanceRosterEntry[] = [];
   for (const r of expectedRoster) {
-    if (isStudentInConnectedList(r, connectedStudents)) {
-      presentRoster.push(r);
+    const connected = findMatchingConnectedStudent(r, connectedStudents);
+    if (connected) {
+      presentRoster.push({
+        ...r,
+        preferredLang: connected.preferredLang || r.preferredLang || 'ar',
+      });
     } else {
       absentRoster.push(r);
     }
   }
   return { presentRoster, absentRoster };
+}
+
+// Include all connected students who have Telegram linked (even if joined during open mode or outside filter)
+export function buildPresentThankYouRecipients(
+  expectedRoster: AttendanceRosterEntry[],
+  connectedStudents: LiveConnectedStudent[],
+  telegramUsers: SpokeTelegramUser[]
+): AttendanceRosterEntry[] {
+  const { presentRoster } = computePresentAndAbsentRoster(expectedRoster, connectedStudents);
+  const result: AttendanceRosterEntry[] = [...presentRoster];
+  const seenChatIds = new Set(presentRoster.map((r) => String(r.chatId || '').trim()).filter(Boolean));
+  const seenStudentIds = new Set(presentRoster.map((r) => String(r.studentId || '').trim()).filter(Boolean));
+  const seenNames = new Set(presentRoster.map((r) => normalizeArabicText(r.name)).filter(Boolean));
+
+  for (const c of connectedStudents) {
+    const cId = String(c.sheetNumber || '').trim();
+    const cName = normalizeArabicText(c.username || '');
+    if ((cId && seenStudentIds.has(cId)) || (cName && seenNames.has(cName))) continue;
+
+    const tg = telegramUsers.find(
+      (u) =>
+        (cId && String(u.studentId || '').trim() === cId) ||
+        (cName && normalizeArabicText(u.studentName || '') === cName)
+    );
+    if (!tg || !tg.chatId || tg.notificationsEnabled === false) continue;
+
+    const cleanChat = String(tg.chatId).trim();
+    if (seenChatIds.has(cleanChat)) continue;
+
+    seenChatIds.add(cleanChat);
+    if (cId) seenStudentIds.add(cId);
+    if (cName) seenNames.add(cName);
+
+    result.push({
+      key: `conn_tg_${cId || cleanChat}_${cName}`,
+      studentId: tg.studentId || cId,
+      name: c.username || tg.studentName || 'طالب',
+      chatId: cleanChat,
+      telegramUsername: tg.telegramUsername,
+      telegramLinked: true,
+      notificationsEnabled: true,
+      preferredLang: c.preferredLang || 'ar',
+    });
+  }
+
+  return result;
 }
 
 function escapeTelegramHtmlText(val: string): string {
@@ -196,7 +434,6 @@ function escapeTelegramHtmlText(val: string): string {
 }
 
 function sanitizeTelegramHtmlMessage(raw: string): string {
-  // Escape stray '&' that are not already HTML entities so URLs like ?page=live-student&pin=1234 remain valid in Telegram HTML mode
   return String(raw || '').replace(/&(?!amp;|lt;|gt;|quot;|#\d+;|#x[0-9a-f]+;)/gi, '&amp;');
 }
 
@@ -227,7 +464,10 @@ export function formatTelegramTemplate(
 export async function dispatchSpokeTelegramToRecipients(params: {
   webhookUrl: string;
   recipients: AttendanceRosterEntry[];
-  template: string;
+  template?: string;
+  templateKey?: TelegramTemplateKey;
+  tgSettings?: LiveAttendanceTelegramSettings;
+  localizedCustom?: TelegramLocalizedText;
   vars: {
     program?: string;
     classroom?: string;
@@ -237,7 +477,16 @@ export async function dispatchSpokeTelegramToRecipients(params: {
     maxWaves?: number;
   };
 }): Promise<{ attempted: number; succeeded: number; failed: number; lastMessage?: string }> {
-  const { webhookUrl, recipients, template, vars } = params;
+  const {
+    webhookUrl,
+    recipients,
+    template,
+    templateKey,
+    tgSettings,
+    localizedCustom,
+    vars,
+  } = params;
+
   const eligible = recipients.filter(
     (r) => r.telegramLinked && r.notificationsEnabled !== false && Boolean(r.chatId || r.studentId)
   );
@@ -259,17 +508,31 @@ export async function dispatchSpokeTelegramToRecipients(params: {
   for (let i = 0; i < eligible.length; i += chunkSize) {
     const chunk = eligible.slice(i, i + chunkSize);
     const results = await Promise.all(
-      chunk.map((student) =>
-        sendSpokeTelegramNotificationApi(webhookUrl, {
+      chunk.map((student) => {
+        let rawTemplate = template || '';
+        if (localizedCustom) {
+          rawTemplate = combineCustomMultilingualText(
+            localizedCustom,
+            tgSettings?.sendLanguageMode || 'ar',
+            student.preferredLang
+          );
+        } else if (templateKey) {
+          rawTemplate = resolveLocalizedTemplateString(
+            templateKey,
+            tgSettings,
+            student.preferredLang
+          );
+        }
+        return sendSpokeTelegramNotificationApi(webhookUrl, {
           studentId: student.studentId || undefined,
           studentName: student.name,
           chatId: student.chatId,
-          message: formatTelegramTemplate(template, {
+          message: formatTelegramTemplate(rawTemplate, {
             ...vars,
             name: student.name,
           }),
-        })
-      )
+        });
+      })
     );
     for (const r of results) {
       if (r.success) {
@@ -290,16 +553,217 @@ export async function dispatchSpokeTelegramToRecipients(params: {
   };
 }
 
-export const DEFAULT_TELEGRAM_TEMPLATES = {
-  start:
-    'السلام عليكم {name} 👋\nبدأت الآن الحصة المباشرة لبرنامج: {program} ({classroom})\nرمز الدخول: {pin}\nرابط الدخول المباشر:\n{link}',
-  login:
-    'مرحباً {name} ✅\nتم تأكيد تسجيل دخولك وحضورك بنجاح في الحصة المباشرة لبرنامج {program}.',
-  warning:
-    'تنبيه حضور ({wave}/{maxWaves}) ⏰\nالطالب/ة {name}: لم نرصد دخولك بعد في حصة {program}.\nتفضل بالدخول عبر الرابط:\n{link}\nالرمز: {pin}',
-  endAbsent:
-    'إشعار غياب 📋\nالطالب/ة {name}: انتهت حصة اليوم ({program}) وتم تسجيل عدم دخولك للبث المباشر.',
-};
+export async function triggerAutomatedRosterTelegram(params: {
+  eventType: 'start' | 'warning' | 'end_absent' | 'end_thankyou';
+  stateSnapshot: LiveSessionState;
+  pinOverride?: string;
+  waveNumber?: number;
+  connectedStudentsSnapshot?: LiveConnectedStudent[];
+}): Promise<{ attempted: number; succeeded: number; failed: number; lastMessage?: string } | null> {
+  const {
+    eventType,
+    stateSnapshot,
+    pinOverride,
+    waveNumber,
+    connectedStudentsSnapshot,
+  } = params;
+  const attCfg = stateSnapshot.attendanceConfig || defaultLiveAttendanceConfig;
+  const tg = attCfg.telegram;
+  if (!tg?.enabled) return null;
+
+  const webhook = attCfg.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
+  const [schedRes, regRes, tgRes, setRes] = await Promise.all([
+    fetchSpokeScheduleApi(webhook),
+    attCfg.rosterSource === 'spoke_registrants'
+      ? fetchSpokeRegistrantsApi(webhook)
+      : Promise.resolve({ success: true, registrants: [] as SpokeRegistrant[] }),
+    fetchSpokeTelegramUsersApi(webhook),
+    attCfg.rosterSource === 'settings'
+      ? fetchSettingsStudentsFromSheet()
+      : Promise.resolve({ success: true, students: [] as Array<{ name: string; sheet: string }> }),
+  ]);
+
+  if (!tgRes.success) {
+    return {
+      attempted: 1,
+      succeeded: 0,
+      failed: 1,
+      lastMessage: tgRes.error || 'تعذر قراءة قائمة تيليغرام_الطلاب من spoke-2',
+    };
+  }
+  if (tgRes.users.length === 0) {
+    return {
+      attempted: 0,
+      succeeded: 0,
+      failed: 0,
+      lastMessage: 'لا يوجد طلاب مربوطون في ورقة تيليغرام_الطلاب',
+    };
+  }
+
+  const expected = resolveExpectedAttendanceRoster({
+    rosterSource: attCfg.rosterSource,
+    registrants: regRes.registrants || [],
+    settingsStudents: setRes.students || [],
+    telegramUsers: tgRes.users,
+    schedule: schedRes.schedule,
+    selectedProgramId: attCfg.programId,
+    selectedClassroomId: attCfg.classroomId,
+  });
+
+  const activeConnected = connectedStudentsSnapshot || stateSnapshot.connectedStudents || [];
+  const { absentRoster } = computePresentAndAbsentRoster(expected, activeConnected);
+
+  const { programLabel, classroomLabel } = getProgramAndClassroomLabels(attCfg, schedRes.schedule);
+  const activePin = pinOverride || stateSnapshot.sessionPin || '';
+  const linkWithPin =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/?page=live-student${activePin ? `&pin=${encodeURIComponent(activePin)}` : ''}`
+      : '';
+
+  const recipients =
+    eventType === 'start'
+      ? expected
+      : eventType === 'end_thankyou'
+        ? buildPresentThankYouRecipients(expected, activeConnected, tgRes.users)
+        : absentRoster;
+
+  if (recipients.length === 0) {
+    return { attempted: 0, succeeded: 0, failed: 0 };
+  }
+
+  const templateKey: TelegramTemplateKey =
+    eventType === 'start'
+      ? 'start'
+      : eventType === 'warning'
+        ? 'warning'
+        : eventType === 'end_thankyou'
+          ? 'thankYou'
+          : 'endAbsent';
+
+  return dispatchSpokeTelegramToRecipients({
+    webhookUrl: webhook,
+    recipients,
+    templateKey,
+    tgSettings: tg,
+    vars: {
+      program: programLabel,
+      classroom: classroomLabel,
+      link: linkWithPin,
+      pin: activePin || '---',
+      wave: waveNumber || 1,
+      maxWaves: tg.absenceMaxWarnings || 2,
+    },
+  });
+}
+
+export async function dispatchProgramEndTelegramNotifications(params: {
+  stateSnapshot: LiveSessionState;
+  connectedStudentsSnapshot?: LiveConnectedStudent[];
+  onNotice?: (text: string, type?: 'success' | 'error') => void;
+}): Promise<void> {
+  const { stateSnapshot, connectedStudentsSnapshot, onNotice } = params;
+  const tg = stateSnapshot.attendanceConfig?.telegram;
+  if (!tg?.enabled) return;
+  if (!tg.sendAbsentSummaryOnEnd && !tg.sendThankYouOnEnd) return;
+
+  const sessionId = stateSnapshot.sessionId || 'live-main';
+  const claimed = await claimAutomatedTelegramEvent({ sessionId, kind: 'end' });
+  if (!claimed) return;
+
+  const tasks: Promise<void>[] = [];
+
+  if (tg.sendThankYouOnEnd) {
+    tasks.push(
+      triggerAutomatedRosterTelegram({
+        eventType: 'end_thankyou',
+        stateSnapshot,
+        connectedStudentsSnapshot,
+      })
+        .then((res) => {
+          if (!res || res.attempted === 0) return;
+          if (res.succeeded === 0) {
+            onNotice?.(
+              `فشل إرسال رسالة الشكر في تيليغرام (0 من ${res.attempted}): ${res.lastMessage || ''}`,
+              'error'
+            );
+          } else if (res.failed > 0) {
+            onNotice?.(
+              `تم إرسال رسالة الشكر إلى ${res.succeeded} من ${res.attempted} طالب (فشل ${res.failed})`,
+              'error'
+            );
+          } else {
+            onNotice?.(`تم إرسال رسالة الشكر التلقائية إلى ${res.succeeded} طالب عبر تيليغرام ✅`, 'success');
+          }
+        })
+        .catch(() => {})
+    );
+  }
+
+  if (tg.sendAbsentSummaryOnEnd) {
+    tasks.push(
+      triggerAutomatedRosterTelegram({
+        eventType: 'end_absent',
+        stateSnapshot,
+        connectedStudentsSnapshot,
+      })
+        .then((res) => {
+          if (!res || res.attempted === 0) return;
+          if (res.succeeded === 0) {
+            onNotice?.(
+              `فشل إرسال إشعار الغياب (0 من ${res.attempted}): ${res.lastMessage || ''}`,
+              'error'
+            );
+          } else if (res.failed > 0) {
+            onNotice?.(
+              `تم إرسال إشعار الغياب إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed})`,
+              'error'
+            );
+          } else {
+            onNotice?.(`تم إرسال إشعار الغياب إلى ${res.succeeded} طالب في تيليغرام.`, 'success');
+          }
+        })
+        .catch(() => {})
+    );
+  }
+
+  await Promise.all(tasks);
+}
+
+export async function dispatchProgramStartTelegramNotifications(params: {
+  stateSnapshot: LiveSessionState;
+  pinOverride?: string;
+  onNotice?: (text: string, type?: 'success' | 'error') => void;
+}): Promise<void> {
+  const { stateSnapshot, pinOverride, onNotice } = params;
+  const tg = stateSnapshot.attendanceConfig?.telegram;
+  if (!tg?.enabled || !tg?.sendOnProgramStart) return;
+
+  try {
+    const res = await triggerAutomatedRosterTelegram({
+      eventType: 'start',
+      stateSnapshot,
+      pinOverride,
+    });
+    if (!res) return;
+    if (res.attempted === 0 && res.lastMessage) {
+      onNotice?.(res.lastMessage, 'error');
+    } else if (res.attempted > 0 && res.succeeded === 0) {
+      onNotice?.(
+        `فشل إرسال دعوة البث عبر تيليغرام (0 من ${res.attempted}): ${res.lastMessage || 'تأكد من تفعيل البوت'}`,
+        'error'
+      );
+    } else if (res.attempted > 0 && res.failed > 0) {
+      onNotice?.(
+        `تم بدء البرنامج وإرسال الدعوة إلى ${res.succeeded} من ${res.attempted} (فشل ${res.failed}: ${res.lastMessage || ''})`,
+        'error'
+      );
+    } else if (res.attempted > 0) {
+      onNotice?.(`تم بدء البرنامج وإرسال دعوة البث لـ ${res.succeeded} طالب عبر تيليغرام ✅`, 'success');
+    }
+  } catch (err: any) {
+    onNotice?.(err?.message || 'تعذر إرسال إشعار بدء البرنامج عبر تيليغرام', 'error');
+  }
+}
 
 export function getProgramAndClassroomLabels(
   config: LiveAttendanceConfig | undefined,

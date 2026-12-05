@@ -27,10 +27,10 @@ import {
   subscribeToLiveExerciseSubmissions,
 } from '../lib/firebaseLiveService';
 import {
-  DEFAULT_TELEGRAM_TEMPLATES,
   formatTelegramTemplate,
   isRegistrantActiveStatus,
   matchRegistrantToSelection,
+  resolveLocalizedTemplateString,
 } from '../lib/attendanceTelegramUtils';
 import { computeVoteAnalytics, isExtraDetailsComplete } from '../lib/voteAnalytics';
 import { getLocalizedVoteText } from '../lib/voteTranslations';
@@ -427,7 +427,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
     let pingTimer: any = null;
     if (isJoined && isPinVerified) {
       pingTimer = setInterval(() => {
-        pingLiveSession(username, sheetNumber);
+        pingLiveSession(username, sheetNumber, language as 'ar' | 'th' | 'en');
       }, 30000);
     }
 
@@ -443,7 +443,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       if (pingTimer) clearInterval(pingTimer);
       window.removeEventListener('beforeunload', handleBeforeUnload);
     };
-  }, [isJoined, isPinVerified, username, sheetNumber, studentPin]);
+  }, [isJoined, isPinVerified, username, sheetNumber, studentPin, language]);
 
   // Handle active question change & timer
   useEffect(() => {
@@ -925,7 +925,7 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       if (!matchedTg || !matchedTg.chatId || matchedTg.notificationsEnabled === false) return;
 
       const msg = formatTelegramTemplate(
-        tg.customLoginTemplate || DEFAULT_TELEGRAM_TEMPLATES.login,
+        resolveLocalizedTemplateString('login', tg, language as 'ar' | 'th' | 'en'),
         {
           name: cleanUser,
           program: attCfg?.programName || 'البرنامج المباشر',
@@ -1125,7 +1125,12 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       setSheetNumber(cleanSheet);
       setStudentPin(cleanPin);
 
-      const res = await joinLiveSession(cleanUser, cleanSheet, cleanPin || undefined);
+      const res = await joinLiveSession(
+        cleanUser,
+        cleanSheet,
+        cleanPin || undefined,
+        language as 'ar' | 'th' | 'en'
+      );
       if (res.success && res.state && res.pinVerified) {
         joinTimeRef.current = Date.now();
         setSessionState(res.state);

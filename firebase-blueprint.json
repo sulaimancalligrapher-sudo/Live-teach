@@ -117,6 +117,31 @@
         "spokeSynced": { "type": "boolean", "nullable": true },
         "submittedAt": { "type": "number" }
       }
+    },
+    "LiveAttendanceRecord": {
+      "collection": "live_sessions/live_attendance/records",
+      "fields": {
+        "sessionId": { "type": "string" },
+        "dateStr": { "type": "string" },
+        "rosterSource": { "type": "string" },
+        "programId": { "type": "string" },
+        "programName": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "classroomName": { "type": "string" },
+        "studentKey": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "preferredLang": { "type": "string", "nullable": true },
+        "status": { "type": "string" },
+        "joinedAt": { "type": "number", "nullable": true },
+        "joinedTimeStr": { "type": "string", "nullable": true },
+        "exercisesSolvedCount": { "type": "number" },
+        "averageScore": { "type": "number", "nullable": true },
+        "finalEvaluation": { "type": "string" },
+        "answersDetails": { "type": "string" },
+        "telegramStatus": { "type": "string", "nullable": true },
+        "updatedAt": { "type": "number" }
+      }
     }
   }
 }

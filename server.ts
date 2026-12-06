@@ -13,6 +13,7 @@ import {
   isAllowedGoogleDriveRedirectUrl,
   evaluatePronunciationWithGemini,
   evaluateWritingWithGemini,
+  synthesizeSpeechWithGeminiAndFallback,
 } from "./api/_shared.ts";
 
 async function startServer() {
@@ -1509,56 +1510,14 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
         return res.json({ success: true, audioDataUrl: cached.audioDataUrl, source: cached.source, cached: true });
       }
 
-      // 1. Primary: Gemini 3.8 Flash Lite TTS (returns crisp 24kHz WAV)
-      const ai = await getGeminiClient();
-      if (ai) {
-        try {
-          const langLabel = safeLang === 'th' ? 'Thai' : safeLang === 'en' ? 'English' : 'Arabic';
-          const response = await ai.models.generateContent({
-            model: "gemini-3.8-flash-lite-tts",
-            contents: [{ parts: [{ text: `Read the following ${langLabel} sentence clearly and naturally at a comfortable classroom pace:\n\n${cleanText}` }] }],
-            config: {
-              responseModalities: ["AUDIO"],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: "Kore" },
-                },
-              },
-            },
-          });
-
-          const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
-          if (inlineData?.data) {
-            const mime = inlineData.mimeType || 'audio/wav';
-            const audioDataUrl = `data:${mime};base64,${inlineData.data}`;
-            setTtsCache(cacheKey, { audioDataUrl, source: 'gemini-tts' });
-            return res.json({ success: true, audioDataUrl, source: 'gemini-tts' });
-          }
-        } catch (geminiErr: any) {
-          console.warn("Gemini TTS error, trying Google TTS proxy:", geminiErr?.message || geminiErr);
-        }
-      }
-
-      // 2. Fallback: Lightweight Google Translate TTS audio/mpeg proxy
-      try {
-        const gttsChunk = cleanText.slice(0, 200);
-        const gttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${safeLang}&q=${encodeURIComponent(gttsChunk)}`;
-        const audioRes = await fetch(gttsUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; aistudio-build/1.0)'
-          }
-        });
-        if (audioRes.ok) {
-          const arrBuf = await audioRes.arrayBuffer();
-          if (arrBuf.byteLength > 256) {
-            const b64 = Buffer.from(arrBuf).toString('base64');
-            const audioDataUrl = `data:audio/mpeg;base64,${b64}`;
-            setTtsCache(cacheKey, { audioDataUrl, source: 'google-tts' });
-            return res.json({ success: true, audioDataUrl, source: 'google-tts' });
-          }
-        }
-      } catch (gttsErr: any) {
-        console.warn("Google TTS fallback failed:", gttsErr?.message || gttsErr);
+      // 1-2. Shared v1beta Gemini TTS (speechMetadata only, no English instruction spoken) + Google TTS fallback
+      const result = await synthesizeSpeechWithGeminiAndFallback({
+        text: cleanText,
+        lang: safeLang,
+      });
+      if (result.success) {
+        setTtsCache(cacheKey, { audioDataUrl: result.audioDataUrl, source: result.source });
+        return res.json({ success: true, audioDataUrl: result.audioDataUrl, source: result.source });
       }
 
       // 3. Final fallback hint for browser SpeechSynthesis

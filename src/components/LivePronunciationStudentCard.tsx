@@ -583,9 +583,21 @@ export default function LivePronunciationStudentCard({
           lang: language,
         });
       } else {
+        const rawErr = String(aiRes.error || '').trim();
+        const isQuota =
+          rawErr.startsWith('{') ||
+          rawErr.toLowerCase().includes('resource_exhausted') ||
+          rawErr.toLowerCase().includes('quota') ||
+          rawErr.includes('429');
         setEvalError(
-          aiRes.error ||
-            'تعذر تحليل الصوت الآن. تأكد من الحديث بوضوح قرب الميكروفون ثم أعد المحاولة.'
+          isQuota
+            ? language === 'th'
+              ? 'ระบบ AI ถูกใช้งานเต็มโควตาชั่วคราว กรุณารอสักครู่แล้วลองใหม่อีกครั้ง'
+              : language === 'en'
+              ? 'AI quota is temporarily busy. Please wait a moment and try again.'
+              : 'تم بلوغ الحد اليومي المؤقت لنموذج الذكاء الاصطناعي حالياً. يرجى الانتظار قليلاً ثم إعادة المحاولة.'
+            : rawErr ||
+                'تعذر تحليل الصوت الآن. تأكد من الحديث بوضوح قرب الميكروفون ثم أعد المحاولة.'
         );
         return;
       }

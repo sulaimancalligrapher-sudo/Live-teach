@@ -63,9 +63,11 @@ import {
   updateLiveAttendanceConfig,
 } from './lib/firebaseLiveService';
 import {
-  dispatchProgramEndTelegramNotifications,
   dispatchProgramStartTelegramNotifications,
+  finalizeAttendanceAndSendEndTelegram,
+  syncAttendanceRosterForSession,
   triggerAutomatedRosterTelegram,
+  validateSpokeProgramSelection,
 } from './lib/attendanceTelegramUtils';
 import { useLanguage } from './translations';
 
@@ -506,12 +508,24 @@ export default function App() {
     const running = Boolean(liveSession?.isProgramActive);
     if (running) {
       const ok = await showAppConfirm(
-        'هل تريد إنهاء البرنامج المباشر وتصفير التمارين وإغلاق دخول الطلاب؟',
+        'هل تريد إنهاء البرنامج المباشر وتصفير التمارين وإغلاق دخول الطلاب وحفظ النتائج النهائية في ورقة الحضور؟',
         'إنهاء البرنامج',
         'warning',
         'نعم، إنهاء'
       );
       if (!ok) return;
+    } else {
+      const check = validateSpokeProgramSelection(liveSessionRef.current || liveSession);
+      if (check.needsConfirmation) {
+        const proceed = await showAppConfirm(
+          check.message,
+          'تأكيد البرنامج والفصل',
+          'warning',
+          'بدء البرنامج الآن',
+          'تراجع للتعديل'
+        );
+        if (!proceed) return;
+      }
     }
     setIsTogglingProgram(true);
     try {
@@ -524,9 +538,9 @@ export default function App() {
         await endLiveProgram();
         showProgramNotice('تم إنهاء البرنامج وإغلاق القاعة بنجاح ✅');
 
-        // 2. Dispatch automated Telegram thank-you + absent notices in background (guarded by multi-device lock)
+        // 2. Finalize attendance sheet + collect scores + dispatch localized Telegram results in background
         if (snapshotBeforeEnd) {
-          void dispatchProgramEndTelegramNotifications({
+          void finalizeAttendanceAndSendEndTelegram({
             stateSnapshot: snapshotBeforeEnd,
             connectedStudentsSnapshot: connectedBeforeEnd,
             onNotice: showProgramNotice,
@@ -536,6 +550,9 @@ export default function App() {
         const res = await startLiveProgram();
         if (res.success && res.state) {
           showProgramNotice(`تم بدء البرنامج المباشر بنجاح (رمز الدخول: ${res.pin || '---'}) ✅`);
+          void syncAttendanceRosterForSession({
+            stateSnapshot: res.state,
+          }).catch(() => {});
           void dispatchProgramStartTelegramNotifications({
             stateSnapshot: res.state,
             pinOverride: res.pin,

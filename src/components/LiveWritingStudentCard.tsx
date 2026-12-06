@@ -92,6 +92,52 @@ function extractArabicGlyphFallback(title: string): string {
   return raw;
 }
 
+function getCleanWritingAudioPrompt(arabicAudioText?: string, title?: string): string {
+  const preferred = String(arabicAudioText || '').trim();
+  const extractArabic = (src: string) => {
+    const matches = src.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\s،؛؟!.ـ]+/g);
+    return matches ? matches.join(' ').replace(/\s+/g, ' ').trim() : '';
+  };
+  if (preferred) {
+    const arOnly = extractArabic(preferred);
+    return arOnly || preferred;
+  }
+  const rawTitle = String(title || '').trim();
+  const parenMatch = rawTitle.match(/\(([^)]+)\)/);
+  if (parenMatch && parenMatch[1]) {
+    const inside = extractArabic(parenMatch[1]);
+    if (inside) return inside;
+  }
+  const arFromTitle = extractArabic(rawTitle);
+  return arFromTitle || rawTitle;
+}
+
+function unwrapFriendlyAiError(raw: string | undefined, lang: 'ar' | 'th' | 'en'): string {
+  const txt = String(raw || '').trim();
+  if (!txt) {
+    return lang === 'th'
+      ? 'ไม่สามารถประเมินการเขียนได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง'
+      : lang === 'en'
+      ? 'Could not evaluate writing right now. Please try again.'
+      : 'تعذر تقييم الكتابة حالياً. يرجى المحاولة مرة أخرى.';
+  }
+  const lower = txt.toLowerCase();
+  if (
+    txt.startsWith('{') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('429') ||
+    lower.includes('rate-limit')
+  ) {
+    return lang === 'th'
+      ? 'ระบบ AI ถูกใช้งานเต็มโควตาชั่วคราว กรุณารอสักครู่แล้วกดส่งอีกครั้ง'
+      : lang === 'en'
+      ? 'AI evaluation quota is temporarily busy. Please wait a moment and try submitting again.'
+      : 'تم بلوغ الحد اليومي المؤقت لنموذج الذكاء الاصطناعي حالياً. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.';
+  }
+  return txt;
+}
+
 function drawStrokesOnContext(
   ctx: CanvasRenderingContext2D,
   strokes: WritingStroke[],
@@ -689,9 +735,7 @@ export default function LiveWritingStudentCard({
       });
 
       if (!aiRes.success || !aiRes.evaluation) {
-        setEvalError(
-          aiRes.error || 'تعذر تقييم الكتابة حالياً. يرجى المحاولة مرة أخرى.'
-        );
+        setEvalError(unwrapFriendlyAiError(aiRes.error, language));
         return;
       }
 
@@ -895,7 +939,9 @@ export default function LiveWritingStudentCard({
 
           <button
             type="button"
-            onClick={() => playSpokenPrompt(lesson.arabicAudioText || lesson.title)}
+            onClick={() =>
+              playSpokenPrompt(getCleanWritingAudioPrompt(lesson.arabicAudioText, lesson.title))
+            }
             className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition cursor-pointer shrink-0 ${
               isPlayingAudio
                 ? 'bg-amber-500 text-slate-950'
@@ -1165,19 +1211,6 @@ export default function LiveWritingStudentCard({
                       preserveAspectRatio="none"
                       className="absolute inset-0 w-full h-full pointer-events-none z-20"
                     >
-                      <defs>
-                        <marker
-                          id={`arrow_${activeExercise.roundId}`}
-                          viewBox="0 0 10 10"
-                          refX="6"
-                          refY="5"
-                          markerWidth="4"
-                          markerHeight="4"
-                          orient="auto-start-reverse"
-                        >
-                          <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#0284c7" />
-                        </marker>
-                      </defs>
                       {stepsList.map((st) => {
                         const sx = st.startX * 100;
                         const sy = st.startY * 100;
@@ -1185,17 +1218,6 @@ export default function LiveWritingStudentCard({
                         const ey = st.endY * 100;
                         return (
                           <g key={st.id || st.stepNumber}>
-                            <line
-                              x1={sx}
-                              y1={sy}
-                              x2={ex}
-                              y2={ey}
-                              stroke="#0284c7"
-                              strokeWidth="0.7"
-                              strokeDasharray="1.8 1.2"
-                              markerEnd={`url(#arrow_${activeExercise.roundId})`}
-                              opacity="0.85"
-                            />
                             <circle
                               cx={ex}
                               cy={ey}

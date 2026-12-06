@@ -30,6 +30,7 @@ import {
   formatTelegramTemplate,
   isRegistrantActiveStatus,
   matchRegistrantToSelection,
+  recordStudentAttendanceOnJoin,
   resolveLocalizedTemplateString,
 } from '../lib/attendanceTelegramUtils';
 import { computeVoteAnalytics, isExtraDetailsComplete } from '../lib/voteAnalytics';
@@ -1168,6 +1169,14 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
         localStorage.setItem('liveStudentSheet', cleanSheet);
         localStorage.setItem('loggedInUsername', cleanUser);
         localStorage.setItem('loggedInSheetNumber', cleanSheet);
+
+        // Record student attendance in Firestore & Google Sheet ('الحضور')
+        void recordStudentAttendanceOnJoin({
+          stateSnapshot: res.state,
+          studentName: cleanUser,
+          sheetNumber: cleanSheet,
+          preferredLang: language as 'ar' | 'th' | 'en',
+        }).catch(() => {});
 
         // Fire automatic Telegram #2 confirmation if enabled
         void triggerStudentLoginTelegram(cleanUser, cleanSheet, res.state);

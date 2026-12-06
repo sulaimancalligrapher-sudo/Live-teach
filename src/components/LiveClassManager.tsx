@@ -30,8 +30,10 @@ import {
 import LiveChatModal from './LiveChatModal';
 import { showAppAlert, showAppConfirm } from './AppDialog';
 import {
-  dispatchProgramEndTelegramNotifications,
   dispatchProgramStartTelegramNotifications,
+  finalizeAttendanceAndSendEndTelegram,
+  syncAttendanceRosterForSession,
+  validateSpokeProgramSelection,
 } from '../lib/attendanceTelegramUtils';
 
 interface LiveClassManagerProps {
@@ -859,12 +861,27 @@ export default function LiveClassManager({
       return;
     }
 
+    const check = validateSpokeProgramSelection(sessionStateRef.current || sessionState);
+    if (check.needsConfirmation) {
+      const proceed = await showAppConfirm(
+        check.message,
+        'تأكيد البرنامج والفصل',
+        'warning',
+        'بدء البرنامج الآن',
+        'تراجع للتعديل'
+      );
+      if (!proceed) return;
+    }
+
     setIsTogglingProgram(true);
     try {
       const res = await startLiveProgram();
       if (res.success && res.state) {
         setSessionState(res.state);
         setProgramToast(`تم بدء البرنامج وتوليد رمز الحضور (${res.pin}) بنجاح 🚀`);
+        void syncAttendanceRosterForSession({
+          stateSnapshot: res.state,
+        }).catch(() => {});
         void dispatchProgramStartTelegramNotifications({
           stateSnapshot: res.state,
           pinOverride: res.pin,
@@ -904,9 +921,9 @@ export default function LiveClassManager({
       setProgramToast('تم إنهاء البرنامج وإغلاق القاعة لجميع المشتركين بنجاح 🛑');
       setTimeout(() => setProgramToast(null), 5000);
 
-      // 3. Dispatch automated Telegram thank-you & absent summary + Google Sheets auto-save in background
+      // 3. Finalize attendance sheet + collect scores + dispatch localized Telegram results in background
       if (latestState) {
-        void dispatchProgramEndTelegramNotifications({
+        void finalizeAttendanceAndSendEndTelegram({
           stateSnapshot: latestState,
           connectedStudentsSnapshot: connectedBeforeEnd,
           onNotice: (txt) => {

@@ -121,8 +121,10 @@ import { NativePdfViewer } from './NativePdfViewer';
 import QuizManagerPanel from './QuizManagerPanel';
 import { showAppConfirm } from './AppDialog';
 import {
-  dispatchProgramEndTelegramNotifications,
   dispatchProgramStartTelegramNotifications,
+  finalizeAttendanceAndSendEndTelegram,
+  syncAttendanceRosterForSession,
+  validateSpokeProgramSelection,
 } from '../lib/attendanceTelegramUtils';
 
 interface LiveDirectManagerProps {
@@ -909,6 +911,18 @@ export default function LiveDirectManager({
       return;
     }
 
+    const check = validateSpokeProgramSelection(sessionState);
+    if (check.needsConfirmation) {
+      const proceed = await showAppConfirm(
+        check.message,
+        'تأكيد البرنامج والفصل',
+        'warning',
+        'بدء البرنامج الآن',
+        'تراجع للتعديل'
+      );
+      if (!proceed) return;
+    }
+
     setIsTogglingProgram(true);
     try {
       const res = await startLiveProgram();
@@ -924,6 +938,9 @@ export default function LiveDirectManager({
         }
         showNotice(`تم بدء الحصة المباشرة بنجاح! رمز الحضور للطلاب هو (${res.pin}) `, 'success');
         if (res.state) {
+          void syncAttendanceRosterForSession({
+            stateSnapshot: res.state,
+          }).catch(() => {});
           void dispatchProgramStartTelegramNotifications({
             stateSnapshot: res.state,
             pinOverride: res.pin,
@@ -1235,9 +1252,9 @@ export default function LiveDirectManager({
       await finishLiveSession().catch(() => {});
       showNotice('تم إنهاء الحصة المباشرة وإغلاق القاعة وتحديث الشاشة بنجاح ', 'success');
 
-      // 2. Dispatch automated Telegram thank-you & absent summary in background
+      // 2. Finalize attendance sheet + collect scores + dispatch localized Telegram results in background
       if (snapshotBeforeEnd) {
-        void dispatchProgramEndTelegramNotifications({
+        void finalizeAttendanceAndSendEndTelegram({
           stateSnapshot: snapshotBeforeEnd,
           connectedStudentsSnapshot: connectedBeforeEnd,
           onNotice: (txt, tp) => showNotice(txt, tp || 'info'),

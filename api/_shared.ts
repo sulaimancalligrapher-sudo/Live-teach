@@ -288,6 +288,142 @@ export function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+export function getGeminiTtsClient(): GoogleGenAI | null {
+  const env = (globalThis as any).process?.env || {};
+  const apiKey = String(
+    env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY || ''
+  ).trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+}
+
+function pcmBase64ToWavBase64(pcmBase64: string, sampleRate = 24000, channels = 1, bitsPerSample = 16): string {
+  const bufObj = (globalThis as any).Buffer;
+  if (!bufObj) return pcmBase64;
+  const pcmBuf: Buffer = bufObj.from(pcmBase64, 'base64');
+  // Already has RIFF/WAVE header
+  if (pcmBuf.length >= 12 && pcmBuf.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return pcmBase64;
+  }
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = bufObj.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcmBuf.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcmBuf.length, 40);
+  return bufObj.concat([header, pcmBuf]).toString('base64');
+}
+
+export async function synthesizeSpeechWithGeminiAndFallback(params: {
+  text: string;
+  lang: 'ar' | 'th' | 'en';
+}): Promise<
+  | { success: true; audioDataUrl: string; source: 'gemini-tts' | 'google-tts' }
+  | { success: false; fallback: 'browser' }
+> {
+  const cleanText = String(params.text || '').trim().slice(0, 600);
+  if (!cleanText) return { success: false, fallback: 'browser' };
+
+  const safeLang: 'ar' | 'th' | 'en' =
+    params.lang === 'th' ? 'th' : params.lang === 'en' ? 'en' : 'ar';
+  const langLabel =
+    safeLang === 'th' ? 'Thai' : safeLang === 'en' ? 'English' : 'Arabic';
+
+  // 1. Primary: Gemini 3.8 Flash Lite TTS on v1beta with speechMetadata (only cleanText is spoken!)
+  const ttsAi = getGeminiTtsClient();
+  if (ttsAi) {
+    try {
+      const response = await ttsAi.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: cleanText,
+                speechMetadata: {
+                  style: `Clear, natural ${langLabel} pronunciation at a comfortable classroom pace`,
+                },
+              } as any,
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: 'Kore' },
+            },
+          },
+        },
+      });
+      const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      if (inlineData?.data) {
+        const rawMime = String(inlineData.mimeType || 'audio/wav').toLowerCase();
+        const needsWavWrap =
+          rawMime.includes('pcm') || rawMime.includes('l16') || !rawMime.includes('wav');
+        const wavB64 = needsWavWrap
+          ? pcmBase64ToWavBase64(inlineData.data)
+          : inlineData.data;
+        const mime = needsWavWrap ? 'audio/wav' : inlineData.mimeType || 'audio/wav';
+        return {
+          success: true,
+          audioDataUrl: `data:${mime};base64,${wavB64}`,
+          source: 'gemini-tts',
+        };
+      }
+    } catch (err: any) {
+      console.warn('Gemini TTS error (falling back cleanly):', err?.message || err);
+    }
+  }
+
+  // 2. Fallback: Google Translate TTS audio/mpeg proxy
+  try {
+    const gttsChunk = cleanText.slice(0, 200);
+    const gttsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${safeLang}&q=${encodeURIComponent(
+      gttsChunk
+    )}`;
+    const audioRes = await fetch(gttsUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; aistudio-build/1.0)',
+      },
+    });
+    if (audioRes.ok) {
+      const arrBuf = await audioRes.arrayBuffer();
+      if (arrBuf.byteLength > 256) {
+        const b64 = (globalThis as any).Buffer
+          ? (globalThis as any).Buffer.from(arrBuf).toString('base64')
+          : '';
+        if (b64) {
+          return {
+            success: true,
+            audioDataUrl: `data:audio/mpeg;base64,${b64}`,
+            source: 'google-tts',
+          };
+        }
+      }
+    }
+  } catch {}
+
+  return { success: false, fallback: 'browser' };
+}
+
 export async function translateViaGoogleFree(
   text: string,
   targetLang: 'th' | 'en'
@@ -380,6 +516,92 @@ function getLocalizedGradeLabelServer(score: number, lang: 'ar' | 'th' | 'en'): 
   if (score >= 65) return 'Good';
   if (score >= 50) return 'Fair';
   return 'Needs Retry';
+}
+
+const EVAL_MODEL_CASCADE: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+];
+
+function extractGeminiHttpStatus(err: any): number {
+  const direct = Number(err?.status || err?.code || err?.error?.code || 0);
+  if (direct >= 400 && direct < 600) return direct;
+  const msg = String(err?.message || '');
+  if (msg.includes('429') || /RESOURCE_EXHAUSTED|quota|rate[- ]limit/i.test(msg)) {
+    return 429;
+  }
+  if (msg.includes('503') || /UNAVAILABLE|overloaded/i.test(msg)) {
+    return 503;
+  }
+  return 500;
+}
+
+function isRetryableGeminiCascadeError(err: any): boolean {
+  const status = extractGeminiHttpStatus(err);
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function formatFriendlyGeminiErrorMessage(err: any, lang: 'ar' | 'th' | 'en', fallbackAr: string): string {
+  const status = extractGeminiHttpStatus(err);
+  if (status === 429) {
+    if (lang === 'th') {
+      return 'โควตาการใช้งาน AI ฟรีรายวันเต็มชั่วคราว กรุณาลองใหม่ภายหลัง หรือเปิดใช้งาน Billing / คีย์แบบชำระเงินใน Settings > Secrets';
+    }
+    if (lang === 'en') {
+      return 'Free-tier AI daily quota has been reached. Please retry later or enable billing for your key in project Settings > Secrets.';
+    }
+    return 'تم استهلاك الحد اليومي المجاني لخدمة التقييم الذكي مؤقتاً. يرجى المحاولة لاحقاً أو تفعيل الفوترة للمفتاح في إعدادات المشروع (Settings > Secrets).';
+  }
+
+  let rawMsg = String(err?.message || '').trim();
+  if (rawMsg.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawMsg);
+      rawMsg = String(parsed?.error?.message || parsed?.message || rawMsg).trim();
+    } catch {}
+  }
+
+  if (!rawMsg || rawMsg.length > 260) {
+    if (lang === 'th') return 'ไม่สามารถประเมินผลด้วย AI ได้ในขณะนี้ กรุณาลองใหม่อีกครั้ง';
+    if (lang === 'en') return 'Unable to evaluate with AI right now. Please try again.';
+    return fallbackAr;
+  }
+  return rawMsg;
+}
+
+async function generateWithModelCascade(
+  ai: GoogleGenAI,
+  requestBase: {
+    contents: any;
+    responseSchema: Record<string, any>;
+  }
+) {
+  let lastErr: any = null;
+  for (let i = 0; i < EVAL_MODEL_CASCADE.length; i += 1) {
+    const candidate = EVAL_MODEL_CASCADE[i];
+    try {
+      return await ai.models.generateContent({
+        model: candidate.model,
+        contents: requestBase.contents,
+        config: {
+          thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: requestBase.responseSchema,
+        },
+      });
+    } catch (err: any) {
+      lastErr = err;
+      const hasNext = i < EVAL_MODEL_CASCADE.length - 1;
+      if (hasNext && isRetryableGeminiCascadeError(err)) {
+        console.warn(
+          `Gemini evaluation model ${candidate.model} failed (${extractGeminiHttpStatus(err)}), failing over to next model...`
+        );
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error('All Gemini evaluation models failed');
 }
 
 export async function evaluatePronunciationWithGemini(params: {
@@ -507,17 +729,12 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
       requiredFields.push('feedbackLocalized', 'makhrajAdviceLocalized');
     }
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateWithModelCascade(ai, {
       contents: { parts },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: schemaProps,
-          required: requiredFields,
-        },
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: schemaProps,
+        required: requiredFields,
       },
     });
 
@@ -567,13 +784,17 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
       },
     };
   } catch (err: any) {
-    const status = Number(err?.status || err?.code || 500);
+    const status = extractGeminiHttpStatus(err);
     const retryable = status === 429 || status >= 500;
     console.warn('evaluatePronunciationWithGemini error:', err?.message || err);
     return {
       success: false,
-      statusCode: status >= 400 && status < 600 ? status : 500,
-      error: err?.message || 'تعذر تقييم التسجيل الصوتي عبر Gemini',
+      statusCode: status,
+      error: formatFriendlyGeminiErrorMessage(
+        err,
+        studentLang,
+        'تعذر تقييم التسجيل الصوتي عبر Gemini حالياً. يرجى المحاولة مرة أخرى.'
+      ),
       retryable,
     };
   }
@@ -694,8 +915,7 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
       requiredFields.push('feedbackLocalized', 'strokeAdviceLocalized');
     }
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateWithModelCascade(ai, {
       contents: {
         parts: [
           {
@@ -707,14 +927,10 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
           { text: promptText },
         ],
       },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: schemaProps,
-          required: requiredFields,
-        },
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: schemaProps,
+        required: requiredFields,
       },
     });
 
@@ -757,13 +973,17 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
       },
     };
   } catch (err: any) {
-    const status = Number(err?.status || err?.code || 500);
+    const status = extractGeminiHttpStatus(err);
     const retryable = status === 429 || status >= 500;
     console.warn('evaluateWritingWithGemini error:', err?.message || err);
     return {
       success: false,
-      statusCode: status >= 400 && status < 600 ? status : 500,
-      error: err?.message || 'تعذر تقييم الكتابة عبر Gemini',
+      statusCode: status,
+      error: formatFriendlyGeminiErrorMessage(
+        err,
+        studentLang,
+        'تعذر تقييم الكتابة عبر Gemini حالياً. يرجى المحاولة مرة أخرى.'
+      ),
       retryable,
     };
   }

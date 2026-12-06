@@ -345,6 +345,7 @@ export interface LiveAttendanceTelegramSettings {
   absenceIntervalMinutes: number;
   absenceMaxWarnings: number;
   sendThankYouOnEnd?: boolean;
+  includeResultsOnEnd?: boolean;
   sendAbsentSummaryOnEnd: boolean;
   sendLanguageMode?: TelegramSendLanguageMode;
   customStartTemplate?: string;
@@ -1157,4 +1158,29 @@ export interface LiveExerciseSheetRecord {
   notes?: string;
   dailyScoresJson?: string;
 }
+
+export interface LiveAttendanceRecord {
+  id: string;
+  sessionId: string;
+  dateStr: string;
+  rosterSource: 'spoke_registrants' | 'settings' | 'open';
+  programId: string;
+  programName: string;
+  classroomId: string;
+  classroomName: string;
+  studentKey: string;
+  studentId: string;
+  studentName: string;
+  preferredLang?: 'ar' | 'th' | 'en';
+  status: 'حاضر' | 'غائب';
+  joinedAt?: number | null;
+  joinedTimeStr?: string;
+  exercisesSolvedCount: number;
+  averageScore: number | null;
+  finalEvaluation: string;
+  answersDetails: string;
+  telegramStatus?: string;
+  updatedAt: number;
+}
+
 

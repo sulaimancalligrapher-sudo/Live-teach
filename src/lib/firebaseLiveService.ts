@@ -10,7 +10,9 @@ import {
   collection,
   query,
   limit,
-  where
+  where,
+  writeBatch,
+  deleteDoc
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { 
@@ -47,6 +49,7 @@ import {
   LiveExerciseSubmissionRecord,
   LiveExerciseType,
   LiveDailyStudentScoreRecord,
+  LiveAttendanceRecord,
   SpokeMatchingPair,
   SpokePronunciationItem,
   SpokeWritingLesson,
@@ -63,6 +66,7 @@ const VOTING_VOTES_COL = collection(db, 'live_sessions', 'voting', 'votes');
 const LIVE_EXERCISE_DOC_REF = doc(db, 'live_sessions', 'live_exercise');
 const LIVE_EXERCISE_SUBMISSIONS_COL = collection(db, 'live_sessions', 'live_exercise', 'submissions');
 const LIVE_DAILY_SCORES_COL = collection(db, 'live_sessions', 'live_exercise', 'daily_scores');
+export const LIVE_ATTENDANCE_COL = collection(db, 'live_sessions', 'live_attendance', 'records');
 
 const PRESENCE_ACTIVE_WINDOW_MS = 90_000;
 
@@ -188,6 +192,7 @@ export const defaultLiveAttendanceConfig: LiveAttendanceConfig = {
     absenceIntervalMinutes: 10,
     absenceMaxWarnings: 2,
     sendThankYouOnEnd: false,
+    includeResultsOnEnd: true,
     sendAbsentSummaryOnEnd: false,
     sendLanguageMode: 'ar',
     customStartTemplate: '',
@@ -266,6 +271,7 @@ function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
       absenceIntervalMinutes: Math.max(1, Number(tg.absenceIntervalMinutes || 10)),
       absenceMaxWarnings: Math.max(1, Number(tg.absenceMaxWarnings || 2)),
       sendThankYouOnEnd: Boolean(tg.sendThankYouOnEnd),
+      includeResultsOnEnd: tg.includeResultsOnEnd !== false,
       sendAbsentSummaryOnEnd: Boolean(tg.sendAbsentSummaryOnEnd),
       sendLanguageMode: sanitizeSendLangMode(tg.sendLanguageMode),
       customStartTemplate: String(tg.customStartTemplate || ''),
@@ -4305,6 +4311,253 @@ export function subscribeToLiveDailyStudentScores(
     }
   );
 }
+
+export function buildAttendanceStudentKey(studentId?: string, studentName?: string): string {
+  const cleanId = String(studentId || '').trim();
+  const cleanName = normalizeArabicText(String(studentName || '')) || String(studentName || '').trim().toLowerCase();
+  if (cleanId && cleanName) return `${cleanId}__${cleanName}`;
+  return cleanId || cleanName || 'guest';
+}
+
+function getAttendanceDocId(sessionId: string, studentKey: string): string {
+  return `${sessionId}__${studentKey}`.replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, '_').slice(0, 140);
+}
+
+export async function getSessionDailyScoresOnce(
+  sessionId: string
+): Promise<LiveDailyStudentScoreRecord[]> {
+  try {
+    const q = sessionId
+      ? query(LIVE_DAILY_SCORES_COL, where('sessionId', '==', sessionId))
+      : query(LIVE_DAILY_SCORES_COL, limit(300));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => ({ ...(d.data() as LiveDailyStudentScoreRecord), id: d.id }));
+  } catch (err) {
+    console.warn('getSessionDailyScoresOnce warning:', err);
+    return [];
+  }
+}
+
+export async function getSessionAttendanceRecordsOnce(
+  sessionId: string
+): Promise<LiveAttendanceRecord[]> {
+  try {
+    const q = sessionId
+      ? query(LIVE_ATTENDANCE_COL, where('sessionId', '==', sessionId))
+      : query(LIVE_ATTENDANCE_COL, limit(400));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => ({ ...(d.data() as LiveAttendanceRecord), id: d.id }))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  } catch (err) {
+    console.warn('getSessionAttendanceRecordsOnce warning:', err);
+    return [];
+  }
+}
+
+export function subscribeToSessionAttendanceRecords(
+  sessionId: string,
+  onUpdate: (records: LiveAttendanceRecord[]) => void
+): () => void {
+  const q = sessionId
+    ? query(LIVE_ATTENDANCE_COL, where('sessionId', '==', sessionId))
+    : query(LIVE_ATTENDANCE_COL, limit(300));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ ...(d.data() as LiveAttendanceRecord), id: d.id }))
+        .sort((a, b) => {
+          if (a.status !== b.status) return a.status === 'حاضر' ? -1 : 1;
+          return (a.studentName || '').localeCompare(b.studentName || '', 'ar');
+        });
+      onUpdate(list);
+    },
+    (err) => {
+      console.warn('Attendance records listener warning:', err);
+    }
+  );
+}
+
+export async function syncSessionAttendanceRosterFirestore(params: {
+  sessionId: string;
+  dateStr: string;
+  rosterSource: 'spoke_registrants' | 'settings' | 'open';
+  programId: string;
+  programName: string;
+  classroomId: string;
+  classroomName: string;
+  students: Array<{
+    studentId: string;
+    studentName: string;
+    preferredLang?: 'ar' | 'th' | 'en';
+    status?: 'حاضر' | 'غائب';
+    joinedAt?: number | null;
+    joinedTimeStr?: string;
+  }>;
+}): Promise<{ count: number; records: LiveAttendanceRecord[] }> {
+  const existingSnap = await getDocs(
+    query(LIVE_ATTENDANCE_COL, where('sessionId', '==', params.sessionId))
+  );
+  const existingMap = new Map<string, LiveAttendanceRecord>();
+  existingSnap.docs.forEach((d) => {
+    const data = d.data() as LiveAttendanceRecord;
+    existingMap.set(d.id, { ...data, id: d.id });
+  });
+
+  const now = Date.now();
+  const desiredDocs = new Map<string, LiveAttendanceRecord>();
+
+  for (const stu of params.students) {
+    const cleanName = String(stu.studentName || '').trim();
+    const cleanId = String(stu.studentId || '').trim();
+    if (!cleanName && !cleanId) continue;
+    const studentKey = buildAttendanceStudentKey(cleanId, cleanName);
+    const docId = getAttendanceDocId(params.sessionId, studentKey);
+    const prev = existingMap.get(docId);
+
+    const isAlreadyPresent = prev?.status === 'حاضر' || stu.status === 'حاضر';
+    const joinedAt = prev?.joinedAt ?? stu.joinedAt ?? null;
+    const joinedTimeStr = prev?.joinedTimeStr || stu.joinedTimeStr || '';
+
+    desiredDocs.set(docId, {
+      id: docId,
+      sessionId: params.sessionId,
+      dateStr: params.dateStr,
+      rosterSource: params.rosterSource,
+      programId: params.programId,
+      programName: params.programName,
+      classroomId: params.classroomId,
+      classroomName: params.classroomName,
+      studentKey,
+      studentId: cleanId,
+      studentName: cleanName,
+      preferredLang: stu.preferredLang || prev?.preferredLang || 'ar',
+      status: isAlreadyPresent ? 'حاضر' : 'غائب',
+      joinedAt,
+      joinedTimeStr,
+      exercisesSolvedCount: prev?.exercisesSolvedCount ?? 0,
+      averageScore: prev?.averageScore ?? null,
+      finalEvaluation: prev?.finalEvaluation || '',
+      answersDetails: prev?.answersDetails || '',
+      telegramStatus: prev?.telegramStatus || '',
+      updatedAt: now,
+    });
+  }
+
+  // Delete obsolete absent docs when program/classroom changed, while keeping present students
+  const deleteIds: string[] = [];
+  existingSnap.docs.forEach((d) => {
+    if (!desiredDocs.has(d.id)) {
+      const data = d.data() as LiveAttendanceRecord;
+      if (data.status !== 'حاضر') {
+        deleteIds.push(d.id);
+      }
+    }
+  });
+
+  const ops: Array<{ type: 'set'; id: string; data: LiveAttendanceRecord } | { type: 'del'; id: string }> = [
+    ...deleteIds.map((id) => ({ type: 'del' as const, id })),
+    ...Array.from(desiredDocs.entries()).map(([id, data]) => ({ type: 'set' as const, id, data })),
+  ];
+
+  for (let i = 0; i < ops.length; i += 400) {
+    const chunk = ops.slice(i, i + 400);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      const ref = doc(LIVE_ATTENDANCE_COL, op.id);
+      if (op.type === 'del') {
+        batch.delete(ref);
+      } else {
+        batch.set(ref, op.data, { merge: true });
+      }
+    }
+    await batch.commit();
+  }
+
+  const allRecords = Array.from(desiredDocs.values());
+  return { count: allRecords.length, records: allRecords };
+}
+
+export async function markStudentAttendancePresentFirestore(params: {
+  sessionId: string;
+  dateStr: string;
+  rosterSource: 'spoke_registrants' | 'settings' | 'open';
+  programId: string;
+  programName: string;
+  classroomId: string;
+  classroomName: string;
+  studentId: string;
+  studentName: string;
+  preferredLang?: 'ar' | 'th' | 'en';
+  joinedAt: number;
+  joinedTimeStr: string;
+}): Promise<void> {
+  if (!params.sessionId || !params.studentName) return;
+  const studentKey = buildAttendanceStudentKey(params.studentId, params.studentName);
+  const exactDocId = getAttendanceDocId(params.sessionId, studentKey);
+
+  // Also check if an existing record in the same session matches by sheetNumber or normalized name
+  const existingSnap = await getDocs(
+    query(LIVE_ATTENDANCE_COL, where('sessionId', '==', params.sessionId))
+  );
+  const normTargetName = normalizeArabicText(params.studentName);
+  const cleanTargetId = String(params.studentId || '').trim();
+  const matchedDoc = existingSnap.docs.find((d) => {
+    if (d.id === exactDocId) return true;
+    const data = d.data() as LiveAttendanceRecord;
+    if (cleanTargetId && String(data.studentId || '').trim() === cleanTargetId) return true;
+    if (normTargetName && normalizeArabicText(data.studentName || '') === normTargetName) return true;
+    return false;
+  });
+
+  const targetRef = matchedDoc ? matchedDoc.ref : doc(LIVE_ATTENDANCE_COL, exactDocId);
+  const prev = matchedDoc ? (matchedDoc.data() as LiveAttendanceRecord) : null;
+
+  await setDoc(
+    targetRef,
+    {
+      id: targetRef.id,
+      sessionId: params.sessionId,
+      dateStr: params.dateStr,
+      rosterSource: prev?.rosterSource || params.rosterSource,
+      programId: prev?.programId || params.programId,
+      programName: prev?.programName || params.programName,
+      classroomId: prev?.classroomId || params.classroomId,
+      classroomName: prev?.classroomName || params.classroomName,
+      studentKey: prev?.studentKey || studentKey,
+      studentId: cleanTargetId || prev?.studentId || '',
+      studentName: params.studentName || prev?.studentName || '',
+      preferredLang: params.preferredLang || prev?.preferredLang || 'ar',
+      status: 'حاضر',
+      joinedAt: prev?.joinedAt || params.joinedAt,
+      joinedTimeStr: prev?.joinedTimeStr || params.joinedTimeStr,
+      exercisesSolvedCount: prev?.exercisesSolvedCount ?? 0,
+      averageScore: prev?.averageScore ?? null,
+      finalEvaluation: prev?.finalEvaluation || '',
+      answersDetails: prev?.answersDetails || '',
+      updatedAt: Date.now(),
+    },
+    { merge: true }
+  );
+}
+
+export async function finalizeSessionAttendanceFirestore(params: {
+  sessionId: string;
+  records: LiveAttendanceRecord[];
+}): Promise<void> {
+  if (!params.sessionId || params.records.length === 0) return;
+  for (let i = 0; i < params.records.length; i += 400) {
+    const chunk = params.records.slice(i, i + 400);
+    const batch = writeBatch(db);
+    for (const rec of chunk) {
+      const ref = doc(LIVE_ATTENDANCE_COL, rec.id || getAttendanceDocId(params.sessionId, rec.studentKey));
+      batch.set(ref, { ...rec, id: ref.id, updatedAt: Date.now() }, { merge: true });
+    }
+    await batch.commit();
+  }
+}
+
 
 
 

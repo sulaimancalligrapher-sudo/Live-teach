@@ -329,6 +329,13 @@ function RUN_SETUP_VOTES_SHEET() {
   return res;
 }
 
+// 9. إنشاء وتهيئة ورقة (الحضور) المستقلة بنقرة واحدة
+function RUN_SETUP_ATTENDANCE_SHEET() {
+  var res = setupAttendanceSheet();
+  Logger.log('نتيجة تهيئة ورقة الحضور: ' + JSON.stringify(res));
+  return res;
+}
+
 function doGet(e) {
   var action = (e && e.parameter) ? e.parameter.action : '';
   var response;
@@ -410,6 +417,10 @@ function doGet(e) {
       response = getAllSettingsStudents();
     } else if (action === 'setupTelegramSheets') {
       response = setupTelegramSheets();
+    } else if (action === 'setupAttendanceSheet') {
+      response = setupAttendanceSheet();
+    } else if (action === 'getSessionAttendanceRecords') {
+      response = getSessionAttendanceRecords(e.parameter.sessionId || '');
     } else if (action === 'simulateTelegramWebhook') {
       var sheetNum = (e.parameter && e.parameter.sheetNumber) ? e.parameter.sheetNumber : '222';
       var simUpdate = {
@@ -590,6 +601,16 @@ function doPost(e) {
       response = getLiveExerciseResults();
     } else if (action === 'saveLiveExerciseResult') {
       response = saveLiveExerciseResult(payload.record || payload);
+    } else if (action === 'setupAttendanceSheet') {
+      response = setupAttendanceSheet();
+    } else if (action === 'initSessionAttendance') {
+      response = initSessionAttendance(payload);
+    } else if (action === 'markStudentAttendancePresent') {
+      response = markStudentAttendancePresent(payload);
+    } else if (action === 'finalizeSessionAttendance') {
+      response = finalizeSessionAttendance(payload);
+    } else if (action === 'getSessionAttendanceRecords') {
+      response = getSessionAttendanceRecords(payload.sessionId || '');
     } else if (action === 'translateBatch') {
       response = translateBatchGas(payload.items || []);
     } else if (action === 'translateLiveCaption') {
@@ -4897,6 +4918,366 @@ function getLiveExerciseResults() {
         notes: String(r[13] || ''),
         exerciseType: String(r[14] || 'matching'),
         dailyScoresJson: String(r[15] || '')
+      });
+    }
+    return { success: true, data: list };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+// ==========================================
+// 10. ورقة الحضور والنتائج النهائية (الحضور)
+// ==========================================
+
+function findAttendanceSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  return ss.getSheetByName('الحضور') || ss.getSheetByName('Live-Attendance');
+}
+
+function getOrCreateAttendanceSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = findAttendanceSheet();
+  var headers = [
+    'التاريخ',
+    'معرف الجلسة',
+    'المصدر',
+    'البرنامج',
+    'الفصل',
+    'رقم الطالب',
+    'اسم الطالب',
+    'حالة الحضور',
+    'وقت الحضور',
+    'عدد التمارين المحلولة',
+    'متوسط الدرجة (%)',
+    'التقييم النهائي',
+    'تفاصيل الدرجات والإجابات',
+    'حالة إرسال تيليغرام'
+  ];
+  if (!sheet) {
+    sheet = ss.insertSheet('الحضور');
+    sheet.setRightToLeft(true);
+    sheet.getRange(1, 1, 1, headers.length)
+      .setValues([headers])
+      .setFontWeight('bold')
+      .setBackground('#dcfce7');
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidth(1, 120);
+    sheet.setColumnWidth(2, 145);
+    sheet.setColumnWidth(3, 110);
+    sheet.setColumnWidth(4, 170);
+    sheet.setColumnWidth(5, 140);
+    sheet.setColumnWidth(6, 100);
+    sheet.setColumnWidth(7, 200);
+    sheet.setColumnWidth(8, 105);
+    sheet.setColumnWidth(9, 130);
+    sheet.setColumnWidth(10, 125);
+    sheet.setColumnWidth(11, 120);
+    sheet.setColumnWidth(12, 130);
+    sheet.setColumnWidth(13, 340);
+    sheet.setColumnWidth(14, 150);
+  } else {
+    var existingCols = Math.max(sheet.getLastColumn(), headers.length);
+    var firstRow = sheet.getRange(1, 1, 1, existingCols).getValues()[0];
+    for (var col = 1; col <= headers.length; col++) {
+      if (!String(firstRow[col - 1] || '').trim()) {
+        sheet.getRange(1, col).setValue(headers[col - 1]).setFontWeight('bold').setBackground('#dcfce7');
+      }
+    }
+  }
+  return sheet;
+}
+
+function setupAttendanceSheet() {
+  try {
+    getOrCreateAttendanceSheet();
+    return {
+      success: true,
+      message: 'تم إنشاء وتهيئة ورقة (الحضور) بنجاح!'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function normalizeAttendanceTextGas(val) {
+  return String(val || '')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function initSessionAttendance(payload) {
+  try {
+    var sheet = getOrCreateAttendanceSheet();
+    var sessionId = String((payload && payload.sessionId) || '').trim();
+    if (!sessionId) {
+      return { success: false, message: 'معرف الجلسة مطلوب' };
+    }
+    var dateStr = String((payload && payload.dateStr) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd'));
+    var rosterSource = String((payload && payload.rosterSource) || 'spoke_registrants');
+    var programName = String((payload && payload.programName) || '');
+    var classroomName = String((payload && payload.classroomName) || '');
+    var students = (payload && Array.isArray(payload.students)) ? payload.students : [];
+
+    // Preserve any already-present student timestamps for this sessionId before replacing session rows
+    var existingPresentMap = {};
+    var lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      var rowsToDelete = [];
+      for (var i = 0; i < vals.length; i++) {
+        if (String(vals[i][1] || '').trim() === sessionId) {
+          rowsToDelete.push(i + 2);
+          if (String(vals[i][7] || '').trim() === 'حاضر') {
+            var sid = String(vals[i][5] || '').trim();
+            var sname = normalizeAttendanceTextGas(vals[i][6]);
+            var savedInfo = {
+              status: 'حاضر',
+              joinedTimeStr: String(vals[i][8] || '')
+            };
+            if (sid) existingPresentMap['id:' + sid] = savedInfo;
+            if (sname) existingPresentMap['name:' + sname] = savedInfo;
+          }
+        }
+      }
+      for (var d = rowsToDelete.length - 1; d >= 0; d--) {
+        sheet.deleteRow(rowsToDelete[d]);
+      }
+    }
+
+    if (students.length === 0) {
+      return { success: true, count: 0, message: 'لا يوجد طلاب في القائمة المحددة' };
+    }
+
+    var newRows = [];
+    for (var j = 0; j < students.length; j++) {
+      var st = students[j] || {};
+      var stId = String(st.studentId || '').trim();
+      var stName = String(st.studentName || '').trim();
+      if (!stName && !stId) continue;
+
+      var preserved = (stId && existingPresentMap['id:' + stId]) ||
+        (stName && existingPresentMap['name:' + normalizeAttendanceTextGas(stName)]) ||
+        null;
+      var effectiveStatus = (st.status === 'حاضر' || (preserved && preserved.status === 'حاضر')) ? 'حاضر' : 'غائب';
+      var effectiveTime = String(st.joinedTimeStr || (preserved ? preserved.joinedTimeStr : '') || '');
+
+      newRows.push([
+        dateStr,
+        sessionId,
+        rosterSource,
+        programName,
+        classroomName,
+        stId,
+        stName,
+        effectiveStatus,
+        effectiveTime,
+        Number(st.exercisesSolvedCount || 0),
+        st.averageScore !== null && st.averageScore !== undefined && st.averageScore !== '' ? Number(st.averageScore) : '',
+        String(st.finalEvaluation || ''),
+        String(st.answersDetails || ''),
+        String(st.telegramStatus || '')
+      ]);
+    }
+
+    if (newRows.length > 0) {
+      var startRow = Math.max(2, sheet.getLastRow() + 1);
+      sheet.getRange(startRow, 1, newRows.length, 14).setValues(newRows);
+    }
+
+    return {
+      success: true,
+      count: newRows.length,
+      message: 'تم تهيئة قائمة الحضور (' + newRows.length + ' طالب) في ورقة الحضور بنجاح'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function markStudentAttendancePresent(payload) {
+  try {
+    var sheet = getOrCreateAttendanceSheet();
+    var sessionId = String((payload && payload.sessionId) || '').trim();
+    var studentId = String((payload && payload.studentId) || '').trim();
+    var studentName = String((payload && payload.studentName) || '').trim();
+    var joinedTimeStr = String((payload && payload.joinedTimeStr) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'hh:mm:ss a'));
+    if (!sessionId || !studentName) {
+      return { success: false, message: 'بيانات الجلسة والطالب مطلوبة' };
+    }
+
+    var normName = normalizeAttendanceTextGas(studentName);
+    var lastRow = sheet.getLastRow();
+    var matchedRowIndex = -1;
+    if (lastRow > 1) {
+      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      for (var i = vals.length - 1; i >= 0; i--) {
+        if (String(vals[i][1] || '').trim() !== sessionId) continue;
+        var rowId = String(vals[i][5] || '').trim();
+        var rowName = normalizeAttendanceTextGas(vals[i][6]);
+        if ((studentId && rowId && studentId === rowId) || (normName && rowName === normName)) {
+          matchedRowIndex = i + 2;
+          break;
+        }
+      }
+    }
+
+    if (matchedRowIndex > 1) {
+      sheet.getRange(matchedRowIndex, 8).setValue('حاضر');
+      var curTime = String(sheet.getRange(matchedRowIndex, 9).getValue() || '').trim();
+      if (!curTime) {
+        sheet.getRange(matchedRowIndex, 9).setValue(joinedTimeStr);
+      }
+    } else {
+      var dateStr = String((payload && payload.dateStr) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd'));
+      sheet.appendRow([
+        dateStr,
+        sessionId,
+        String((payload && payload.rosterSource) || 'open'),
+        String((payload && payload.programName) || ''),
+        String((payload && payload.classroomName) || ''),
+        studentId,
+        studentName,
+        'حاضر',
+        joinedTimeStr,
+        0,
+        '',
+        '',
+        '',
+        ''
+      ]);
+    }
+
+    return { success: true };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function finalizeSessionAttendance(payload) {
+  try {
+    var sheet = getOrCreateAttendanceSheet();
+    var sessionId = String((payload && payload.sessionId) || '').trim();
+    var records = (payload && Array.isArray(payload.records)) ? payload.records : [];
+    if (!sessionId) {
+      return { success: false, message: 'معرف الجلسة مطلوب' };
+    }
+
+    var dateStr = String((payload && payload.dateStr) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd'));
+    var rosterSource = String((payload && payload.rosterSource) || 'spoke_registrants');
+    var programName = String((payload && payload.programName) || '');
+    var classroomName = String((payload && payload.classroomName) || '');
+
+    var lastRow = sheet.getLastRow();
+    var rowById = {};
+    var rowByName = {};
+    if (lastRow > 1) {
+      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      for (var i = 0; i < vals.length; i++) {
+        if (String(vals[i][1] || '').trim() !== sessionId) continue;
+        var rid = String(vals[i][5] || '').trim();
+        var rname = normalizeAttendanceTextGas(vals[i][6]);
+        if (rid) rowById[rid] = i + 2;
+        if (rname) rowByName[rname] = i + 2;
+      }
+    }
+
+    var updated = 0;
+    var rowsToAppend = [];
+    for (var j = 0; j < records.length; j++) {
+      var rec = records[j] || {};
+      var stId = String(rec.studentId || '').trim();
+      var stName = String(rec.studentName || '').trim();
+      var normName = normalizeAttendanceTextGas(stName);
+      var targetRow = (stId && rowById[stId]) || (normName && rowByName[normName]) || -1;
+
+      var avgVal = (rec.averageScore !== null && rec.averageScore !== undefined && rec.averageScore !== '')
+        ? Number(rec.averageScore)
+        : '';
+
+      if (targetRow > 1) {
+        sheet.getRange(targetRow, 8, 1, 7).setValues([[
+          rec.status === 'حاضر' ? 'حاضر' : 'غائب',
+          String(rec.joinedTimeStr || sheet.getRange(targetRow, 9).getValue() || ''),
+          Number(rec.exercisesSolvedCount || 0),
+          avgVal,
+          String(rec.finalEvaluation || ''),
+          String(rec.answersDetails || ''),
+          String(rec.telegramStatus || '')
+        ]]);
+        updated++;
+      } else {
+        rowsToAppend.push([
+          dateStr,
+          sessionId,
+          rosterSource,
+          programName,
+          classroomName,
+          stId,
+          stName,
+          rec.status === 'حاضر' ? 'حاضر' : 'غائب',
+          String(rec.joinedTimeStr || ''),
+          Number(rec.exercisesSolvedCount || 0),
+          avgVal,
+          String(rec.finalEvaluation || ''),
+          String(rec.answersDetails || ''),
+          String(rec.telegramStatus || '')
+        ]);
+        updated++;
+      }
+    }
+
+    if (rowsToAppend.length > 0) {
+      var startRow = Math.max(2, sheet.getLastRow() + 1);
+      sheet.getRange(startRow, 1, rowsToAppend.length, 14).setValues(rowsToAppend);
+    }
+
+    return {
+      success: true,
+      updated: updated,
+      message: 'تم حفظ الحضور والدرجات النهائية في ورقة الحضور بنجاح'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function getSessionAttendanceRecords(sessionId) {
+  try {
+    var sheet = findAttendanceSheet();
+    if (!sheet) return { success: true, data: [], sheetMissing: true };
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) return { success: true, data: [] };
+    var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(14, sheet.getLastColumn())).getValues();
+    var targetSession = String(sessionId || '').trim();
+    var list = [];
+    for (var i = vals.length - 1; i >= 0; i--) {
+      var r = vals[i];
+      var rowSession = String(r[1] || '').trim();
+      if (targetSession && rowSession !== targetSession) continue;
+      if (!String(r[6] || '').trim() && !String(r[5] || '').trim()) continue;
+      var rawAvg = r[10];
+      list.push({
+        id: rowSession + '_' + i,
+        dateStr: String(r[0] || ''),
+        sessionId: rowSession,
+        rosterSource: String(r[2] || 'spoke_registrants'),
+        programName: String(r[3] || ''),
+        classroomName: String(r[4] || ''),
+        studentId: String(r[5] || ''),
+        studentName: String(r[6] || ''),
+        status: String(r[7] || 'غائب') === 'حاضر' ? 'حاضر' : 'غائب',
+        joinedTimeStr: String(r[8] || ''),
+        exercisesSolvedCount: Number(r[9] || 0),
+        averageScore: rawAvg !== '' && rawAvg !== null && rawAvg !== undefined ? Number(rawAvg) : null,
+        finalEvaluation: String(r[11] || ''),
+        answersDetails: String(r[12] || ''),
+        telegramStatus: String(r[13] || '')
       });
     }
     return { success: true, data: list };

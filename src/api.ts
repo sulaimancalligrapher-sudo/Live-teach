@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeDictationExercise, SpokeDictationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -4450,6 +4450,108 @@ export async function evaluateWritingDrawingApi(payload: {
     return {
       success: false,
       error: err?.message || 'تعذر الاتصال بخادم تقييم الكتابة بالذكاء الاصطناعي',
+    };
+  }
+}
+
+export async function fetchSpokeDictationApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  subjects: SpokeDictationSubject[];
+  error?: string;
+}> {
+  try {
+    const res = await fetchSpokeGetJson(webhookUrl || '', 'get_dictation');
+    if (res && res.success && Array.isArray(res.subjects)) {
+      const subjects: SpokeDictationSubject[] = res.subjects
+        .map((s: any, sIdx: number): SpokeDictationSubject => {
+          const subjectName = String(s.subjectName || s.subject || `الموضوع ${sIdx + 1}`).trim();
+          const exercises: SpokeDictationExercise[] = Array.isArray(s.exercises)
+            ? s.exercises
+                .map((ex: any, eIdx: number): SpokeDictationExercise => ({
+                  id: String(ex.id || `dict_${sIdx + 1}_${eIdx + 1}`),
+                  exerciseNumber: Number(ex.exerciseNumber || eIdx + 1),
+                  subjectName,
+                  questionText: String(ex.questionText || '').trim(),
+                  scrambledPool: String(ex.scrambledPool || '').trim(),
+                  correctAnswer: String(ex.correctAnswer || '').trim(),
+                  settingsString: String(ex.settingsString || '').trim(),
+                  durationSeconds:
+                    typeof ex.durationSeconds === 'number' ? ex.durationSeconds : 5,
+                  allowRetry: ex.allowRetry !== false,
+                  maxRetries: Math.max(0, Number(ex.maxRetries ?? 3)),
+                }))
+                .filter((ex: SpokeDictationExercise) => ex.correctAnswer !== '')
+            : [];
+          return {
+            id: String(s.id || `dict_subj_${sIdx + 1}`),
+            subjectName,
+            exercises,
+          };
+        })
+        .filter((s: SpokeDictationSubject) => s.exercises.length > 0);
+      return { success: true, subjects };
+    }
+    return {
+      success: false,
+      subjects: [],
+      error: res?.error || res?.message || 'لم يتم العثور على تمارين الإملاء في spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      subjects: [],
+      error: err?.message || 'تعذر جلب تمارين الإملاء من spoke-2',
+    };
+  }
+}
+
+export async function submitSpokeDictationAnswerApi(
+  webhookUrl: string,
+  payload: {
+    studentId?: string;
+    studentName: string;
+    subjectName: string;
+    exerciseNumber: number;
+    targetText: string;
+    studentText: string;
+    score: number;
+    grade: string;
+    formulaString: string;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanName = String(payload.studentName || '').trim();
+    const cleanId = String(payload.studentId || '').trim();
+    if (!cleanId && !cleanName) {
+      return { success: false, error: 'بيانات الطالب مطلوبة للمزامنة مع spoke-2' };
+    }
+    const postPayload = {
+      action: 'submit_dictation_answer',
+      sheetName: 'answers 3',
+      studentId: cleanId,
+      studentName: cleanName,
+      subjectName: payload.subjectName,
+      lessonSubject: payload.subjectName,
+      exerciseNumber: payload.exerciseNumber,
+      exerciseIndex: payload.exerciseNumber,
+      targetText: payload.targetText,
+      studentText: payload.studentText,
+      score: Number(payload.score || 0),
+      percentage: Number(payload.score || 0),
+      grade: payload.grade,
+      resultFormula: payload.formulaString,
+      summaryString: payload.formulaString,
+      timestamp: new Date().toISOString(),
+    };
+    const res = await fetchSpokePostJson(webhookUrl, postPayload);
+    return {
+      success: Boolean(res?.success !== false),
+      error: res?.error || res?.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر ترحيل نتيجة الإملاء إلى spoke-2',
     };
   }
 }

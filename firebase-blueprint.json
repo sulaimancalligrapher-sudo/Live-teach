@@ -103,6 +103,7 @@
       "collection": "live_sessions/live_exercise/submissions",
       "fields": {
         "roundId": { "type": "string" },
+        "exerciseType": { "type": "string", "nullable": true },
         "studentKey": { "type": "string" },
         "studentName": { "type": "string" },
         "sheetNumber": { "type": "string" },
@@ -113,6 +114,9 @@
         "wrongCount": { "type": "number" },
         "percentage": { "type": "number" },
         "formulaString": { "type": "string" },
+        "targetWord": { "type": "string", "nullable": true },
+        "typedAnswer": { "type": "string", "nullable": true },
+        "grade": { "type": "string", "nullable": true },
         "snapshotUrl": { "type": "string", "nullable": true },
         "spokeSynced": { "type": "boolean", "nullable": true },
         "submittedAt": { "type": "number" }

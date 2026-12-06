@@ -1039,7 +1039,26 @@ export interface SpokeWritingSubject {
   lessons: SpokeWritingLesson[];
 }
 
-export type LiveExerciseType = 'matching' | 'pronunciation' | 'writing';
+export interface SpokeDictationExercise {
+  id: string;
+  exerciseNumber: number;
+  subjectName?: string;
+  questionText: string;
+  scrambledPool?: string;
+  correctAnswer: string;
+  settingsString?: string;
+  durationSeconds?: number;
+  allowRetry: boolean;
+  maxRetries: number;
+}
+
+export interface SpokeDictationSubject {
+  id: string;
+  subjectName: string;
+  exercises: SpokeDictationExercise[];
+}
+
+export type LiveExerciseType = 'matching' | 'pronunciation' | 'writing' | 'dictation';
 
 export interface LiveExerciseConnectionAttempt {
   rightId: string;
@@ -1064,6 +1083,8 @@ export interface LiveExerciseActiveState {
   pairs: SpokeMatchingPair[];
   pronunciationItem?: SpokePronunciationItem | null;
   writingLesson?: SpokeWritingLesson | null;
+  dictationExercise?: SpokeDictationExercise | null;
+  dictationStrictness?: 'flexible' | 'strict';
   lockOnMistake: boolean;
   showMistakeFeedback: boolean;
   allowSmartReassign: boolean;
@@ -1100,6 +1121,7 @@ export interface LiveExerciseSubmissionRecord {
   formulaString: string;
   targetWord?: string;
   detectedWord?: string;
+  typedAnswer?: string;
   grade?: string;
   feedback?: string;
   makhrajAdvice?: string;

@@ -40,6 +40,7 @@ import VoterExtraDetailsBox from './VoterExtraDetailsBox';
 import LiveMatchingStudentCard from './LiveMatchingStudentCard';
 import LivePronunciationStudentCard from './LivePronunciationStudentCard';
 import LiveWritingStudentCard from './LiveWritingStudentCard';
+import LiveDictationStudentCard from './LiveDictationStudentCard';
 import LiveChatModal from './LiveChatModal';
 import StudentQuizView from './StudentQuizView';
 import { NativePdfViewer } from './NativePdfViewer';
@@ -2300,6 +2301,15 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
 
         {/* LIVE SPOKE-2 EXERCISE #3: WRITING WHITEBOARD CARD (Independent from Live Video Stream) */}
         <LiveWritingStudentCard
+          activeExercise={liveExerciseConfig.activeExercise}
+          spokeWebhookUrl={liveExerciseConfig.spokeWebhookUrl}
+          studentName={username}
+          sheetNumber={sheetNumber}
+          existingSubmission={myLiveExerciseSubmission}
+        />
+
+        {/* LIVE SPOKE-2 EXERCISE #4: KEYBOARD DICTATION CARD (Independent from Live Video Stream) */}
+        <LiveDictationStudentCard
           activeExercise={liveExerciseConfig.activeExercise}
           spokeWebhookUrl={liveExerciseConfig.spokeWebhookUrl}
           studentName={username}

@@ -53,7 +53,8 @@ import {
   SpokeMatchingPair,
   SpokePronunciationItem,
   SpokeWritingLesson,
-  SpokeWritingStep
+  SpokeWritingStep,
+  SpokeDictationExercise
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -3695,6 +3696,8 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
     pairs: [],
     pronunciationItem: null,
     writingLesson: null,
+    dictationExercise: null,
+    dictationStrictness: 'flexible',
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -3775,6 +3778,24 @@ function sanitizeWritingLesson(raw: any): SpokeWritingLesson | null {
   };
 }
 
+function sanitizeDictationExercise(raw: any): SpokeDictationExercise | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const correctAnswer = String(raw.correctAnswer || '').trim();
+  if (!correctAnswer) return null;
+  return {
+    id: String(raw.id || 'dict_1'),
+    exerciseNumber: Number(raw.exerciseNumber || 1),
+    subjectName: String(raw.subjectName || ''),
+    questionText: String(raw.questionText || ''),
+    scrambledPool: String(raw.scrambledPool || ''),
+    correctAnswer,
+    settingsString: String(raw.settingsString || ''),
+    durationSeconds: typeof raw.durationSeconds === 'number' ? raw.durationSeconds : 5,
+    allowRetry: raw.allowRetry !== false,
+    maxRetries: Math.max(0, Number(raw.maxRetries ?? 3)),
+  };
+}
+
 function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
   const rawEx = data?.activeExercise || {};
   const validStatus =
@@ -3789,6 +3810,8 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       ? 'pronunciation'
       : rawEx.exerciseType === 'writing'
       ? 'writing'
+      : rawEx.exerciseType === 'dictation'
+      ? 'dictation'
       : 'matching';
 
   const cleanPairs: SpokeMatchingPair[] = Array.isArray(rawEx.pairs)
@@ -3819,6 +3842,8 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       pairs: cleanPairs,
       pronunciationItem: sanitizePronunciationItem(rawEx.pronunciationItem),
       writingLesson: sanitizeWritingLesson(rawEx.writingLesson),
+      dictationExercise: sanitizeDictationExercise(rawEx.dictationExercise),
+      dictationStrictness: rawEx.dictationStrictness === 'strict' ? 'strict' : 'flexible',
       lockOnMistake: Boolean(rawEx.lockOnMistake),
       showMistakeFeedback: rawEx.showMistakeFeedback !== false,
       allowSmartReassign: rawEx.allowSmartReassign !== false,
@@ -3981,6 +4006,7 @@ export async function startLiveMatchingExercise(params: {
     pairs: cleanPairs,
     pronunciationItem: null,
     writingLesson: null,
+    dictationExercise: null,
     lockOnMistake: Boolean(params.lockOnMistake),
     showMistakeFeedback: params.showMistakeFeedback !== false,
     allowSmartReassign: params.allowSmartReassign !== false,
@@ -4042,6 +4068,7 @@ export async function startLivePronunciationExercise(params: {
     pairs: [],
     pronunciationItem: cleanItem,
     writingLesson: null,
+    dictationExercise: null,
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -4100,6 +4127,7 @@ export async function startLiveWritingExercise(params: {
     pairs: [],
     pronunciationItem: null,
     writingLesson: cleanLesson,
+    dictationExercise: null,
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -4108,6 +4136,67 @@ export async function startLiveWritingExercise(params: {
         ? params.showResultsToStudents
         : existing.activeExercise.showResultsToStudents,
     captureSnapshot: true,
+    syncToSpoke2:
+      params.syncToSpoke2 !== undefined
+        ? params.syncToSpoke2
+        : existing.activeExercise.syncToSpoke2,
+    startedAt: Date.now(),
+    closedAt: null,
+    exitedAt: null,
+  };
+
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
+    rosterSource: existing.rosterSource || 'spoke_registrants',
+    activeExercise: nextExercise,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+
+  return { success: true, roundId };
+}
+
+export async function startLiveDictationExercise(params: {
+  spokeWebhookUrl?: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  subjectName: string;
+  exerciseNumber: number;
+  exercise: SpokeDictationExercise;
+  strictness?: 'flexible' | 'strict';
+  showResultsToStudents?: boolean;
+  syncToSpoke2?: boolean;
+}): Promise<{ success: boolean; roundId: string }> {
+  const existing = await getLiveExerciseConfig();
+  const roundId = `dict_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanEx = sanitizeDictationExercise(params.exercise);
+
+  const nextExercise: LiveExerciseActiveState = {
+    roundId,
+    exerciseType: 'dictation',
+    status: 'active',
+    programId: String(params.programId || ''),
+    programName: String(params.programName || ''),
+    classroomId: String(params.classroomId || ''),
+    classroomName: String(params.classroomName || ''),
+    subjectName: String(params.subjectName || cleanEx?.subjectName || ''),
+    exerciseNumber: Number(cleanEx?.exerciseNumber || params.exerciseNumber || 1),
+    questionText: String(cleanEx?.questionText || ''),
+    pairs: [],
+    pronunciationItem: null,
+    writingLesson: null,
+    dictationExercise: cleanEx,
+    dictationStrictness: params.strictness === 'strict' ? 'strict' : 'flexible',
+    lockOnMistake: false,
+    showMistakeFeedback: true,
+    allowSmartReassign: true,
+    showResultsToStudents:
+      params.showResultsToStudents !== undefined
+        ? params.showResultsToStudents
+        : existing.activeExercise.showResultsToStudents,
+    captureSnapshot: false,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
         ? params.syncToSpoke2
@@ -4177,6 +4266,7 @@ export async function submitLiveMatchingStudentResult(payload: {
   formulaString: string;
   targetWord?: string;
   detectedWord?: string;
+  typedAnswer?: string;
   grade?: string;
   feedback?: string;
   makhrajAdvice?: string;
@@ -4211,6 +4301,8 @@ export async function submitLiveMatchingStudentResult(payload: {
       ? 'pronunciation'
       : payload.exerciseType === 'writing'
       ? 'writing'
+      : payload.exerciseType === 'dictation'
+      ? 'dictation'
       : 'matching';
   const now = Date.now();
 
@@ -4233,6 +4325,7 @@ export async function submitLiveMatchingStudentResult(payload: {
 
   if (payload.targetWord) recordToSave.targetWord = String(payload.targetWord);
   if (payload.detectedWord !== undefined) recordToSave.detectedWord = String(payload.detectedWord || '');
+  if (payload.typedAnswer !== undefined) recordToSave.typedAnswer = String(payload.typedAnswer || '');
   if (payload.grade) recordToSave.grade = String(payload.grade);
   if (payload.feedback) recordToSave.feedback = String(payload.feedback);
   if (payload.makhrajAdvice) recordToSave.makhrajAdvice = String(payload.makhrajAdvice);
@@ -4273,6 +4366,8 @@ export async function submitLiveMatchingStudentResult(payload: {
           ? `نطق: ${payload.targetWord || ''}`
           : exType === 'writing'
           ? `كتابة: ${payload.targetWord || ''}`
+          : exType === 'dictation'
+          ? `إملاء: ${payload.targetWord || ''}`
           : `وصل ${payload.exerciseNumber || 1}`)
     ),
     percentage: Number(payload.percentage || 0),

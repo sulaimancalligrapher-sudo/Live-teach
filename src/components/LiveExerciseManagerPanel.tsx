@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Link2,
   Mic,
+  PenTool,
   Volume2,
   Pause,
   Play,
@@ -22,6 +23,7 @@ import {
   Loader2,
   X,
   Eye,
+  EyeOff,
   BookOpen,
   Search,
 } from 'lucide-react';
@@ -37,6 +39,8 @@ import {
   SpokePronunciationItem,
   SpokePronunciationSubject,
   SpokeScheduleData,
+  SpokeWritingLesson,
+  SpokeWritingSubject,
   normalizeArabicText,
 } from '../types';
 import {
@@ -45,6 +49,8 @@ import {
   fetchSpokeMatchingApi,
   fetchSpokePronunciationApi,
   fetchSpokeScheduleApi,
+  fetchSpokeWritingLessonsApi,
+  parseSpokeWritingDifficulty,
   saveLiveExerciseResultToSheetApi,
   setSpokeWebhookUrlLocal,
   setupLiveExercisesSheetApi,
@@ -55,6 +61,7 @@ import {
   exitAndResetLiveExercise,
   startLiveMatchingExercise,
   startLivePronunciationExercise,
+  startLiveWritingExercise,
   submitLiveMatchingStudentResult,
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
@@ -84,12 +91,13 @@ export default function LiveExerciseManagerPanel({
   const [schedule, setSchedule] = useState<SpokeScheduleData | null>(null);
   const [subjects, setSubjects] = useState<SpokeMatchingSubject[]>([]);
   const [pronSubjects, setPronSubjects] = useState<SpokePronunciationSubject[]>([]);
+  const [writingSubjects, setWritingSubjects] = useState<SpokeWritingSubject[]>([]);
 
   const [webhookDraft, setWebhookDraft] = useState<string>(SPOKE2_DEFAULT_WEBHOOK_URL);
   const [isLoadingSpoke, setIsLoadingSpoke] = useState(false);
   const [spokeError, setSpokeError] = useState<string | null>(null);
 
-  // Exercise mode selector: Matching vs Pronunciation
+  // Exercise mode selector: Matching vs Pronunciation vs Writing
   const [exerciseMode, setExerciseMode] = useState<LiveExerciseType>('matching');
 
   // Hierarchy selection: Program filter -> Program -> Classroom -> Topic -> Item/Exercise
@@ -106,6 +114,8 @@ export default function LiveExerciseManagerPanel({
   const [selectedExerciseNumber, setSelectedExerciseNumber] = useState<number>(1);
   const [selectedPronSubjectName, setSelectedPronSubjectName] = useState<string>('');
   const [selectedPronItemId, setSelectedPronItemId] = useState<string>('');
+  const [selectedWritingSubjectName, setSelectedWritingSubjectName] = useState<string>('');
+  const [selectedWritingLessonId, setSelectedWritingLessonId] = useState<string>('');
 
   const [isPlayingPreviewAudio, setIsPlayingPreviewAudio] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -115,7 +125,7 @@ export default function LiveExerciseManagerPanel({
   const [openSettingsDrawer, setOpenSettingsDrawer] = useState<boolean>(false);
   const [openResultsSection, setOpenResultsSection] = useState<boolean>(true);
   const [resultsTab, setResultsTab] = useState<'solved' | 'pending' | 'sheet' | null>(null);
-  const [sheetFilterType, setSheetFilterType] = useState<'all' | 'matching' | 'pronunciation'>('all');
+  const [sheetFilterType, setSheetFilterType] = useState<'all' | 'matching' | 'pronunciation' | 'writing'>('all');
 
   // Sheet history, duplicate-save guard & snapshot lightbox
   const autoSavedRoundsRef = useRef<Set<string>>(new Set());
@@ -166,10 +176,11 @@ export default function LiveExerciseManagerPanel({
     setIsLoadingSpoke(true);
     setSpokeError(null);
     try {
-      const [schedRes, matchRes, pronRes] = await Promise.all([
+      const [schedRes, matchRes, pronRes, writeRes] = await Promise.all([
         fetchSpokeScheduleApi(targetUrl),
         fetchSpokeMatchingApi(targetUrl),
         fetchSpokePronunciationApi(targetUrl),
+        fetchSpokeWritingLessonsApi(targetUrl),
       ]);
 
       if (schedRes.success && schedRes.schedule) {
@@ -193,8 +204,19 @@ export default function LiveExerciseManagerPanel({
           }
         }
       }
-      if (!matchRes.success && !pronRes.success) {
-        setSpokeError(matchRes.error || pronRes.error || schedRes.error || 'تعذر جلب التمارين من spoke-2');
+      if (writeRes.success && writeRes.subjects.length > 0) {
+        setWritingSubjects(writeRes.subjects);
+        if (!selectedWritingSubjectName) {
+          setSelectedWritingSubjectName(writeRes.subjects[0].subjectName);
+          if (writeRes.subjects[0].lessons[0]) {
+            setSelectedWritingLessonId(writeRes.subjects[0].lessons[0].id);
+          }
+        }
+      }
+      if (!matchRes.success && !pronRes.success && !writeRes.success) {
+        setSpokeError(
+          matchRes.error || pronRes.error || writeRes.error || schedRes.error || 'تعذر جلب التمارين من spoke-2'
+        );
       }
     } catch (err: any) {
       setSpokeError(err?.message || 'حدث خطأ أثناء الاتصال بـ spoke-2');
@@ -395,6 +417,77 @@ export default function LiveExerciseManagerPanel({
     return idx >= 0 ? idx + 1 : 1;
   }, [selectedPronSubject, selectedPronItem]);
 
+  const filteredWritingTopics = useMemo<SpokeWritingSubject[]>(() => {
+    if (!schedule || (selectedProgramId === 'ALL' && selectedClassroomId === 'ALL')) {
+      return writingSubjects;
+    }
+
+    const matchingGroupIds = new Set<string>();
+    (schedule.days || []).forEach((d) => {
+      const pMatch = selectedProgramId === 'ALL' || d.programId === selectedProgramId;
+      const cMatch = selectedClassroomId === 'ALL' || d.classroomId === selectedClassroomId;
+      if (pMatch && cMatch) {
+        (d.groupIds || []).forEach((gid) => matchingGroupIds.add(gid));
+        if (d.groupId) matchingGroupIds.add(d.groupId);
+      }
+    });
+
+    const allowedTopics = new Set<string>();
+    (schedule.groups || []).forEach((g) => {
+      const groupProgramMatch = selectedProgramId === 'ALL' || g.programId === selectedProgramId;
+      const groupInClassroom =
+        selectedClassroomId === 'ALL' ? groupProgramMatch : matchingGroupIds.has(g.id);
+
+      if (groupInClassroom || (selectedClassroomId === 'ALL' && matchingGroupIds.has(g.id))) {
+        (g.lessons || []).forEach((lesson) => {
+          if (lesson.exerciseType === 'writing' && lesson.topicName) {
+            allowedTopics.add(lesson.topicName.trim());
+          }
+        });
+      }
+    });
+
+    if (allowedTopics.size === 0) {
+      return writingSubjects;
+    }
+    const filtered = writingSubjects.filter((s) => allowedTopics.has(s.subjectName.trim()));
+    return filtered.length > 0 ? filtered : writingSubjects;
+  }, [schedule, writingSubjects, selectedProgramId, selectedClassroomId]);
+
+  useEffect(() => {
+    if (filteredWritingTopics.length === 0) return;
+    const stillValid = filteredWritingTopics.some((s) => s.subjectName === selectedWritingSubjectName);
+    if (!stillValid) {
+      const firstSubj = filteredWritingTopics[0];
+      setSelectedWritingSubjectName(firstSubj.subjectName);
+      if (firstSubj.lessons[0]) {
+        setSelectedWritingLessonId(firstSubj.lessons[0].id);
+      }
+    }
+  }, [filteredWritingTopics, selectedWritingSubjectName]);
+
+  const selectedWritingSubject = useMemo(
+    () =>
+      filteredWritingTopics.find((s) => s.subjectName === selectedWritingSubjectName) ||
+      filteredWritingTopics[0] ||
+      null,
+    [filteredWritingTopics, selectedWritingSubjectName]
+  );
+
+  const selectedWritingLesson = useMemo<SpokeWritingLesson | null>(() => {
+    if (!selectedWritingSubject || !selectedWritingSubject.lessons.length) return null;
+    return (
+      selectedWritingSubject.lessons.find((l) => l.id === selectedWritingLessonId) ||
+      selectedWritingSubject.lessons[0]
+    );
+  }, [selectedWritingSubject, selectedWritingLessonId]);
+
+  const selectedWritingIndex = useMemo(() => {
+    if (!selectedWritingSubject || !selectedWritingLesson) return 1;
+    const idx = selectedWritingSubject.lessons.findIndex((l) => l.id === selectedWritingLesson.id);
+    return idx >= 0 ? idx + 1 : 1;
+  }, [selectedWritingSubject, selectedWritingLesson]);
+
   const activeEx = config.activeExercise;
   const isRoundActive = activeEx?.status === 'active';
 
@@ -420,7 +513,11 @@ export default function LiveExerciseManagerPanel({
   }, [connectedStudents, solvedKeysAndNames]);
 
   const canSendCurrentSelection =
-    exerciseMode === 'pronunciation' ? Boolean(selectedPronSubject && selectedPronItem) : Boolean(selectedSubject && selectedExercise);
+    exerciseMode === 'pronunciation'
+      ? Boolean(selectedPronSubject && selectedPronItem)
+      : exerciseMode === 'writing'
+      ? Boolean(selectedWritingSubject && selectedWritingLesson)
+      : Boolean(selectedSubject && selectedExercise);
 
   const togglePreviewPronAudio = async (item: SpokePronunciationItem) => {
     if (isPlayingPreviewAudio && previewAudioRef.current) {
@@ -445,6 +542,44 @@ export default function LiveExerciseManagerPanel({
       try {
         window.speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(item.autoReadText || item.word);
+        u.lang = 'ar-SA';
+        u.onstart = () => setIsPlayingPreviewAudio(true);
+        u.onend = () => setIsPlayingPreviewAudio(false);
+        window.speechSynthesis.speak(u);
+      } catch {}
+    }
+  };
+
+  const togglePreviewWritingAudio = async (lesson: SpokeWritingLesson) => {
+    if (isPlayingPreviewAudio && previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+      setIsPlayingPreviewAudio(false);
+      return;
+    }
+    const promptText = lesson.arabicAudioText || lesson.title;
+    if (!promptText) return;
+    try {
+      const ttsRes = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: promptText, lang: 'ar' }),
+      });
+      const ttsJson: any = await ttsRes.json().catch(() => null);
+      if (ttsJson?.success && ttsJson?.audioDataUrl) {
+        const audio = new Audio(ttsJson.audioDataUrl);
+        previewAudioRef.current = audio;
+        audio.onended = () => setIsPlayingPreviewAudio(false);
+        audio.onerror = () => setIsPlayingPreviewAudio(false);
+        await audio.play();
+        setIsPlayingPreviewAudio(true);
+        return;
+      }
+    } catch {}
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(promptText);
         u.lang = 'ar-SA';
         u.onstart = () => setIsPlayingPreviewAudio(true);
         u.onend = () => setIsPlayingPreviewAudio(false);
@@ -490,6 +625,48 @@ export default function LiveExerciseManagerPanel({
         setOpenResultsSection(true);
       } catch (err: any) {
         notify(err?.message || 'تعذر إرسال تمرين النطق للطلاب', 'error');
+      } finally {
+        setIsSending(false);
+      }
+      return;
+    }
+
+    if (exerciseMode === 'writing') {
+      if (!selectedWritingSubject || !selectedWritingLesson) {
+        notify('يرجى اختيار موضوع ودرس سبورة الكتابة أولاً', 'error');
+        return;
+      }
+      setIsSending(true);
+      setSubmissions([]);
+      try {
+        const progName =
+          selectedProgramId === 'ALL'
+            ? 'جميع البرامج'
+            : availablePrograms.find((p) => p.id === selectedProgramId)?.name || '';
+        const clsName =
+          selectedClassroomId === 'ALL'
+            ? 'جميع الفصول'
+            : availableClassrooms.find((c) => c.id === selectedClassroomId)?.name || '';
+
+        await startLiveWritingExercise({
+          spokeWebhookUrl: webhookDraft,
+          programId: selectedProgramId === 'ALL' ? '' : selectedProgramId,
+          programName: progName,
+          classroomId: selectedClassroomId === 'ALL' ? '' : selectedClassroomId,
+          classroomName: clsName,
+          subjectName: selectedWritingSubject.subjectName,
+          lessonNumber: selectedWritingIndex,
+          lesson: selectedWritingLesson,
+          showResultsToStudents: activeEx.showResultsToStudents,
+          syncToSpoke2: activeEx.syncToSpoke2,
+        });
+        notify(
+          `تم إرسال سبورة الكتابة «${selectedWritingLesson.title}» (${selectedWritingSubject.subjectName}) لجميع الطلاب!`,
+          'success'
+        );
+        setOpenResultsSection(true);
+      } catch (err: any) {
+        notify(err?.message || 'تعذر إرسال تمرين سبورة الكتابة للطلاب', 'error');
       } finally {
         setIsSending(false);
       }
@@ -548,7 +725,12 @@ export default function LiveExerciseManagerPanel({
     autoClosed?: boolean;
   }): LiveExerciseSheetRecord => {
     const exState = opts?.roundSnapshot || activeEx;
-    const exType: LiveExerciseType = exState.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
+    const exType: LiveExerciseType =
+      exState.exerciseType === 'pronunciation'
+        ? 'pronunciation'
+        : exState.exerciseType === 'writing'
+        ? 'writing'
+        : 'matching';
     const subs = opts?.submissionsList || submissions;
     const pendingList = opts?.notSolvedList ?? notSolvedStudents;
 
@@ -593,7 +775,11 @@ export default function LiveExerciseManagerPanel({
       pendingList.length > 0 ? pendingList.length : timedOutEntries.length;
 
     const summaryParts = [
-      exType === 'pronunciation' ? 'تمرين نطق' : 'تمرين وصل',
+      exType === 'pronunciation'
+        ? 'تمرين نطق'
+        : exType === 'writing'
+        ? 'سبورة كتابة'
+        : 'تمرين وصل',
       `أجاب ${voluntarySolvedCount} من ${connectedStudents.length} متصل`,
       `متوسط ${avgPct}%`,
     ];
@@ -602,6 +788,8 @@ export default function LiveExerciseManagerPanel({
       exState.syncToSpoke2
         ? exType === 'pronunciation'
           ? 'متزامن مع spoke-2 (النطق)'
+          : exType === 'writing'
+          ? 'متزامن مع answers 4 (الكتابة)'
           : 'متزامن مع answers 2'
         : 'النظام الحالي فقط',
     ];
@@ -612,6 +800,8 @@ export default function LiveExerciseManagerPanel({
     const exerciseTitle =
       exType === 'pronunciation'
         ? `نطق: ${exState.pronunciationItem?.word || exState.questionText}`
+        : exType === 'writing'
+        ? `كتابة: ${exState.writingLesson?.title || exState.questionText}`
         : `ت${exState.exerciseNumber}: ${getMatchingQuestionPlainText(exState.questionText)}`;
 
     const structuredScores = subs.map((s) => ({
@@ -632,7 +822,11 @@ export default function LiveExerciseManagerPanel({
       classroomName: exState.classroomName || '',
       subjectName:
         exState.subjectName ||
-        (exType === 'pronunciation' ? selectedPronSubject?.subjectName : selectedSubject?.subjectName) ||
+        (exType === 'pronunciation'
+          ? selectedPronSubject?.subjectName
+          : exType === 'writing'
+          ? selectedWritingSubject?.subjectName
+          : selectedSubject?.subjectName) ||
         '',
       exerciseTitle,
       totalConnected: connectedStudents.length,
@@ -653,11 +847,17 @@ export default function LiveExerciseManagerPanel({
     try {
       const roundSnapshot = activeEx;
       const exType: LiveExerciseType =
-        roundSnapshot?.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
+        roundSnapshot?.exerciseType === 'pronunciation'
+          ? 'pronunciation'
+          : roundSnapshot?.exerciseType === 'writing'
+          ? 'writing'
+          : 'matching';
       const currentRoundId = roundSnapshot?.roundId;
       const totalPairs =
         exType === 'pronunciation'
           ? Math.max(1, Number(roundSnapshot?.pronunciationItem?.repeatCount || 1))
+          : exType === 'writing'
+          ? Math.max(1, Number(roundSnapshot?.writingLesson?.repeatCount || 1))
           : Math.max(1, (roundSnapshot?.pairs || []).length);
       const pendingToGrade = [...notSolvedStudents];
 
@@ -665,10 +865,15 @@ export default function LiveExerciseManagerPanel({
 
       const missedRecords: LiveExerciseSubmissionRecord[] = [];
       if (currentRoundId && pendingToGrade.length > 0) {
-        const targetWord = roundSnapshot?.pronunciationItem?.word || roundSnapshot?.questionText || '';
+        const targetWord =
+          exType === 'writing'
+            ? roundSnapshot?.writingLesson?.title || roundSnapshot?.questionText || ''
+            : roundSnapshot?.pronunciationItem?.word || roundSnapshot?.questionText || '';
         const formulaString =
           exType === 'pronunciation'
             ? `نطق «${targetWord}» (0%) — لم يُجب قبل الإغلاق`
+            : exType === 'writing'
+            ? `كتابة «${targetWord}» (0%) — لم يُجب قبل الإغلاق`
             : `(${totalPairs} - 0 صحيح - ${totalPairs} خطأ = 0%) — لم يُجب قبل الإغلاق`;
         pendingToGrade.forEach((stu) => {
           const sName = String(stu.studentName || stu.username || '').trim();
@@ -688,8 +893,8 @@ export default function LiveExerciseManagerPanel({
             wrongCount: totalPairs,
             percentage: 0,
             formulaString,
-            targetWord: exType === 'pronunciation' ? targetWord : undefined,
-            grade: exType === 'pronunciation' ? 'لم يُجب' : undefined,
+            targetWord: exType !== 'matching' ? targetWord : undefined,
+            grade: exType !== 'matching' ? 'لم يُجب' : undefined,
             spokeSynced: false,
             submittedAt: Date.now(),
           });
@@ -711,6 +916,8 @@ export default function LiveExerciseManagerPanel({
               exerciseTitle:
                 exType === 'pronunciation'
                   ? `نطق: ${targetWord}`
+                  : exType === 'writing'
+                  ? `كتابة: ${targetWord}`
                   : `وصل ${rec.exerciseNumber}`,
               totalPairs: rec.totalPairs,
               correctCount: 0,
@@ -882,6 +1089,8 @@ export default function LiveExerciseManagerPanel({
               className={`px-4 py-2.5 rounded-xl disabled:opacity-50 font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg transition cursor-pointer ${
                 exerciseMode === 'pronunciation'
                   ? 'bg-violet-500 hover:bg-violet-400 text-slate-950 shadow-violet-500/20'
+                  : exerciseMode === 'writing'
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-amber-500/20'
                   : 'bg-teal-500 hover:bg-teal-400 text-slate-950 shadow-teal-500/20'
               }`}
             >
@@ -891,6 +1100,10 @@ export default function LiveExerciseManagerPanel({
                   ? isRoundActive
                     ? 'إرسال كلمة نطق جديدة للطلاب'
                     : 'تشغيل وإرسال تمرين النطق للطلاب'
+                  : exerciseMode === 'writing'
+                  ? isRoundActive
+                    ? 'إرسال سبورة كتابة جديدة للطلاب'
+                    : 'تشغيل وإرسال سبورة الكتابة للطلاب'
                   : isRoundActive
                   ? 'إرسال تمرين جديد للطلاب'
                   : 'تشغيل وإرسال التمرين للطلاب'}
@@ -920,19 +1133,46 @@ export default function LiveExerciseManagerPanel({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setOpenSettingsDrawer((v) => !v)}
-            className={`px-3.5 py-2 rounded-xl border text-xs font-black flex items-center gap-1.5 transition cursor-pointer ${
-              openSettingsDrawer
-                ? 'bg-indigo-600 text-white border-indigo-400'
-                : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
-            }`}
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span>إعدادات</span>
-            {openSettingsDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Promoted always-visible Student Results & Spoken-Word Visibility Toggle */}
+            <button
+              type="button"
+              onClick={() =>
+                updateLiveExerciseOptions({
+                  showResultsToStudents: !activeEx.showResultsToStudents,
+                })
+              }
+              className={`px-3 py-2 rounded-xl border text-xs font-black flex items-center gap-1.5 cursor-pointer transition ${
+                activeEx.showResultsToStudents
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-300'
+                  : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
+              }`}
+              title="التحكم الفوري في ظهور الكلمة والدرجة والتقييم للطالب"
+            >
+              {activeEx.showResultsToStudents ? (
+                <Eye className="w-3.5 h-3.5" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5" />
+              )}
+              <span>
+                إظهار النتيجة والكلمة للطالب: {activeEx.showResultsToStudents ? 'مفعّل ✓' : 'مخفي ⚠️'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setOpenSettingsDrawer((v) => !v)}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-black flex items-center gap-1.5 transition cursor-pointer ${
+                openSettingsDrawer
+                  ? 'bg-indigo-600 text-white border-indigo-400'
+                  : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-700'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>إعدادات</span>
+              {openSettingsDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
         </div>
 
         {/* Collapsible Settings Drawer */}
@@ -964,23 +1204,6 @@ export default function LiveExerciseManagerPanel({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  updateLiveExerciseOptions({
-                    showResultsToStudents: !activeEx.showResultsToStudents,
-                  })
-                }
-                className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${
-                  activeEx.showResultsToStudents
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                    : 'bg-slate-900 border-slate-700 text-slate-400'
-                }`}
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>إظهار الكلمة والدرجة للطالب: {activeEx.showResultsToStudents ? 'نعم' : 'لا'}</span>
-              </button>
-
               {exerciseMode === 'matching' && (
                 <button
                   type="button"
@@ -1053,6 +1276,11 @@ export default function LiveExerciseManagerPanel({
                 {filteredPronTopics.length} موضوع نطق
               </span>
             )}
+            {exerciseMode === 'writing' && writingSubjects.length > 0 && (
+              <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300 text-[11px]">
+                {filteredWritingTopics.length} موضوع كتابة
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {openSelectorSection ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
@@ -1062,7 +1290,7 @@ export default function LiveExerciseManagerPanel({
         {openSelectorSection && (
           <div className="p-4 space-y-3">
             {/* Exercise Type Switcher */}
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-900/90 border border-slate-800">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-1 rounded-2xl bg-slate-900/90 border border-slate-800">
               <button
                 type="button"
                 onClick={() => setExerciseMode('matching')}
@@ -1086,6 +1314,18 @@ export default function LiveExerciseManagerPanel({
               >
                 <Mic className="w-3.5 h-3.5" />
                 <span>تمرين النطق والمخارج الصوتية</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setExerciseMode('writing')}
+                className={`px-3 py-2 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  exerciseMode === 'writing'
+                    ? 'bg-amber-500 text-slate-950 shadow'
+                    : 'text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>سبورة الكتابة المباشرة</span>
               </button>
             </div>
             {spokeError && (
@@ -1226,7 +1466,7 @@ export default function LiveExerciseManagerPanel({
                     </div>
                   </div>
                 </>
-              ) : (
+              ) : exerciseMode === 'pronunciation' ? (
                 <>
                   {/* 3. Pronunciation Subject */}
                   <div className="space-y-1">
@@ -1276,6 +1516,62 @@ export default function LiveExerciseManagerPanel({
                         onClick={() => loadSpokeData()}
                         title="تحديث قائمة الدروس من spoke-2"
                         className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-violet-400 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${isLoadingSpoke ? 'animate-spin' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  {/* 3. Writing Subject */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">3. موضوع الدرس (سبورة الكتابة):</label>
+                    <select
+                      value={selectedWritingSubject?.subjectName || ''}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        setSelectedWritingSubjectName(nextName);
+                        const found = filteredWritingTopics.find((s) => s.subjectName === nextName);
+                        if (found?.lessons[0]) {
+                          setSelectedWritingLessonId(found.lessons[0].id);
+                        }
+                      }}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-amber-500"
+                    >
+                      {filteredWritingTopics.length === 0 ? (
+                        <option value="">لا توجد دروس كتابة محملة</option>
+                      ) : (
+                        filteredWritingTopics.map((s) => (
+                          <option key={s.id} value={s.subjectName}>
+                            {s.subjectName} ({s.lessons.length} دروس)
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  {/* 4. Writing Lesson */}
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-400 block">4. الحرف أو التمرين:</label>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={selectedWritingLesson?.id || ''}
+                        onChange={(e) => setSelectedWritingLessonId(e.target.value)}
+                        className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-100 focus:outline-none focus:border-amber-500"
+                      >
+                        {(selectedWritingSubject?.lessons || []).map((les, idx) => (
+                          <option key={les.id} value={les.id}>
+                            {idx + 1}. {les.title} ({les.category})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isLoadingSpoke}
+                        onClick={() => loadSpokeData()}
+                        title="تحديث دروس الكتابة من spoke-2"
+                        className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-400 cursor-pointer shrink-0"
                       >
                         <RefreshCw className={`w-4 h-4 ${isLoadingSpoke ? 'animate-spin' : ''}`} />
                       </button>
@@ -1363,6 +1659,62 @@ export default function LiveExerciseManagerPanel({
                 )}
               </div>
             )}
+
+            {/* Selected Writing Lesson Quick Preview */}
+            {exerciseMode === 'writing' && selectedWritingLesson && (() => {
+              const wDiff = parseSpokeWritingDifficulty(selectedWritingLesson.difficulty);
+              return (
+                <div className="p-3.5 rounded-xl bg-slate-900/90 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-base sm:text-lg font-black text-white">
+                        {selectedWritingLesson.title}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-amber-300 text-[11px] font-bold">
+                        {selectedWritingLesson.category}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-sky-300 text-[11px] font-bold">
+                        {wDiff.levelLabel}
+                      </span>
+                      {selectedWritingLesson.stepsData.length > 0 && (
+                        <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300 text-[11px] font-bold">
+                          {selectedWritingLesson.stepsData.length} خطوات إرشادية
+                        </span>
+                      )}
+                      {wDiff.hideImage && (
+                        <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-slate-400 text-[10px] font-bold">
+                          بدون صورة تتبع
+                        </span>
+                      )}
+                    </div>
+                    {selectedWritingLesson.arabicAudioText && (
+                      <div className="text-[11px] text-slate-400">
+                        النص التوجيهي: {selectedWritingLesson.arabicAudioText}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {selectedWritingLesson.imageUrl && (
+                      <img
+                        src={selectedWritingLesson.imageUrl}
+                        alt={selectedWritingLesson.title}
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-12 object-contain rounded-lg bg-[#fcfbf7] border border-slate-700 p-0.5"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => togglePreviewWritingAudio(selectedWritingLesson)}
+                      className="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 border border-indigo-500/40 text-indigo-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      {isPlayingPreviewAudio ? <Pause className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                      <span>{isPlayingPreviewAudio ? 'إيقاف' : 'استماع'}</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -1450,7 +1802,7 @@ export default function LiveExerciseManagerPanel({
               </button>
             </div>
 
-            {/* Tab 1: Solved Students (Matching + Pronunciation) */}
+            {/* Tab 1: Solved Students (Matching + Pronunciation + Writing) */}
             {resultsTab === 'solved' && (
               <div className="space-y-2 max-h-80 overflow-y-auto custom-scrollbar">
                 {submissions.length === 0 ? (
@@ -1461,6 +1813,7 @@ export default function LiveExerciseManagerPanel({
                   submissions.map((sub) => {
                     const imgSrc = sub.snapshotPreview || sub.snapshotUrl;
                     const isPron = sub.exerciseType === 'pronunciation';
+                    const isWriting = sub.exerciseType === 'writing';
                     return (
                       <div
                         key={sub.id}
@@ -1480,10 +1833,12 @@ export default function LiveExerciseManagerPanel({
                               className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
                                 isPron
                                   ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                                  : isWriting
+                                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                   : 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                               }`}
                             >
-                              {isPron ? 'نطق' : 'وصل'}
+                              {isPron ? 'نطق' : isWriting ? 'كتابة' : 'وصل'}
                             </span>
                             {sub.grade && (
                               <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-bold">
@@ -1518,6 +1873,19 @@ export default function LiveExerciseManagerPanel({
                                 <div className="text-[10px] text-slate-400">{sub.feedback}</div>
                               )}
                             </div>
+                          ) : isWriting ? (
+                            <div className="text-[11px] text-slate-300 space-y-0.5">
+                              <div>
+                                <span className="text-slate-400">الدرس: </span>
+                                <strong className="text-white">{sub.targetWord || sub.subjectName}</strong>
+                              </div>
+                              {sub.feedback && (
+                                <div className="text-[10px] text-slate-400">{sub.feedback}</div>
+                              )}
+                              {sub.strokeAdvice && (
+                                <div className="text-[10px] text-amber-300">💡 {sub.strokeAdvice}</div>
+                              )}
+                            </div>
                           ) : (
                             <div className="text-[11px] text-slate-400 font-mono">
                               {sub.formulaString}
@@ -1533,7 +1901,7 @@ export default function LiveExerciseManagerPanel({
                               className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                             >
                               <Camera className="w-3.5 h-3.5" />
-                              <span>صورة الحل</span>
+                              <span>{isWriting ? 'صورة السبورة' : 'صورة الحل'}</span>
                             </button>
                           )}
                           <span
@@ -1596,6 +1964,7 @@ export default function LiveExerciseManagerPanel({
                       { id: 'all', label: 'الكل' },
                       { id: 'matching', label: 'الوصل' },
                       { id: 'pronunciation', label: 'النطق' },
+                      { id: 'writing', label: 'الكتابة' },
                     ].map((f) => (
                       <button
                         key={f.id}
@@ -1648,12 +2017,16 @@ export default function LiveExerciseManagerPanel({
                         const rowType =
                           row.exerciseType === 'pronunciation' || String(row.exerciseTitle || '').startsWith('نطق:')
                             ? 'pronunciation'
+                            : row.exerciseType === 'writing' || String(row.exerciseTitle || '').startsWith('كتابة:')
+                            ? 'writing'
                             : 'matching';
                         return rowType === sheetFilterType;
                       })
                       .map((row, idx) => {
                         const isPronRow =
                           row.exerciseType === 'pronunciation' || String(row.exerciseTitle || '').startsWith('نطق:');
+                        const isWritingRow =
+                          row.exerciseType === 'writing' || String(row.exerciseTitle || '').startsWith('كتابة:');
                         return (
                           <div
                             key={row.roundId || idx}
@@ -1665,10 +2038,12 @@ export default function LiveExerciseManagerPanel({
                                   className={`px-1.5 py-0.5 rounded text-[10px] ${
                                     isPronRow
                                       ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                                      : isWritingRow
+                                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                       : 'bg-teal-500/15 text-teal-300 border border-teal-500/30'
                                   }`}
                                 >
-                                  {isPronRow ? 'نطق' : 'وصل'}
+                                  {isPronRow ? 'نطق' : isWritingRow ? 'كتابة' : 'وصل'}
                                 </span>
                                 <span>
                                   {row.subjectName} — {row.exerciseTitle}

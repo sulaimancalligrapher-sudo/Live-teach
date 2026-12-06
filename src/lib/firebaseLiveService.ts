@@ -48,7 +48,9 @@ import {
   LiveExerciseType,
   LiveDailyStudentScoreRecord,
   SpokeMatchingPair,
-  SpokePronunciationItem
+  SpokePronunciationItem,
+  SpokeWritingLesson,
+  SpokeWritingStep
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -3686,6 +3688,7 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
     questionText: '',
     pairs: [],
     pronunciationItem: null,
+    writingLesson: null,
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -3720,6 +3723,52 @@ function sanitizePronunciationItem(raw: any): SpokePronunciationItem | null {
   };
 }
 
+function sanitizeWritingLesson(raw: any): SpokeWritingLesson | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const title = String(raw.title || '').trim();
+  if (!title) return null;
+  const cleanSteps: SpokeWritingStep[] = Array.isArray(raw.stepsData)
+    ? raw.stepsData
+        .map((st: any, idx: number): SpokeWritingStep | null => {
+          if (!st || typeof st !== 'object') return null;
+          const startX = Number(st.startX);
+          const startY = Number(st.startY);
+          const endX = Number(st.endX);
+          const endY = Number(st.endY);
+          if ([startX, startY, endX, endY].some((n) => !Number.isFinite(n))) {
+            return null;
+          }
+          return {
+            id: String(st.id || `step_${idx + 1}`),
+            stepNumber: Math.max(1, Number(st.stepNumber || idx + 1)),
+            title: String(st.title || `الخطوة ${idx + 1}`),
+            startX: Math.max(0, Math.min(1, startX)),
+            startY: Math.max(0, Math.min(1, startY)),
+            endX: Math.max(0, Math.min(1, endX)),
+            endY: Math.max(0, Math.min(1, endY)),
+            audioHint: st.audioHint ? String(st.audioHint).trim() : '',
+          };
+        })
+        .filter((x: SpokeWritingStep | null): x is SpokeWritingStep => Boolean(x))
+    : [];
+
+  return {
+    id: String(raw.id || 'write_1'),
+    topic: String(raw.topic || ''),
+    category: String(raw.category || 'حروف'),
+    imageUrl: String(raw.imageUrl || ''),
+    title,
+    arabicAudioText: String(raw.arabicAudioText || ''),
+    repeatCount: Math.max(1, Number(raw.repeatCount || 1)),
+    difficulty: String(raw.difficulty || 'سهل|إعادة:3'),
+    allowRetry: raw.allowRetry !== false,
+    maxRetries: Math.max(0, Number(raw.maxRetries ?? 3)),
+    stepsData: cleanSteps,
+    slotIndex: Math.max(1, Number(raw.slotIndex || 1)),
+    ...(typeof raw.colStart === 'number' ? { colStart: raw.colStart } : {}),
+  };
+}
+
 function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
   const rawEx = data?.activeExercise || {};
   const validStatus =
@@ -3730,7 +3779,11 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       : 'idle';
 
   const exerciseType: LiveExerciseType =
-    rawEx.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
+    rawEx.exerciseType === 'pronunciation'
+      ? 'pronunciation'
+      : rawEx.exerciseType === 'writing'
+      ? 'writing'
+      : 'matching';
 
   const cleanPairs: SpokeMatchingPair[] = Array.isArray(rawEx.pairs)
     ? rawEx.pairs.map((p: any, idx: number) => ({
@@ -3759,6 +3812,7 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       questionText: String(rawEx.questionText || ''),
       pairs: cleanPairs,
       pronunciationItem: sanitizePronunciationItem(rawEx.pronunciationItem),
+      writingLesson: sanitizeWritingLesson(rawEx.writingLesson),
       lockOnMistake: Boolean(rawEx.lockOnMistake),
       showMistakeFeedback: rawEx.showMistakeFeedback !== false,
       allowSmartReassign: rawEx.allowSmartReassign !== false,
@@ -3920,6 +3974,7 @@ export async function startLiveMatchingExercise(params: {
     questionText: String(params.questionText || ''),
     pairs: cleanPairs,
     pronunciationItem: null,
+    writingLesson: null,
     lockOnMistake: Boolean(params.lockOnMistake),
     showMistakeFeedback: params.showMistakeFeedback !== false,
     allowSmartReassign: params.allowSmartReassign !== false,
@@ -3980,6 +4035,7 @@ export async function startLivePronunciationExercise(params: {
     questionText: String(cleanItem?.autoReadText || cleanItem?.word || ''),
     pairs: [],
     pronunciationItem: cleanItem,
+    writingLesson: null,
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
@@ -3988,6 +4044,64 @@ export async function startLivePronunciationExercise(params: {
         ? params.showResultsToStudents
         : existing.activeExercise.showResultsToStudents,
     captureSnapshot: existing.activeExercise.captureSnapshot,
+    syncToSpoke2:
+      params.syncToSpoke2 !== undefined
+        ? params.syncToSpoke2
+        : existing.activeExercise.syncToSpoke2,
+    startedAt: Date.now(),
+    closedAt: null,
+    exitedAt: null,
+  };
+
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
+    rosterSource: existing.rosterSource || 'spoke_registrants',
+    activeExercise: nextExercise,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+
+  return { success: true, roundId };
+}
+
+export async function startLiveWritingExercise(params: {
+  spokeWebhookUrl?: string;
+  programId?: string;
+  programName?: string;
+  classroomId?: string;
+  classroomName?: string;
+  subjectName: string;
+  lessonNumber: number;
+  lesson: SpokeWritingLesson;
+  showResultsToStudents?: boolean;
+  syncToSpoke2?: boolean;
+}): Promise<{ success: boolean; roundId: string }> {
+  const existing = await getLiveExerciseConfig();
+  const roundId = `write_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanLesson = sanitizeWritingLesson(params.lesson);
+
+  const nextExercise: LiveExerciseActiveState = {
+    roundId,
+    exerciseType: 'writing',
+    status: 'active',
+    programId: String(params.programId || ''),
+    programName: String(params.programName || ''),
+    classroomId: String(params.classroomId || ''),
+    classroomName: String(params.classroomName || ''),
+    subjectName: String(params.subjectName || cleanLesson?.topic || ''),
+    exerciseNumber: Number(cleanLesson?.slotIndex || params.lessonNumber || 1),
+    questionText: String(cleanLesson?.arabicAudioText || cleanLesson?.title || ''),
+    pairs: [],
+    pronunciationItem: null,
+    writingLesson: cleanLesson,
+    lockOnMistake: false,
+    showMistakeFeedback: true,
+    allowSmartReassign: true,
+    showResultsToStudents:
+      params.showResultsToStudents !== undefined
+        ? params.showResultsToStudents
+        : existing.activeExercise.showResultsToStudents,
+    captureSnapshot: true,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
         ? params.syncToSpoke2
@@ -4060,6 +4174,7 @@ export async function submitLiveMatchingStudentResult(payload: {
   grade?: string;
   feedback?: string;
   makhrajAdvice?: string;
+  strokeAdvice?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   engineUsed?: string;
@@ -4080,7 +4195,12 @@ export async function submitLiveMatchingStudentResult(payload: {
     : normalizeArabicText(cleanName);
   const docId = `${payload.roundId}_${studentKey}`.replace(/[^a-zA-Z0-9_\u0600-\u06FF-]/g, '_');
   const docRef = doc(db, 'live_sessions', 'live_exercise', 'submissions', docId);
-  const exType: LiveExerciseType = payload.exerciseType === 'pronunciation' ? 'pronunciation' : 'matching';
+  const exType: LiveExerciseType =
+    payload.exerciseType === 'pronunciation'
+      ? 'pronunciation'
+      : payload.exerciseType === 'writing'
+      ? 'writing'
+      : 'matching';
   const now = Date.now();
 
   const recordToSave: Record<string, any> = {
@@ -4105,6 +4225,7 @@ export async function submitLiveMatchingStudentResult(payload: {
   if (payload.grade) recordToSave.grade = String(payload.grade);
   if (payload.feedback) recordToSave.feedback = String(payload.feedback);
   if (payload.makhrajAdvice) recordToSave.makhrajAdvice = String(payload.makhrajAdvice);
+  if (payload.strokeAdvice) recordToSave.strokeAdvice = String(payload.strokeAdvice);
   if (typeof payload.repetitionsDetected === 'number') {
     recordToSave.repetitionsDetected = payload.repetitionsDetected;
   }
@@ -4134,6 +4255,8 @@ export async function submitLiveMatchingStudentResult(payload: {
       payload.exerciseTitle ||
         (exType === 'pronunciation'
           ? `نطق: ${payload.targetWord || ''}`
+          : exType === 'writing'
+          ? `كتابة: ${payload.targetWord || ''}`
           : `وصل ${payload.exerciseNumber || 1}`)
     ),
     percentage: Number(payload.percentage || 0),

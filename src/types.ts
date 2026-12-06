@@ -1005,7 +1005,40 @@ export interface SpokePronunciationSubject {
   items: SpokePronunciationItem[];
 }
 
-export type LiveExerciseType = 'matching' | 'pronunciation';
+export interface SpokeWritingStep {
+  id: string;
+  stepNumber: number;
+  title: string;
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  audioHint?: string;
+}
+
+export interface SpokeWritingLesson {
+  id: string;
+  topic: string;
+  category: string;
+  imageUrl?: string;
+  title: string;
+  arabicAudioText?: string;
+  repeatCount: number;
+  difficulty: string;
+  allowRetry: boolean;
+  maxRetries: number;
+  stepsData: SpokeWritingStep[];
+  slotIndex: number;
+  colStart?: number;
+}
+
+export interface SpokeWritingSubject {
+  id: string;
+  subjectName: string;
+  lessons: SpokeWritingLesson[];
+}
+
+export type LiveExerciseType = 'matching' | 'pronunciation' | 'writing';
 
 export interface LiveExerciseConnectionAttempt {
   rightId: string;
@@ -1029,6 +1062,7 @@ export interface LiveExerciseActiveState {
   questionText: string;
   pairs: SpokeMatchingPair[];
   pronunciationItem?: SpokePronunciationItem | null;
+  writingLesson?: SpokeWritingLesson | null;
   lockOnMistake: boolean;
   showMistakeFeedback: boolean;
   allowSmartReassign: boolean;
@@ -1068,6 +1102,7 @@ export interface LiveExerciseSubmissionRecord {
   grade?: string;
   feedback?: string;
   makhrajAdvice?: string;
+  strokeAdvice?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   engineUsed?: string;

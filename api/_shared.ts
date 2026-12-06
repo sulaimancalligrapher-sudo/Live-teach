@@ -508,3 +508,148 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
   }
 }
 
+const ALLOWED_WRITING_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+]);
+
+export async function evaluateWritingWithGemini(params: {
+  targetTitle: string;
+  topic?: string;
+  category?: string;
+  difficulty?: string;
+  repeatCount?: number;
+  imageBase64?: string;
+  imageMimeType?: string;
+}): Promise<{
+  success: boolean;
+  statusCode: number;
+  evaluation?: {
+    score: number;
+    grade: string;
+    isMatch: boolean;
+    feedback: string;
+    strokeAdvice: string;
+    engineUsed: 'ai';
+  };
+  error?: string;
+  retryable?: boolean;
+}> {
+  const targetTitle = String(params.targetTitle || '').trim();
+  if (!targetTitle) {
+    return { success: false, statusCode: 400, error: 'targetTitle is required' };
+  }
+
+  let imageBase64 = String(params.imageBase64 || '').trim();
+  const base64CommaIdx = imageBase64.indexOf(',');
+  if (base64CommaIdx !== -1) {
+    imageBase64 = imageBase64.slice(base64CommaIdx + 1).trim();
+  }
+  if (!imageBase64) {
+    return {
+      success: false,
+      statusCode: 400,
+      error: 'يرجى الكتابة على السبورة أولاً قبل الإرسال للتقييم',
+    };
+  }
+
+  let rawMime = String(params.imageMimeType || 'image/png')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (rawMime === 'image/jpg') rawMime = 'image/jpeg';
+  if (!ALLOWED_WRITING_MIME.has(rawMime)) rawMime = 'image/png';
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      success: false,
+      statusCode: 503,
+      error: 'خدمة التقييم الذكي غير مهيأة حالياً على الخادم (GEMINI_API_KEY غير متوفر)',
+      retryable: false,
+    };
+  }
+
+  const topic = String(params.topic || '').trim();
+  const category = String(params.category || 'كتابة عربية').trim();
+  const difficulty = String(params.difficulty || '').trim();
+  const repeatCount = Math.max(1, Number(params.repeatCount || 1));
+
+  const promptText = `أنت معلم خط عربي وإملاء خبير في تعليم رسم الحروف والكلمات العربية على السبورة الرقمية.
+المطلوب من الطالب كتابته: «${targetTitle}»
+${topic ? `الموضوع: ${topic}` : ''}
+التصنيف: ${category}
+${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
+عدد التكرارات المطلوب رسمها إن وُجد: ${repeatCount}
+
+انظر بدقة إلى صورة السبورة المرفقة وقيّم كتابة الطالب وفق المعايير التالية:
+1. وضوح الحرف أو الكلمة المطلوبة («${targetTitle}») وصحة شكلها واتجاه رسمها وموضع نقاطها (إن كانت حروفاً منقوطة).
+2. اذا كانت السبورة فارغة أو تحتوي على شخبطة عشوائية غير واضحة المعالم أو حرف/كلمة مختلفة تماماً، اجعل الدرجة منخفضة جداً (0-20) وisMatch = false.
+3. امنح درجة عادلة من 0 إلى 100 (score). إذا كانت المحاولة صحيحة ومقروءة بوضوح واجتازت مستوى القبول (>= 65) فاجعل isMatch = true.
+4. اكتب تعليقاً تعليمياً مشجعاً ومختصراً بالعربية الفصحى (feedback).
+5. اكتب نصيحة خطية عملية مختصرة لتحسين الرسم والخط (strokeAdvice) مثل اتجاه السطر أو موضع النقطة أو تقويس الحرف.`;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: rawMime,
+              data: imageBase64,
+            },
+          },
+          { text: promptText },
+        ],
+      },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
+            isMatch: { type: Type.BOOLEAN, description: 'هل الكتابة صحيحة ومقروءة' },
+            feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية' },
+            strokeAdvice: { type: Type.STRING, description: 'نصيحة خطية مختصرة لتحسين رسم الحرف أو الكلمة' },
+          },
+          required: ['score', 'isMatch', 'feedback', 'strokeAdvice'],
+        },
+      },
+    });
+
+    const rawJson = cleanJsonText(response.text || '{}');
+    const parsed = JSON.parse(rawJson || '{}');
+    const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
+    const isMatch = Boolean(parsed.isMatch ?? score >= 65);
+
+    return {
+      success: true,
+      statusCode: 200,
+      evaluation: {
+        score,
+        grade: getGradeLabelAr(score),
+        isMatch,
+        feedback:
+          String(parsed.feedback || '').trim() ||
+          (isMatch ? `كتابة جميلة وواضحة للمطلوب «${targetTitle}»` : `حاول تحسين رسم «${targetTitle}» مع الانتباه لتفاصيل الحرف`),
+        strokeAdvice: String(parsed.strokeAdvice || '').trim(),
+        engineUsed: 'ai',
+      },
+    };
+  } catch (err: any) {
+    const status = Number(err?.status || err?.code || 500);
+    const retryable = status === 429 || status >= 500;
+    console.warn('evaluateWritingWithGemini error:', err?.message || err);
+    return {
+      success: false,
+      statusCode: status >= 400 && status < 600 ? status : 500,
+      error: err?.message || 'تعذر تقييم الكتابة عبر Gemini',
+      retryable,
+    };
+  }
+}
+

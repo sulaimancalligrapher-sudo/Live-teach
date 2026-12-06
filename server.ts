@@ -12,6 +12,7 @@ import {
   sendDirectTelegramApi,
   isAllowedGoogleDriveRedirectUrl,
   evaluatePronunciationWithGemini,
+  evaluateWritingWithGemini,
 } from "./api/_shared.ts";
 
 async function startServer() {
@@ -1601,6 +1602,41 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
       return res.status(500).json({
         success: false,
         error: err?.message || 'Unexpected evaluation error',
+      });
+    }
+  });
+
+  // Evaluate live student Arabic handwriting whiteboard image using Gemini Vision
+  app.post('/api/evaluate-writing', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const result = await evaluateWritingWithGemini({
+        targetTitle: body.targetTitle,
+        topic: body.topic,
+        category: body.category,
+        difficulty: body.difficulty,
+        repeatCount: body.repeatCount,
+        imageBase64: body.imageBase64,
+        imageMimeType: body.imageMimeType,
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: result.error || 'Evaluation failed',
+          retryable: Boolean(result.retryable),
+        });
+      }
+
+      return res.json({
+        success: true,
+        evaluation: result.evaluation,
+      });
+    } catch (err: any) {
+      console.error('/api/evaluate-writing unexpected error:', err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Unexpected writing evaluation error',
       });
     }
   });

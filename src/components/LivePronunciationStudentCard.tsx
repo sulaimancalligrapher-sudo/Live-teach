@@ -106,6 +106,7 @@ export default function LivePronunciationStudentCard({
   const [liveTranscript, setLiveTranscript] = useState('');
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [evalError, setEvalError] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
   const [retriesUsed, setRetriesUsed] = useState(0);
   const [localEval, setLocalEval] = useState<PronunciationEvaluationResult | null>(null);
   const [localRecordedUrl, setLocalRecordedUrl] = useState<string | null>(null);
@@ -195,6 +196,7 @@ export default function LivePronunciationStudentCard({
     liveTranscriptRef.current = '';
     setIsEvaluating(false);
     setEvalError(null);
+    setSyncWarning(null);
     setRetriesUsed(0);
     setLocalEval(null);
     if (localRecordedUrl) {
@@ -525,6 +527,7 @@ export default function LivePronunciationStudentCard({
   const evaluateAndPersistAudio = async (audioBlob: Blob | null, capturedSpeechText: string) => {
     setIsEvaluating(true);
     setEvalError(null);
+    setSyncWarning(null);
     try {
       let audioBase64 = '';
       let audioMimeType = audioBlob?.type || 'audio/webm';
@@ -577,6 +580,10 @@ export default function LivePronunciationStudentCard({
         return;
       }
 
+      // Display spoken word & score immediately to the student before remote saves
+      setLocalEval(finalResult);
+      setIsEvaluating(false);
+
       // 3. Optional sync to spoke-2 (action: record_submission)
       let spokeSynced = false;
       if (activeExercise.syncToSpoke2 && spokeWebhookUrl) {
@@ -594,42 +601,45 @@ export default function LivePronunciationStudentCard({
           spokeSynced = Boolean(spRes.success);
         } catch {}
       }
+      setSpokeSyncedLocal(spokeSynced);
 
-      // 4. Persist immediately to Firestore submissions & daily_scores
+      // 4. Persist to Firestore submissions & daily_scores without blocking student feedback
       const formulaSummary = `نطق «${item.word}» — ${finalResult.grade} (${finalResult.score}%) • المسموع: ${
         finalResult.detectedWord || '---'
       } (${finalResult.repetitionsDetected}/${finalResult.requiredRepetitions})`;
 
-      await submitLiveExerciseStudentResult({
-        roundId: activeExercise.roundId,
-        exerciseType: 'pronunciation',
-        studentName,
-        sheetNumber,
-        programId: activeExercise.programId,
-        programName: activeExercise.programName,
-        classroomId: activeExercise.classroomId,
-        classroomName: activeExercise.classroomName,
-        subjectName: activeExercise.subjectName || item.lessonSubject,
-        exerciseNumber: activeExercise.exerciseNumber || 1,
-        exerciseTitle: `نطق: ${item.word}`,
-        totalPairs: finalResult.requiredRepetitions,
-        correctCount: finalResult.isMatch ? finalResult.requiredRepetitions : 0,
-        wrongCount: finalResult.isMatch ? 0 : finalResult.requiredRepetitions,
-        percentage: finalResult.score,
-        formulaString: formulaSummary,
-        targetWord: item.word,
-        detectedWord: finalResult.detectedWord,
-        grade: finalResult.grade,
-        feedback: finalResult.feedback,
-        makhrajAdvice: finalResult.makhrajAdvice,
-        repetitionsDetected: finalResult.repetitionsDetected,
-        requiredRepetitions: finalResult.requiredRepetitions,
-        engineUsed: finalResult.engineUsed,
-        spokeSynced,
-      });
-
-      setLocalEval(finalResult);
-      setSpokeSyncedLocal(spokeSynced);
+      try {
+        await submitLiveExerciseStudentResult({
+          roundId: activeExercise.roundId,
+          exerciseType: 'pronunciation',
+          studentName,
+          sheetNumber,
+          programId: activeExercise.programId,
+          programName: activeExercise.programName,
+          classroomId: activeExercise.classroomId,
+          classroomName: activeExercise.classroomName,
+          subjectName: activeExercise.subjectName || item.lessonSubject,
+          exerciseNumber: activeExercise.exerciseNumber || 1,
+          exerciseTitle: `نطق: ${item.word}`,
+          totalPairs: finalResult.requiredRepetitions,
+          correctCount: finalResult.isMatch ? finalResult.requiredRepetitions : 0,
+          wrongCount: finalResult.isMatch ? 0 : finalResult.requiredRepetitions,
+          percentage: finalResult.score,
+          formulaString: formulaSummary,
+          targetWord: item.word,
+          detectedWord: finalResult.detectedWord,
+          grade: finalResult.grade,
+          feedback: finalResult.feedback,
+          makhrajAdvice: finalResult.makhrajAdvice,
+          repetitionsDetected: finalResult.repetitionsDetected,
+          requiredRepetitions: finalResult.requiredRepetitions,
+          engineUsed: finalResult.engineUsed,
+          spokeSynced,
+        });
+      } catch (persistErr: any) {
+        console.warn('Firestore pronunciation submission sync warning:', persistErr);
+        setSyncWarning('تم تقييم نطقك وظهرت النتيجة، لكن تعذر حفظ النسخة السحابية تلقائياً.');
+      }
     } catch (err: any) {
       setEvalError(err?.message || 'حدث خطأ أثناء تقييم النطق');
     } finally {
@@ -925,6 +935,19 @@ export default function LivePronunciationStudentCard({
               className="text-rose-300 hover:text-white cursor-pointer shrink-0"
             >
               <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {syncWarning && (
+          <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-[11px] font-bold flex items-center justify-between gap-2">
+            <span>{syncWarning}</span>
+            <button
+              type="button"
+              onClick={() => setSyncWarning(null)}
+              className="text-amber-300 hover:text-white cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )}

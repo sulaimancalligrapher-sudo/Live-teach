@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -4208,6 +4208,244 @@ export async function evaluatePronunciationAudioApi(payload: {
     };
   }
 }
+
+export function parseSpokeWritingSteps(raw: any): SpokeWritingStep[] {
+  let list: any[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) list = parsed;
+      } catch {
+        list = [];
+      }
+    }
+  }
+  return list
+    .map((st: any, idx: number): SpokeWritingStep | null => {
+      if (!st || typeof st !== 'object') return null;
+      const startX = Number(st.startX);
+      const startY = Number(st.startY);
+      const endX = Number(st.endX);
+      const endY = Number(st.endY);
+      if ([startX, startY, endX, endY].some((n) => !Number.isFinite(n))) {
+        return null;
+      }
+      return {
+        id: String(st.id || `step_${idx + 1}`),
+        stepNumber: Math.max(1, Number(st.stepNumber || idx + 1)),
+        title: String(st.title || `الخطوة ${idx + 1}`),
+        startX: Math.max(0, Math.min(1, startX)),
+        startY: Math.max(0, Math.min(1, startY)),
+        endX: Math.max(0, Math.min(1, endX)),
+        endY: Math.max(0, Math.min(1, endY)),
+        audioHint: st.audioHint ? String(st.audioHint).trim() : undefined,
+      };
+    })
+    .filter((x): x is SpokeWritingStep => Boolean(x));
+}
+
+export function parseSpokeWritingDifficulty(raw?: string): {
+  levelLabel: string;
+  hideDots: boolean;
+  hideImage: boolean;
+  maxRetriesFromDiff?: number;
+} {
+  const txt = String(raw || '').trim();
+  const tokens = txt
+    .split('|')
+    .map((t) => t.trim())
+    .filter(Boolean);
+  let levelLabel = 'سهل';
+  let hideDots = false;
+  let hideImage = false;
+  let maxRetriesFromDiff: number | undefined = undefined;
+
+  for (const tok of tokens) {
+    if (tok === 'سهل' || tok === 'متوسط' || tok === 'متقدم' || tok === 'صعب') {
+      levelLabel = tok === 'صعب' ? 'متقدم' : tok;
+    } else if (tok === 'بدون_نقاط') {
+      hideDots = true;
+    } else if (tok === 'بدون_صورة') {
+      hideImage = true;
+    } else if (tok.startsWith('إعادة:')) {
+      const n = parseInt(tok.replace('إعادة:', '').trim(), 10);
+      if (Number.isFinite(n) && n >= 0) maxRetriesFromDiff = n;
+    }
+  }
+  return { levelLabel, hideDots, hideImage, maxRetriesFromDiff };
+}
+
+export async function fetchSpokeWritingLessonsApi(webhookUrl?: string): Promise<{
+  success: boolean;
+  subjects: SpokeWritingSubject[];
+  lessons: SpokeWritingLesson[];
+  error?: string;
+}> {
+  try {
+    const res = await fetchSpokeGetJson(webhookUrl || '', 'get_writing_lessons');
+    const rawList = Array.isArray(res?.lessons)
+      ? res.lessons
+      : Array.isArray(res?.curriculum)
+      ? res.curriculum
+      : Array.isArray(res?.data)
+      ? res.data
+      : [];
+
+    if (res && res.success !== false && rawList.length > 0) {
+      const lessons: SpokeWritingLesson[] = rawList
+        .map((w: any, idx: number): SpokeWritingLesson => {
+          const diffStr = String(w.difficulty || 'سهل|إعادة:3').trim();
+          const parsedDiff = parseSpokeWritingDifficulty(diffStr);
+          return {
+            id: String(w.id || `write_${idx + 1}`),
+            topic: String(w.topic || w.subject || 'عام').trim() || 'عام',
+            category: String(w.category || 'حروف').trim() || 'حروف',
+            imageUrl: String(w.imageUrl || '').trim(),
+            title: String(w.title || '').trim(),
+            arabicAudioText: String(w.arabicAudioText || '').trim(),
+            repeatCount: Math.max(1, Number(w.repeatCount || 1)),
+            difficulty: diffStr,
+            allowRetry: w.allowRetry !== false,
+            maxRetries: Math.max(
+              0,
+              Number(w.maxRetries ?? parsedDiff.maxRetriesFromDiff ?? 3)
+            ),
+            stepsData: parseSpokeWritingSteps(w.stepsData),
+            slotIndex: Math.max(1, Number(w.slotIndex || idx + 1)),
+            colStart: typeof w.colStart === 'number' ? w.colStart : undefined,
+          };
+        })
+        .filter((l: SpokeWritingLesson) => l.title !== '');
+
+      const bySubject = new Map<string, SpokeWritingLesson[]>();
+      lessons.forEach((lesson) => {
+        const key = lesson.topic || 'عام';
+        if (!bySubject.has(key)) bySubject.set(key, []);
+        bySubject.get(key)!.push(lesson);
+      });
+
+      const subjects: SpokeWritingSubject[] = Array.from(bySubject.entries()).map(
+        ([subjectName, subLessons], sIdx) => ({
+          id: `write_subj_${sIdx + 1}`,
+          subjectName,
+          lessons: subLessons,
+        })
+      );
+
+      return { success: true, subjects, lessons };
+    }
+
+    return {
+      success: false,
+      subjects: [],
+      lessons: [],
+      error: res?.error || res?.message || 'لم يتم العثور على دروس سبورة الكتابة في spoke-2',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      subjects: [],
+      lessons: [],
+      error: err?.message || 'تعذر جلب دروس سبورة الكتابة من spoke-2',
+    };
+  }
+}
+
+export async function submitSpokeWritingAnswerApi(
+  webhookUrl: string,
+  payload: {
+    studentId: string;
+    studentName: string;
+    topic: string;
+    slotIndex: number;
+    category?: string;
+    text: string;
+    imageBase64?: string;
+    score: number;
+    details: string;
+  }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanId = String(payload.studentId || '').trim();
+    if (!cleanId) {
+      return { success: false, error: 'رقم الطالب في الشيت مطلوب للمزامنة مع answers 4' };
+    }
+    const postPayload = {
+      action: 'submit_writing_answer',
+      sheetName: 'answers 4',
+      studentId: cleanId,
+      studentName: payload.studentName,
+      topic: payload.topic,
+      slotIndex: Math.max(1, Number(payload.slotIndex || 1)),
+      category: payload.category || 'كتابة',
+      text: payload.text,
+      imageBase64: payload.imageBase64 || '',
+      score: Number(payload.score || 0),
+      details: payload.details || '',
+      timestamp: new Date().toISOString(),
+    };
+    const res = await fetchSpokePostJson(webhookUrl, postPayload);
+    return {
+      success: Boolean(res?.success !== false),
+      error: res?.error || res?.message,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر ترحيل نتيجة الكتابة إلى ورقة answers 4 في spoke-2',
+    };
+  }
+}
+
+export async function evaluateWritingDrawingApi(payload: {
+  targetTitle: string;
+  topic?: string;
+  category?: string;
+  difficulty?: string;
+  repeatCount?: number;
+  imageBase64: string;
+  imageMimeType?: string;
+}): Promise<{
+  success: boolean;
+  evaluation?: {
+    score: number;
+    grade: string;
+    isMatch: boolean;
+    feedback: string;
+    strokeAdvice: string;
+    engineUsed: 'ai';
+  };
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/evaluate-writing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json: any = await resp.json().catch(() => null);
+    if (!resp.ok || !json?.success) {
+      return {
+        success: false,
+        error: json?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return {
+      success: true,
+      evaluation: json.evaluation,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر الاتصال بخادم تقييم الكتابة بالذكاء الاصطناعي',
+    };
+  }
+}
+
 
 
 

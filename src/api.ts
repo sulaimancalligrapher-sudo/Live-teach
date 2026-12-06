@@ -4167,17 +4167,21 @@ export async function evaluatePronunciationAudioApi(payload: {
   spokenText?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  lang?: 'ar' | 'th' | 'en';
 }): Promise<{
   success: boolean;
   transcript?: string;
   evaluation?: {
     score: number;
     grade: string;
+    gradeLocalized?: string;
     isMatch: boolean;
     repetitionsDetected: number;
     requiredRepetitions: number;
     feedback: string;
+    feedbackLocalized?: string;
     makhrajAdvice: string;
+    makhrajAdviceLocalized?: string;
     detectedWord: string;
     engineUsed: 'ai' | 'speech';
   };
@@ -4409,14 +4413,18 @@ export async function evaluateWritingDrawingApi(payload: {
   repeatCount?: number;
   imageBase64: string;
   imageMimeType?: string;
+  lang?: 'ar' | 'th' | 'en';
 }): Promise<{
   success: boolean;
   evaluation?: {
     score: number;
     grade: string;
+    gradeLocalized?: string;
     isMatch: boolean;
     feedback: string;
+    feedbackLocalized?: string;
     strokeAdvice: string;
+    strokeAdviceLocalized?: string;
     engineUsed: 'ai';
   };
   error?: string;

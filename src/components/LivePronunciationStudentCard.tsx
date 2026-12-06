@@ -23,6 +23,7 @@ import { decodeWebmOrOggToAudioBuffer } from '../lib/webmOpusDecoder';
 import {
   evaluateArabicPronunciationDeterministic,
   formatPronunciationDifficultyLabel,
+  getLocalizedEvaluationGrade,
   PronunciationEvaluationResult,
 } from '../lib/pronunciationUtils';
 import {
@@ -547,17 +548,25 @@ export default function LivePronunciationStudentCard({
         spokenText: capturedSpeechText,
         audioBase64,
         audioMimeType,
+        lang: language,
       });
 
       if (aiRes.success && aiRes.evaluation) {
         finalResult = {
           score: aiRes.evaluation.score,
           grade: aiRes.evaluation.grade,
+          gradeLocalized:
+            aiRes.evaluation.gradeLocalized ||
+            getLocalizedEvaluationGrade(aiRes.evaluation.grade, language),
           isMatch: aiRes.evaluation.isMatch,
           repetitionsDetected: aiRes.evaluation.repetitionsDetected,
           requiredRepetitions: aiRes.evaluation.requiredRepetitions,
           feedback: aiRes.evaluation.feedback,
+          feedbackLocalized:
+            aiRes.evaluation.feedbackLocalized || aiRes.evaluation.feedback,
           makhrajAdvice: aiRes.evaluation.makhrajAdvice,
+          makhrajAdviceLocalized:
+            aiRes.evaluation.makhrajAdviceLocalized || aiRes.evaluation.makhrajAdvice,
           detectedWord: aiRes.evaluation.detectedWord,
           engineUsed: aiRes.evaluation.engineUsed,
         };
@@ -571,6 +580,7 @@ export default function LivePronunciationStudentCard({
           difficultyLevel: item.difficultyLevel,
           makhrajTip: item.makhrajTip,
           engineUsed: 'speech',
+          lang: language,
         });
       } else {
         setEvalError(
@@ -631,6 +641,14 @@ export default function LivePronunciationStudentCard({
           grade: finalResult.grade,
           feedback: finalResult.feedback,
           makhrajAdvice: finalResult.makhrajAdvice,
+          studentLang: language,
+          gradeLocalized:
+            finalResult.gradeLocalized ||
+            getLocalizedEvaluationGrade(finalResult.grade, language),
+          feedbackLocalized:
+            finalResult.feedbackLocalized || finalResult.feedback,
+          makhrajAdviceLocalized:
+            finalResult.makhrajAdviceLocalized || finalResult.makhrajAdvice,
           repetitionsDetected: finalResult.repetitionsDetected,
           requiredRepetitions: finalResult.requiredRepetitions,
           engineUsed: finalResult.engineUsed,
@@ -638,7 +656,12 @@ export default function LivePronunciationStudentCard({
         });
       } catch (persistErr: any) {
         console.warn('Firestore pronunciation submission sync warning:', persistErr);
-        setSyncWarning('تم تقييم نطقك وظهرت النتيجة، لكن تعذر حفظ النسخة السحابية تلقائياً.');
+        setSyncWarning(
+          t(
+            'pron_sync_warn',
+            'تم التقييم وظهرت النتيجة، لكن تعذر حفظ النسخة السحابية تلقائياً.'
+          )
+        );
       }
     } catch (err: any) {
       setEvalError(err?.message || 'حدث خطأ أثناء تقييم النطق');
@@ -776,6 +799,25 @@ export default function LivePronunciationStudentCard({
     localEval?.requiredRepetitions ?? existingSubmission?.requiredRepetitions ?? item.repeatCount;
   const hasSavedResult = activeScore !== null;
 
+  const activeGradeDisplay =
+    language === 'ar'
+      ? activeGrade
+      : localEval?.gradeLocalized ||
+        (existingSubmission?.studentLang === language ? existingSubmission.gradeLocalized : '') ||
+        (activeGrade ? getLocalizedEvaluationGrade(activeGrade, language) : '');
+  const activeFeedbackDisplay =
+    language === 'ar'
+      ? activeFeedback
+      : localEval?.feedbackLocalized ||
+        (existingSubmission?.studentLang === language ? existingSubmission.feedbackLocalized : '') ||
+        activeFeedback;
+  const activeMakhrajDisplay =
+    language === 'ar'
+      ? activeMakhrajAdvice
+      : localEval?.makhrajAdviceLocalized ||
+        (existingSubmission?.studentLang === language ? existingSubmission.makhrajAdviceLocalized : '') ||
+        activeMakhrajAdvice;
+
   const retriesRemaining = Math.max(0, Number(item.maxRetries || 0) - retriesUsed);
   const canRetry = Boolean(item.allowRetry && retriesRemaining > 0 && !isRecording && !isEvaluating);
 
@@ -836,7 +878,7 @@ export default function LivePronunciationStudentCard({
                 {item.category}
               </span>
               <span className="px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-300 text-[10px] font-bold">
-                {formatPronunciationDifficultyLabel(item.difficultyLevel)}
+                {formatPronunciationDifficultyLabel(item.difficultyLevel, language)}
               </span>
             </div>
             <div className="text-[11px] font-bold text-slate-400 truncate">
@@ -1011,7 +1053,7 @@ export default function LivePronunciationStudentCard({
                           {t('pron_score_label', 'الدرجة والتقييم')}
                         </div>
                         <div className="text-sm sm:text-base font-black text-white">
-                          {activeGrade || 'تم التقييم'}
+                          {activeGradeDisplay || getLocalizedEvaluationGrade('تم التقييم', language)}
                         </div>
                       </div>
                     </div>
@@ -1086,15 +1128,15 @@ export default function LivePronunciationStudentCard({
                   </div>
                 </div>
 
-                {activeFeedback && (
+                {activeFeedbackDisplay && (
                   <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-200 leading-relaxed font-bold">
-                    {activeFeedback}
+                    {activeFeedbackDisplay}
                   </div>
                 )}
 
-                {activeMakhrajAdvice && activeMakhrajAdvice !== item.makhrajTip && (
+                {activeMakhrajDisplay && activeMakhrajDisplay !== item.makhrajTip && (
                   <div className="text-[11px] text-indigo-300 font-bold">
-                    💡 {activeMakhrajAdvice}
+                    💡 {activeMakhrajDisplay}
                   </div>
                 )}
               </>
@@ -1108,7 +1150,10 @@ export default function LivePronunciationStudentCard({
                 </div>
                 {canRetry && (
                   <div className="text-[11px] text-slate-400 font-bold">
-                    ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.
+                    {t(
+                      'pron_hidden_note',
+                      'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
+                    )}
                   </div>
                 )}
               </div>
@@ -1126,7 +1171,9 @@ export default function LivePronunciationStudentCard({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               {spokeSyncedLocal && (
-                <span className="text-[10px] text-sky-400 font-bold">✓ تمت المزامنة مع spoke-2</span>
+                <span className="text-[10px] text-sky-400 font-bold">
+                  {t('pron_synced_badge', '✓ تمت المزامنة مع spoke-2')}
+                </span>
               )}
 
               {canRetry && (

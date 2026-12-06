@@ -21,6 +21,7 @@ export default async function handler(req: any, res: any) {
       repeatCount: body.repeatCount,
       imageBase64: body.imageBase64,
       imageMimeType: body.imageMimeType,
+      lang: body.lang,
     });
 
     if (!result.success) {

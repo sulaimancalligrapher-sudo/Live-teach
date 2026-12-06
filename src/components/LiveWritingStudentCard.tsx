@@ -19,6 +19,8 @@ import {
   Maximize2,
   Award,
   X,
+  Palette,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   LiveExerciseActiveState,
@@ -31,6 +33,10 @@ import {
   submitSpokeWritingAnswerApi,
 } from '../api';
 import { submitLiveExerciseStudentResult } from '../lib/firebaseLiveService';
+import {
+  formatPronunciationDifficultyLabel,
+  getLocalizedEvaluationGrade,
+} from '../lib/pronunciationUtils';
 import { useLanguage } from '../translations';
 
 interface LiveWritingStudentCardProps {
@@ -55,9 +61,12 @@ interface WritingStroke {
 interface WritingEvaluationResult {
   score: number;
   grade: string;
+  gradeLocalized?: string;
   isMatch: boolean;
   feedback: string;
+  feedbackLocalized?: string;
   strokeAdvice: string;
+  strokeAdviceLocalized?: string;
   engineUsed: 'ai';
 }
 
@@ -137,18 +146,9 @@ function buildCompositeBoardImages(strokes: WritingStroke[]): {
   fullCanvas.height = exportH;
   const ctx = fullCanvas.getContext('2d');
   if (ctx) {
-    // Crisp calligraphy paper background + subtle baseline for Gemini Vision spatial reference
-    ctx.fillStyle = '#fcfbf7';
+    // Pure white canvas background without grid or dashed guidelines
+    ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, exportW, exportH);
-
-    ctx.strokeStyle = '#e2e8f0';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([8, 6]);
-    ctx.beginPath();
-    ctx.moveTo(28, exportH * 0.64);
-    ctx.lineTo(exportW - 28, exportH * 0.64);
-    ctx.stroke();
-    ctx.setLineDash([]);
 
     drawStrokesOnContext(ctx, strokes, exportW, exportH);
   }
@@ -165,7 +165,7 @@ function buildCompositeBoardImages(strokes: WritingStroke[]): {
   thumbCanvas.height = thumbH;
   const tCtx = thumbCanvas.getContext('2d');
   if (tCtx) {
-    tCtx.fillStyle = '#fcfbf7';
+    tCtx.fillStyle = '#ffffff';
     tCtx.fillRect(0, 0, thumbW, thumbH);
     tCtx.drawImage(fullCanvas, 0, 0, thumbW, thumbH);
   }
@@ -194,9 +194,16 @@ export default function LiveWritingStudentCard({
   const [strokes, setStrokes] = useState<WritingStroke[]>([]);
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
   const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS[1].value);
+  const [openColorMenu, setOpenColorMenu] = useState<boolean>(false);
+  const [openWidthMenu, setOpenWidthMenu] = useState<boolean>(false);
   const [showSteps, setShowSteps] = useState<boolean>(true);
   const [showTrace, setShowTrace] = useState<boolean>(true);
   const [traceImgFailed, setTraceImgFailed] = useState<boolean>(false);
+  const [imageAspect, setImageAspect] = useState<number>(1);
+  const [boardSize, setBoardSize] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 320,
+  });
 
   const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState<boolean>(false);
@@ -219,6 +226,7 @@ export default function LiveWritingStudentCard({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const boardBoxRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const isDrawingRef = useRef<boolean>(false);
   const activeStrokeRef = useRef<WritingStroke | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -251,6 +259,9 @@ export default function LiveWritingStudentCard({
     activeStrokeRef.current = null;
     setStrokes([]);
     setTraceImgFailed(false);
+    setImageAspect(1);
+    setOpenColorMenu(false);
+    setOpenWidthMenu(false);
     setShowSteps(!parsedDiff.hideDots && Boolean(lesson?.stepsData?.length));
     setShowTrace(!parsedDiff.hideImage);
     setIsEvaluating(false);
@@ -263,6 +274,41 @@ export default function LiveWritingStudentCard({
     setSpokeSyncedLocal(false);
     setIsMinimized(false);
   }, [activeExercise.roundId]);
+
+  // Measure natural image aspect ratio even when trace image is hidden or still loading
+  useEffect(() => {
+    const imgUrl = lesson?.imageUrl;
+    if (!imgUrl) {
+      setImageAspect(1);
+      return;
+    }
+    let cancelled = false;
+    const probe = new Image();
+    probe.referrerPolicy = 'no-referrer';
+    probe.onload = () => {
+      if (!cancelled && probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+        setImageAspect(probe.naturalWidth / probe.naturalHeight);
+      }
+    };
+    probe.src = imgUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [lesson?.imageUrl, activeExercise.roundId]);
+
+  // Close color/thickness popovers when clicking outside the toolbar
+  useEffect(() => {
+    if (!openColorMenu && !openWidthMenu) return;
+    const handleOutside = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (toolbarRef.current && target && !toolbarRef.current.contains(target)) {
+        setOpenColorMenu(false);
+        setOpenWidthMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [openColorMenu, openWidthMenu]);
 
   useEffect(() => {
     return () => {
@@ -298,19 +344,30 @@ export default function LiveWritingStudentCard({
     []
   );
 
-  // Sync DPR sizing & redraw cleanly on container resize
+  // Sync DPR sizing & board box dimensions cleanly on container resize
   useEffect(() => {
     const box = boardBoxRef.current;
     if (!box) return;
-    redrawCanvas(strokes, activeStrokeRef.current);
+    const updateDims = () => {
+      const rect = box.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setBoardSize((prev) =>
+          Math.abs(prev.width - rect.width) > 0.5 || Math.abs(prev.height - rect.height) > 0.5
+            ? { width: rect.width, height: rect.height }
+            : prev
+        );
+      }
+      redrawCanvas(strokes, activeStrokeRef.current);
+    };
+    updateDims();
 
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
-      redrawCanvas(strokes, activeStrokeRef.current);
+      updateDims();
     });
     ro.observe(box);
     return () => ro.disconnect();
-  }, [strokes, redrawCanvas, isMinimized, localEval, existingSubmission]);
+  }, [strokes, redrawCanvas, isMinimized, localEval, existingSubmission, isRewriting]);
 
   // Auto-submit 0% if teacher closes round before student writes anything
   const activeScore =
@@ -324,6 +381,27 @@ export default function LiveWritingStudentCard({
     localPreviewUrl ?? existingSubmission?.snapshotPreview ?? existingSubmission?.snapshotUrl ?? '';
   const hasSavedResult = activeScore !== null;
   const hasAttemptedOrSaved = Boolean(localEval || existingSubmission);
+
+  const activeGradeDisplay =
+    language === 'ar'
+      ? activeGrade
+      : localEval?.gradeLocalized ||
+        (existingSubmission?.studentLang === language ? existingSubmission.gradeLocalized : '') ||
+        (activeGrade ? getLocalizedEvaluationGrade(activeGrade, language) : '');
+  const activeFeedbackDisplay =
+    language === 'ar'
+      ? activeFeedback
+      : localEval?.feedbackLocalized ||
+        (existingSubmission?.studentLang === language ? existingSubmission.feedbackLocalized : '') ||
+        activeFeedback;
+  const activeStrokeAdviceDisplay =
+    language === 'ar'
+      ? activeStrokeAdvice
+      : localEval?.strokeAdviceLocalized ||
+        (existingSubmission?.studentLang === language
+          ? existingSubmission.strokeAdviceLocalized
+          : '') ||
+        activeStrokeAdvice;
   useEffect(() => {
     if (!activeExercise || activeExercise.exerciseType !== 'writing') return;
     if (activeExercise.status !== 'closed' && activeExercise.status !== 'exited') return;
@@ -536,6 +614,8 @@ export default function LiveWritingStudentCard({
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (isEvaluating || (!isRewriting && hasSavedResult)) return;
     e.preventDefault();
+    if (openColorMenu) setOpenColorMenu(false);
+    if (openWidthMenu) setOpenWidthMenu(false);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
@@ -605,6 +685,7 @@ export default function LiveWritingStudentCard({
         repeatCount: lesson.repeatCount,
         imageBase64: fullPngBase64,
         imageMimeType: 'image/png',
+        lang: language,
       });
 
       if (!aiRes.success || !aiRes.evaluation) {
@@ -614,7 +695,16 @@ export default function LiveWritingStudentCard({
         return;
       }
 
-      const finalResult: WritingEvaluationResult = aiRes.evaluation;
+      const finalResult: WritingEvaluationResult = {
+        ...aiRes.evaluation,
+        gradeLocalized:
+          aiRes.evaluation.gradeLocalized ||
+          getLocalizedEvaluationGrade(aiRes.evaluation.grade, language),
+        feedbackLocalized:
+          aiRes.evaluation.feedbackLocalized || aiRes.evaluation.feedback,
+        strokeAdviceLocalized:
+          aiRes.evaluation.strokeAdviceLocalized || aiRes.evaluation.strokeAdvice,
+      };
 
       // Display score, grade, feedback & thumbnail immediately to the student
       setLocalEval(finalResult);
@@ -666,13 +756,26 @@ export default function LiveWritingStudentCard({
           grade: finalResult.grade,
           feedback: finalResult.feedback,
           strokeAdvice: finalResult.strokeAdvice,
+          studentLang: language,
+          gradeLocalized:
+            finalResult.gradeLocalized ||
+            getLocalizedEvaluationGrade(finalResult.grade, language),
+          feedbackLocalized:
+            finalResult.feedbackLocalized || finalResult.feedback,
+          strokeAdviceLocalized:
+            finalResult.strokeAdviceLocalized || finalResult.strokeAdvice,
           engineUsed: 'ai',
           snapshotPreview: compactThumbnailDataUrl,
           spokeSynced,
         });
       } catch (persistErr) {
         console.warn('Firestore writing submission sync warning:', persistErr);
-        setSyncWarning('تم تقييم كتابتك وظهرت النتيجة، لكن تعذر حفظ النسخة السحابية تلقائياً.');
+        setSyncWarning(
+          t(
+            'pron_sync_warn',
+            'تم التقييم وظهرت النتيجة، لكن تعذر حفظ النسخة السحابية تلقائياً.'
+          )
+        );
       }
     } catch (err: any) {
       setEvalError(err?.message || 'حدث خطأ أثناء تقييم الكتابة');
@@ -696,6 +799,13 @@ export default function LiveWritingStudentCard({
 
   const glyphFallback = extractArabicGlyphFallback(lesson.title);
   const stepsList: SpokeWritingStep[] = Array.isArray(lesson.stepsData) ? lesson.stepsData : [];
+
+  // Exact 1:1 matching container box for both reference image and SVG directional guides
+  const stageRatio = Math.max(0.25, Math.min(4, imageAspect || 1));
+  const availW = Math.max(150, boardSize.width * 0.94);
+  const availH = Math.max(150, boardSize.height * 0.94);
+  const stageH = Math.min(availH, availW / stageRatio);
+  const stageW = stageH * stageRatio;
 
   if (isMinimized) {
     return (
@@ -746,7 +856,7 @@ export default function LiveWritingStudentCard({
                 {lesson.category}
               </span>
               <span className="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-200 text-[10px] font-bold">
-                {parsedDiff.levelLabel}
+                {formatPronunciationDifficultyLabel(parsedDiff.levelLabel, language)}
               </span>
             </div>
             <div className="text-[11px] font-bold text-slate-400 truncate">
@@ -845,41 +955,106 @@ export default function LiveWritingStudentCard({
         ) : isRewriting || !hasSavedResult ? (
           <div className="space-y-3">
             {/* Drawing Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-2xl bg-slate-950 border border-slate-800">
-              {/* Colors + Widths */}
+            <div
+              ref={toolbarRef}
+              className="relative flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-2xl bg-slate-950 border border-slate-800"
+            >
+              {/* Compact Color Picker + Pen Thickness Popovers */}
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1.5 pl-2 border-l border-slate-800">
-                  {PEN_COLORS.map((c) => (
-                    <button
-                      key={c.hex}
-                      type="button"
-                      onClick={() => setPenColor(c.hex)}
-                      title={c.label}
-                      className={`w-6 h-6 rounded-full cursor-pointer transition border-2 ${
-                        penColor === c.hex
-                          ? 'border-white scale-110 ring-2 ring-amber-400/60'
-                          : 'border-slate-700 opacity-80 hover:opacity-100'
-                      }`}
-                      style={{ backgroundColor: c.hex }}
+                {/* Unified Color Picker Button */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenColorMenu((prev) => !prev);
+                      setOpenWidthMenu(false);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
+                      openColorMenu
+                        ? 'bg-slate-800 border-amber-400 text-white'
+                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <span
+                      className="w-4 h-4 rounded-full border border-white/80 shrink-0 shadow-sm"
+                      style={{ backgroundColor: penColor }}
                     />
-                  ))}
+                    <Palette className="w-3.5 h-3.5 text-slate-300" />
+                    <span>{t('writing_color_btn', 'اللون')}</span>
+                  </button>
+
+                  {openColorMenu && (
+                    <div className="absolute top-full mt-2 start-0 z-30 p-2.5 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl flex items-center gap-2">
+                      {PEN_COLORS.map((c) => (
+                        <button
+                          key={c.hex}
+                          type="button"
+                          onClick={() => {
+                            setPenColor(c.hex);
+                            setOpenColorMenu(false);
+                          }}
+                          title={c.label}
+                          className={`w-7 h-7 rounded-full cursor-pointer transition border-2 ${
+                            penColor === c.hex
+                              ? 'border-white scale-110 ring-2 ring-amber-400'
+                              : 'border-slate-600 opacity-85 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: c.hex }}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-1">
-                  {PEN_WIDTHS.map((w) => (
-                    <button
-                      key={w.value}
-                      type="button"
-                      onClick={() => setPenWidth(w.value)}
-                      className={`px-2 py-1 rounded-lg text-[10px] font-black cursor-pointer transition ${
-                        penWidth === w.value
-                          ? 'bg-amber-500 text-slate-950'
-                          : 'bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800'
-                      }`}
-                    >
-                      {w.label}
-                    </button>
-                  ))}
+                {/* Unified Pen Thickness Slider Button */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenWidthMenu((prev) => !prev);
+                      setOpenColorMenu(false);
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer border transition ${
+                      openWidthMenu
+                        ? 'bg-slate-800 border-amber-400 text-white'
+                        : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <span className="w-4 h-4 flex items-center justify-center shrink-0">
+                      <span
+                        className="rounded-full bg-amber-400 block"
+                        style={{
+                          width: `${Math.max(4, Math.min(14, Math.round(penWidth * 0.65)))}px`,
+                          height: `${Math.max(4, Math.min(14, Math.round(penWidth * 0.65)))}px`,
+                        }}
+                      />
+                    </span>
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-slate-300" />
+                    <span>{t('writing_width_btn', 'السُمك')}</span>
+                    <span className="text-[10px] font-mono text-amber-300">{penWidth}px</span>
+                  </button>
+
+                  {openWidthMenu && (
+                    <div className="absolute top-full mt-2 start-0 z-30 p-3 rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl w-52 space-y-2">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-slate-200">
+                        <span>{t('writing_width_btn', 'السُمك')}</span>
+                        <span className="font-mono text-amber-300">{penWidth} px</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
+                        <input
+                          type="range"
+                          min={2}
+                          max={24}
+                          step={1}
+                          value={penWidth}
+                          onChange={(e) => setPenWidth(Number(e.target.value))}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                        <span className="w-4 h-4 rounded-full bg-slate-200 shrink-0" />
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -937,52 +1112,125 @@ export default function LiveWritingStudentCard({
               </div>
             </div>
 
-            {/* 2D Calligraphy Canvas Board (CORS-safe layered DOM architecture) */}
+            {/* Pure White 2D Whiteboard with 1:1 Image + Step-Guide Stage Alignment */}
             <div
               ref={boardBoxRef}
-              className="relative w-full h-64 sm:h-80 rounded-2xl bg-[#fcfbf7] border-2 border-slate-700 shadow-inner overflow-hidden select-none"
+              className="relative w-full h-64 sm:h-80 rounded-2xl bg-white border-2 border-slate-700 shadow-inner overflow-hidden select-none"
             >
-              {/* Layer 1: Calligraphy baseline & trace guide */}
-              <div
-                aria-hidden="true"
-                className="absolute inset-x-6 border-t-2 border-dashed border-slate-300/80 pointer-events-none"
-                style={{ top: '64%' }}
-              />
-              <div
-                aria-hidden="true"
-                className="absolute inset-y-6 left-1/2 border-r border-dashed border-slate-200/80 pointer-events-none"
-              />
+              {/* Centered Exact-Aspect Stage holding Trace Image & Step-Guide SVG together */}
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <div
+                  className="relative shrink-0"
+                  style={{ width: `${stageW}px`, height: `${stageH}px` }}
+                >
+                  {showTrace && !parsedDiff.hideImage && (
+                    lesson.imageUrl && !traceImgFailed ? (
+                      <img
+                        src={lesson.imageUrl}
+                        alt={lesson.title}
+                        referrerPolicy="no-referrer"
+                        onLoad={(e) => {
+                          const nw = e.currentTarget.naturalWidth;
+                          const nh = e.currentTarget.naturalHeight;
+                          if (nw > 0 && nh > 0) {
+                            setImageAspect(nw / nh);
+                          }
+                        }}
+                        onError={() => setTraceImgFailed(true)}
+                        className="w-full h-full object-fill opacity-25 select-none pointer-events-none"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <span
+                          dir="rtl"
+                          className="text-slate-900/15 font-black select-none leading-none text-center px-4"
+                          style={{
+                            fontSize:
+                              glyphFallback.length <= 2
+                                ? '9.5rem'
+                                : glyphFallback.length <= 6
+                                ? '6rem'
+                                : '3.5rem',
+                          }}
+                        >
+                          {glyphFallback}
+                        </span>
+                      </div>
+                    )
+                  )}
 
-              {showTrace && !parsedDiff.hideImage && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none overflow-hidden">
-                  {lesson.imageUrl && !traceImgFailed ? (
-                    <img
-                      src={lesson.imageUrl}
-                      alt={lesson.title}
-                      referrerPolicy="no-referrer"
-                      onError={() => setTraceImgFailed(true)}
-                      className="max-h-[82%] max-w-[85%] object-contain opacity-25 select-none"
-                    />
-                  ) : (
-                    <span
-                      dir="rtl"
-                      className="text-slate-900/15 font-black select-none leading-none text-center px-4"
-                      style={{
-                        fontSize:
-                          glyphFallback.length <= 2
-                            ? '9.5rem'
-                            : glyphFallback.length <= 6
-                            ? '6rem'
-                            : '3.5rem',
-                      }}
+                  {showSteps && stepsList.length > 0 && !parsedDiff.hideDots && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none z-20"
                     >
-                      {glyphFallback}
-                    </span>
+                      <defs>
+                        <marker
+                          id={`arrow_${activeExercise.roundId}`}
+                          viewBox="0 0 10 10"
+                          refX="6"
+                          refY="5"
+                          markerWidth="4"
+                          markerHeight="4"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#0284c7" />
+                        </marker>
+                      </defs>
+                      {stepsList.map((st) => {
+                        const sx = st.startX * 100;
+                        const sy = st.startY * 100;
+                        const ex = st.endX * 100;
+                        const ey = st.endY * 100;
+                        return (
+                          <g key={st.id || st.stepNumber}>
+                            <line
+                              x1={sx}
+                              y1={sy}
+                              x2={ex}
+                              y2={ey}
+                              stroke="#0284c7"
+                              strokeWidth="0.7"
+                              strokeDasharray="1.8 1.2"
+                              markerEnd={`url(#arrow_${activeExercise.roundId})`}
+                              opacity="0.85"
+                            />
+                            <circle
+                              cx={ex}
+                              cy={ey}
+                              r="1.4"
+                              fill="#e11d48"
+                              stroke="#ffffff"
+                              strokeWidth="0.4"
+                            />
+                            <circle
+                              cx={sx}
+                              cy={sy}
+                              r="2.4"
+                              fill="#059669"
+                              stroke="#ffffff"
+                              strokeWidth="0.5"
+                            />
+                            <text
+                              x={sx}
+                              y={sy + 0.9}
+                              textAnchor="middle"
+                              fontSize="2.5"
+                              fontWeight="bold"
+                              fill="#ffffff"
+                            >
+                              {st.stepNumber}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </svg>
                   )}
                 </div>
-              )}
+              </div>
 
-              {/* Layer 2: Interactive transparent HTML5 Canvas */}
+              {/* Layer 2: Interactive transparent HTML5 Canvas covering entire pure white board */}
               <canvas
                 ref={canvasRef}
                 onPointerDown={handlePointerDown}
@@ -993,80 +1241,10 @@ export default function LiveWritingStudentCard({
                 className="absolute inset-0 w-full h-full touch-none cursor-crosshair z-10"
               />
 
-              {/* Layer 3: Numbered stroke step guides (pointer-events-none SVG) */}
-              {showSteps && stepsList.length > 0 && !parsedDiff.hideDots && (
-                <svg
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                  className="absolute inset-0 w-full h-full pointer-events-none z-20"
-                >
-                  <defs>
-                    <marker
-                      id={`arrow_${activeExercise.roundId}`}
-                      viewBox="0 0 10 10"
-                      refX="6"
-                      refY="5"
-                      markerWidth="4"
-                      markerHeight="4"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#0284c7" />
-                    </marker>
-                  </defs>
-                  {stepsList.map((st) => {
-                    const sx = st.startX * 100;
-                    const sy = st.startY * 100;
-                    const ex = st.endX * 100;
-                    const ey = st.endY * 100;
-                    return (
-                      <g key={st.id || st.stepNumber}>
-                        <line
-                          x1={sx}
-                          y1={sy}
-                          x2={ex}
-                          y2={ey}
-                          stroke="#0284c7"
-                          strokeWidth="0.7"
-                          strokeDasharray="1.8 1.2"
-                          markerEnd={`url(#arrow_${activeExercise.roundId})`}
-                          opacity="0.85"
-                        />
-                        <circle
-                          cx={ex}
-                          cy={ey}
-                          r="1.4"
-                          fill="#e11d48"
-                          stroke="#ffffff"
-                          strokeWidth="0.4"
-                        />
-                        <circle
-                          cx={sx}
-                          cy={sy}
-                          r="2.4"
-                          fill="#059669"
-                          stroke="#ffffff"
-                          strokeWidth="0.5"
-                        />
-                        <text
-                          x={sx}
-                          y={sy + 0.9}
-                          textAnchor="middle"
-                          fontSize="2.5"
-                          fontWeight="bold"
-                          fill="#ffffff"
-                        >
-                          {st.stepNumber}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
-              )}
-
               {strokes.length === 0 && (
                 <div className="absolute bottom-2.5 inset-x-0 text-center pointer-events-none z-20">
                   <span className="px-3 py-1 rounded-full bg-slate-900/10 text-slate-600 text-[11px] font-bold">
-                    {t('writing_draw_hint', 'اكتب هنا بالقلم أو بإصبعك فوق الخط المتقطع')}
+                    {t('writing_draw_hint_clean', 'اكتب هنا بالقلم أو بإصبعك')}
                   </span>
                 </div>
               )}
@@ -1122,7 +1300,7 @@ export default function LiveWritingStudentCard({
                           {t('writing_score_label', 'تقييم الخط والكتابة')}
                         </div>
                         <div className="text-sm sm:text-base font-black text-white">
-                          {activeGrade || 'تم التقييم'}
+                          {activeGradeDisplay || getLocalizedEvaluationGrade('تم التقييم', language)}
                         </div>
                       </div>
                     </div>
@@ -1156,16 +1334,16 @@ export default function LiveWritingStudentCard({
                   </div>
                 </div>
 
-                {activeFeedback && (
+                {activeFeedbackDisplay && (
                   <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-200 leading-relaxed font-bold">
-                    {activeFeedback}
+                    {activeFeedbackDisplay}
                   </div>
                 )}
 
-                {activeStrokeAdvice && (
+                {activeStrokeAdviceDisplay && (
                   <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 font-bold flex items-start gap-1.5">
                     <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                    <span>{activeStrokeAdvice}</span>
+                    <span>{activeStrokeAdviceDisplay}</span>
                   </div>
                 )}
               </>
@@ -1179,7 +1357,10 @@ export default function LiveWritingStudentCard({
                 </div>
                 {canRetry && (
                   <div className="text-[11px] text-slate-400 font-bold">
-                    ملاحظة: عرض الدرجة والتقييم للطالب مخفي حالياً من خيارات المعلم.
+                    {t(
+                      'pron_hidden_note',
+                      'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
+                    )}
                   </div>
                 )}
               </div>
@@ -1193,7 +1374,7 @@ export default function LiveWritingStudentCard({
                 <img
                   src={activeSnapshot}
                   alt={lesson.title}
-                  className="w-full max-h-48 object-contain rounded-lg bg-[#fcfbf7] border border-slate-700"
+                  className="w-full max-h-48 object-contain rounded-lg bg-white border border-slate-700"
                 />
               </div>
             )}
@@ -1201,7 +1382,7 @@ export default function LiveWritingStudentCard({
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               {spokeSyncedLocal && (
                 <span className="text-[10px] text-sky-400 font-bold">
-                  ✓ تمت المزامنة مع spoke-2 (answers 4)
+                  {t('pron_synced_badge', '✓ تمت المزامنة مع spoke-2')} (answers 4)
                 </span>
               )}
 

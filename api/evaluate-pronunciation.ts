@@ -22,6 +22,7 @@ export default async function handler(req: any, res: any) {
       spokenText: body.spokenText,
       audioBase64: body.audioBase64,
       audioMimeType: body.audioMimeType,
+      lang: body.lang,
     });
 
     if (!result.success) {

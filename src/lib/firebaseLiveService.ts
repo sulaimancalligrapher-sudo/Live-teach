@@ -4175,6 +4175,11 @@ export async function submitLiveMatchingStudentResult(payload: {
   feedback?: string;
   makhrajAdvice?: string;
   strokeAdvice?: string;
+  studentLang?: 'ar' | 'th' | 'en';
+  gradeLocalized?: string;
+  feedbackLocalized?: string;
+  makhrajAdviceLocalized?: string;
+  strokeAdviceLocalized?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   engineUsed?: string;
@@ -4226,6 +4231,11 @@ export async function submitLiveMatchingStudentResult(payload: {
   if (payload.feedback) recordToSave.feedback = String(payload.feedback);
   if (payload.makhrajAdvice) recordToSave.makhrajAdvice = String(payload.makhrajAdvice);
   if (payload.strokeAdvice) recordToSave.strokeAdvice = String(payload.strokeAdvice);
+  if (payload.studentLang) recordToSave.studentLang = payload.studentLang;
+  if (payload.gradeLocalized) recordToSave.gradeLocalized = String(payload.gradeLocalized);
+  if (payload.feedbackLocalized) recordToSave.feedbackLocalized = String(payload.feedbackLocalized);
+  if (payload.makhrajAdviceLocalized) recordToSave.makhrajAdviceLocalized = String(payload.makhrajAdviceLocalized);
+  if (payload.strokeAdviceLocalized) recordToSave.strokeAdviceLocalized = String(payload.strokeAdviceLocalized);
   if (typeof payload.repetitionsDetected === 'number') {
     recordToSave.repetitionsDetected = payload.repetitionsDetected;
   }

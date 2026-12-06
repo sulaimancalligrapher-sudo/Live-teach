@@ -1,11 +1,14 @@
 export interface PronunciationEvaluationResult {
   score: number;
   grade: string;
+  gradeLocalized?: string;
   isMatch: boolean;
   repetitionsDetected: number;
   requiredRepetitions: number;
   feedback: string;
+  feedbackLocalized?: string;
   makhrajAdvice: string;
+  makhrajAdviceLocalized?: string;
   detectedWord: string;
   engineUsed: 'ai' | 'speech' | 'acoustic_fallback';
 }
@@ -109,11 +112,55 @@ export function getPronunciationGradeLabel(score: number): string {
   return 'يحتاج إلى إعادة';
 }
 
-export function formatPronunciationDifficultyLabel(level?: string): string {
+export function getLocalizedEvaluationGrade(
+  gradeOrScore: string | number | null | undefined,
+  lang: 'ar' | 'th' | 'en' = 'ar'
+): string {
+  const arGrade =
+    typeof gradeOrScore === 'number'
+      ? getPronunciationGradeLabel(gradeOrScore)
+      : String(gradeOrScore || '').trim() || 'مقبول';
+
+  if (lang === 'ar') return arGrade;
+
+  const thMap: Record<string, string> = {
+    'ممتاز': 'ดีเยี่ยม',
+    'جيد جداً': 'ดีมาก',
+    'جيد جدا': 'ดีมาก',
+    'جيد': 'ดี',
+    'مقبول': 'พอใช้',
+    'يحتاج إلى إعادة': 'ต้องลองอีกครั้ง',
+    'لم يُجب': 'ไม่ได้ตอบ',
+    'تم التقييم': 'ประเมินแล้ว',
+  };
+
+  const enMap: Record<string, string> = {
+    'ممتاز': 'Excellent',
+    'جيد جداً': 'Very Good',
+    'جيد جدا': 'Very Good',
+    'جيد': 'Good',
+    'مقبول': 'Fair',
+    'يحتاج إلى إعادة': 'Needs Retry',
+    'لم يُجب': 'Not Answered',
+    'تم التقييم': 'Evaluated',
+  };
+
+  if (lang === 'th') return thMap[arGrade] || arGrade;
+  return enMap[arGrade] || arGrade;
+}
+
+export function formatPronunciationDifficultyLabel(
+  level?: string,
+  lang: 'ar' | 'th' | 'en' = 'ar'
+): string {
   const clean = String(level || '').toLowerCase().trim();
-  if (clean === 'easy' || clean === 'سهل') return 'سهل';
-  if (clean === 'hard' || clean === 'صعب' || clean === 'متقدم') return 'متقدم';
-  return 'متوسط';
+  if (clean === 'easy' || clean === 'سهل') {
+    return lang === 'th' ? 'ง่าย' : lang === 'en' ? 'Easy' : 'سهل';
+  }
+  if (clean === 'hard' || clean === 'صعب' || clean === 'متقدم') {
+    return lang === 'th' ? 'ขั้นสูง' : lang === 'en' ? 'Advanced' : 'متقدم';
+  }
+  return lang === 'th' ? 'ปานกลาง' : lang === 'en' ? 'Medium' : 'متوسط';
 }
 
 function getLetterFormsForTarget(targetBare: string): string[] {
@@ -171,7 +218,10 @@ export function evaluateArabicPronunciationDeterministic(params: {
   difficultyLevel?: string;
   makhrajTip?: string;
   engineUsed?: 'ai' | 'speech' | 'acoustic_fallback';
+  lang?: 'ar' | 'th' | 'en';
 }): PronunciationEvaluationResult {
+  const lang: 'ar' | 'th' | 'en' =
+    params.lang === 'th' || params.lang === 'en' ? params.lang : 'ar';
   const targetClean = stripArabicDiacritics(params.targetWord);
   const targetNorm = normalizeArabicPhonetics(params.targetWord);
   const spokenRaw = String(params.spokenText || '').trim();
@@ -182,14 +232,24 @@ export function evaluateArabicPronunciationDeterministic(params: {
     targetNorm.replace(/\s+/g, '').length <= 2;
 
   if (!spokenNorm) {
+    const arFb = 'لم يتم التقاط نطق واضح، تأكد من الاقتراب من الميكروفون ونطق الكلمة بوضوح.';
+    const locFb =
+      lang === 'th'
+        ? 'ไม่พบเสียงพูดที่ชัดเจน กรุณาขยับเข้าใกล้ไมโครโฟนและออกเสียงให้ชัดเจนอีกครั้ง'
+        : lang === 'en'
+        ? 'No clear speech was detected. Please move closer to the microphone and pronounce the word clearly.'
+        : arFb;
     return {
       score: 0,
       grade: 'يحتاج إلى إعادة',
+      gradeLocalized: getLocalizedEvaluationGrade('يحتاج إلى إعادة', lang),
       isMatch: false,
       repetitionsDetected: 0,
       requiredRepetitions,
-      feedback: 'لم يتم التقاط نطق واضح، تأكد من الاقتراب من الميكروفون ونطق الكلمة بوضوح.',
+      feedback: arFb,
+      feedbackLocalized: locFb,
       makhrajAdvice: params.makhrajTip || '',
+      makhrajAdviceLocalized: params.makhrajTip || '',
       detectedWord: '',
       engineUsed: params.engineUsed || 'speech',
     };
@@ -251,30 +311,61 @@ export function evaluateArabicPronunciationDeterministic(params: {
   const passThreshold = params.difficultyLevel === 'hard' ? 75 : params.difficultyLevel === 'easy' ? 55 : 65;
   const isMatch = finalScore >= passThreshold && (repetitionsDetected > 0 || bestSimilarity >= 0.75);
   const grade = getPronunciationGradeLabel(finalScore);
+  const gradeLocalized = getLocalizedEvaluationGrade(grade, lang);
 
   let feedback = '';
+  let feedbackLocalized = '';
   if (finalScore >= 90) {
     feedback =
       requiredRepetitions > 1 && repetitionsDetected >= requiredRepetitions
         ? `نطق ممتاز وتكرار دقيق (${repetitionsDetected}/${requiredRepetitions}) للكلمة «${targetClean}»!`
         : `نطق ممتاز وواضح للكلمة «${targetClean}»!`;
+    feedbackLocalized =
+      lang === 'th'
+        ? requiredRepetitions > 1 && repetitionsDetected >= requiredRepetitions
+          ? `ออกเสียงคำว่า "${targetClean}" ได้ดีเยี่ยมและครบจำนวนครั้ง (${repetitionsDetected}/${requiredRepetitions})!`
+          : `ออกเสียงคำว่า "${targetClean}" ได้ชัดเจนและดีเยี่ยม!`
+        : lang === 'en'
+        ? requiredRepetitions > 1 && repetitionsDetected >= requiredRepetitions
+          ? `Excellent pronunciation and accurate repetition (${repetitionsDetected}/${requiredRepetitions}) for "${targetClean}"!`
+          : `Excellent and clear pronunciation for "${targetClean}"!`
+        : feedback;
   } else if (finalScore >= passThreshold) {
     feedback =
       requiredRepetitions > 1 && repetitionsDetected < requiredRepetitions
         ? `نطق صحيح، يُستحسن إتمام التكرار المطلوب (${repetitionsDetected}/${requiredRepetitions}).`
         : `نطق جيد جداً، استمر في التدريب على مخارج الحروف.`;
+    feedbackLocalized =
+      lang === 'th'
+        ? requiredRepetitions > 1 && repetitionsDetected < requiredRepetitions
+          ? `ออกเสียงถูกต้องแล้ว แนะนำให้ฝึกซ้ำให้ครบ (${repetitionsDetected}/${requiredRepetitions}) ครั้ง`
+          : `ออกเสียงได้ดีมาก ฝึกฝนฐานเสียงของตัวอักษรต่อไปนะ`
+        : lang === 'en'
+        ? requiredRepetitions > 1 && repetitionsDetected < requiredRepetitions
+          ? `Correct pronunciation! Try completing the required repetitions (${repetitionsDetected}/${requiredRepetitions}).`
+          : `Very good pronunciation! Keep practicing letter articulation.`
+        : feedback;
   } else {
     feedback = `المسموع «${spokenRaw}» يختلف قليلاً عن المطلوب «${targetClean}»، حاول مرة أخرى مع مراعاة المخرج.`;
+    feedbackLocalized =
+      lang === 'th'
+        ? `เสียงที่ได้ยิน "${spokenRaw}" ต่างจากคำเป้าหมาย "${targetClean}" เล็กน้อย ลองใหม่อีกครั้งโดยเน้นฐานเสียงให้ชัด`
+        : lang === 'en'
+        ? `Heard "${spokenRaw}" which differs slightly from "${targetClean}". Please try again focusing on articulation.`
+        : feedback;
   }
 
   return {
     score: finalScore,
     grade,
+    gradeLocalized,
     isMatch,
     repetitionsDetected,
     requiredRepetitions,
     feedback,
+    feedbackLocalized,
     makhrajAdvice: params.makhrajTip || '',
+    makhrajAdviceLocalized: params.makhrajTip || '',
     detectedWord: spokenRaw,
     engineUsed: params.engineUsed || 'speech',
   };

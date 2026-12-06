@@ -1582,6 +1582,7 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
         spokenText: body.spokenText,
         audioBase64: body.audioBase64,
         audioMimeType: body.audioMimeType,
+        lang: body.lang,
       });
 
       if (!result.success) {
@@ -1618,6 +1619,7 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
         repeatCount: body.repeatCount,
         imageBase64: body.imageBase64,
         imageMimeType: body.imageMimeType,
+        lang: body.lang,
       });
 
       if (!result.success) {

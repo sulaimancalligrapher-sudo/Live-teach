@@ -1103,6 +1103,11 @@ export interface LiveExerciseSubmissionRecord {
   feedback?: string;
   makhrajAdvice?: string;
   strokeAdvice?: string;
+  studentLang?: 'ar' | 'th' | 'en';
+  gradeLocalized?: string;
+  feedbackLocalized?: string;
+  makhrajAdviceLocalized?: string;
+  strokeAdviceLocalized?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   engineUsed?: string;

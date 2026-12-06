@@ -358,6 +358,30 @@ function getGradeLabelAr(score: number): string {
   return 'يحتاج إلى إعادة';
 }
 
+function normalizeEvalLang(raw?: string): 'ar' | 'th' | 'en' {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'th' || s.startsWith('th')) return 'th';
+  if (s === 'en' || s.startsWith('en')) return 'en';
+  return 'ar';
+}
+
+function getLocalizedGradeLabelServer(score: number, lang: 'ar' | 'th' | 'en'): string {
+  const ar = getGradeLabelAr(score);
+  if (lang === 'ar') return ar;
+  if (lang === 'th') {
+    if (score >= 90) return 'ดีเยี่ยม';
+    if (score >= 78) return 'ดีมาก';
+    if (score >= 65) return 'ดี';
+    if (score >= 50) return 'พอใช้';
+    return 'ต้องลองอีกครั้ง';
+  }
+  if (score >= 90) return 'Excellent';
+  if (score >= 78) return 'Very Good';
+  if (score >= 65) return 'Good';
+  if (score >= 50) return 'Fair';
+  return 'Needs Retry';
+}
+
 export async function evaluatePronunciationWithGemini(params: {
   targetWord: string;
   category?: string;
@@ -367,6 +391,7 @@ export async function evaluatePronunciationWithGemini(params: {
   spokenText?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  lang?: string;
 }): Promise<{
   success: boolean;
   statusCode: number;
@@ -374,11 +399,14 @@ export async function evaluatePronunciationWithGemini(params: {
   evaluation?: {
     score: number;
     grade: string;
+    gradeLocalized: string;
     isMatch: boolean;
     repetitionsDetected: number;
     requiredRepetitions: number;
     feedback: string;
+    feedbackLocalized: string;
     makhrajAdvice: string;
+    makhrajAdviceLocalized: string;
     detectedWord: string;
     engineUsed: 'ai' | 'speech';
   };
@@ -390,6 +418,7 @@ export async function evaluatePronunciationWithGemini(params: {
     return { success: false, statusCode: 400, error: 'targetWord is required' };
   }
 
+  const studentLang = normalizeEvalLang(params.lang);
   const requiredRepetitions = Math.max(1, Number(params.repeatCount || 1));
   const category = String(params.category || 'الكلمة').trim();
   const makhrajTip = String(params.makhrajTip || '').trim();
@@ -422,6 +451,9 @@ export async function evaluatePronunciationWithGemini(params: {
     };
   }
 
+  const targetLangName =
+    studentLang === 'th' ? 'التايلاندية (Thai)' : studentLang === 'en' ? 'الإنجليزية (English)' : '';
+
   const promptText = `أنت معلم لغة عربية وتجويد ومخارج حروف متخصص لتقييم نطق الطلاب غير الناطقين بالعربية.
 المطلوب من الطالب نطقه: «${targetWord}»
 التصنيف: ${category}
@@ -430,12 +462,16 @@ export async function evaluatePronunciationWithGemini(params: {
 ${makhrajTip ? `ملاحظة المخرج المتوقعة: ${makhrajTip}` : ''}
 ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): ${spokenText}` : ''}
 
-استمع بدقة للتسجيل الصوتي المرفق قيّمه وفق المعايير التالية:
+استمع بدقة للتسجيل الصوتي المرفق وقيّمه وفق المعايير التالية:
 1. استخرج النص العربي الفعلي الذي نطقه الطالب (transcript) بدقة كما سُمع (وإن نطق اسم الحرف أو صوته بالنسبة لـ "الحرف" فاعتمده).
 2. احسب عدد المرات الواضحة التي كرر فيها الطالب النطق (repetitionsDetected).
 3. امنح درجة عادلة من 0 إلى 100 (score) تراعي وضوح المخرج، صحة الحركات والحروف، وعدد التكرارات المطلوب (${requiredRepetitions}). إذا كان الصمت تاماً أو كلاماً غير ذي صلة فاجعل الدرجة منخفضة جداً (0-25).
 4. حدد هل النطق مقبول (isMatch: true إذا الدرجة >= 65).
-5. اكتب تعليقاً تعليمياً مشجعاً ومختصراً باللغة العربية الفصحى (feedback) ونصيحة مخرج صوتي محددة باللغة العربية (makhrajAdvice).`;
+5. اكتب تعليقاً تعليمياً مشجعاً ومختصراً باللغة العربية الفصحى (feedback) ونصيحة مخرج صوتي محددة باللغة العربية (makhrajAdvice) لتظهر للمعلم.${
+    studentLang !== 'ar'
+      ? `\n6. مهم جداً: اكتب أيضاً نسخة مترجمة وواضحة ومشجعة للطالب باللغة ${targetLangName} في حقلَي feedbackLocalized و makhrajAdviceLocalized.`
+      : ''
+  }`;
 
   try {
     const parts: any[] = [];
@@ -449,6 +485,28 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
     }
     parts.push({ text: promptText });
 
+    const schemaProps: Record<string, any> = {
+      transcript: { type: Type.STRING, description: 'ما نطقه الطالب بالعربية' },
+      score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
+      isMatch: { type: Type.BOOLEAN, description: 'هل النطق صحيح ومطابق' },
+      repetitionsDetected: { type: Type.INTEGER, description: 'عدد التكرارات المسموعة' },
+      feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية للمعلم' },
+      makhrajAdvice: { type: Type.STRING, description: 'نصيحة مختصرة لمخرج الحرف بالعربية للمعلم' },
+    };
+    const requiredFields = ['transcript', 'score', 'isMatch', 'repetitionsDetected', 'feedback', 'makhrajAdvice'];
+
+    if (studentLang !== 'ar') {
+      schemaProps.feedbackLocalized = {
+        type: Type.STRING,
+        description: `Student feedback written naturally in ${studentLang === 'th' ? 'Thai' : 'English'}`,
+      };
+      schemaProps.makhrajAdviceLocalized = {
+        type: Type.STRING,
+        description: `Concise articulation advice written naturally in ${studentLang === 'th' ? 'Thai' : 'English'}`,
+      };
+      requiredFields.push('feedbackLocalized', 'makhrajAdviceLocalized');
+    }
+
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: { parts },
@@ -457,15 +515,8 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
-          properties: {
-            transcript: { type: Type.STRING, description: 'ما نطقه الطالب بالعربية' },
-            score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
-            isMatch: { type: Type.BOOLEAN, description: 'هل النطق صحيح ومطابق' },
-            repetitionsDetected: { type: Type.INTEGER, description: 'عدد التكرارات المسموعة' },
-            feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية' },
-            makhrajAdvice: { type: Type.STRING, description: 'نصيحة مختصرة لمخرج الحرف بالعربية' },
-          },
-          required: ['transcript', 'score', 'isMatch', 'repetitionsDetected', 'feedback', 'makhrajAdvice'],
+          properties: schemaProps,
+          required: requiredFields,
         },
       },
     });
@@ -477,6 +528,25 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
     const detectedWord = String(parsed.transcript || spokenText || '').trim();
     const isMatch = Boolean(parsed.isMatch ?? score >= 65);
 
+    const feedbackAr =
+      String(parsed.feedback || '').trim() ||
+      (isMatch ? `نطق جيد جداً للكلمة «${targetWord}»` : `حاول نطق «${targetWord}» بوضوح أكبر`);
+    const makhrajAr = String(parsed.makhrajAdvice || makhrajTip || '').trim();
+
+    let feedbackLocalized = feedbackAr;
+    let makhrajAdviceLocalized = makhrajAr;
+
+    if (studentLang !== 'ar') {
+      const rawLocFb = String(parsed.feedbackLocalized || '').trim();
+      feedbackLocalized = rawLocFb || (await translateWithHttpFallbacks(feedbackAr, studentLang)) || feedbackAr;
+      const rawLocAdv = String(parsed.makhrajAdviceLocalized || '').trim();
+      if (rawLocAdv) {
+        makhrajAdviceLocalized = rawLocAdv;
+      } else if (makhrajAr) {
+        makhrajAdviceLocalized = (await translateWithHttpFallbacks(makhrajAr, studentLang)) || makhrajAr;
+      }
+    }
+
     return {
       success: true,
       statusCode: 200,
@@ -484,13 +554,14 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
       evaluation: {
         score,
         grade: getGradeLabelAr(score),
+        gradeLocalized: getLocalizedGradeLabelServer(score, studentLang),
         isMatch,
         repetitionsDetected: reps,
         requiredRepetitions,
-        feedback:
-          String(parsed.feedback || '').trim() ||
-          (isMatch ? `نطق جيد جداً للكلمة «${targetWord}»` : `حاول نطق «${targetWord}» بوضوح أكبر`),
-        makhrajAdvice: String(parsed.makhrajAdvice || makhrajTip || '').trim(),
+        feedback: feedbackAr,
+        feedbackLocalized,
+        makhrajAdvice: makhrajAr,
+        makhrajAdviceLocalized,
         detectedWord,
         engineUsed: 'ai',
       },
@@ -523,15 +594,19 @@ export async function evaluateWritingWithGemini(params: {
   repeatCount?: number;
   imageBase64?: string;
   imageMimeType?: string;
+  lang?: string;
 }): Promise<{
   success: boolean;
   statusCode: number;
   evaluation?: {
     score: number;
     grade: string;
+    gradeLocalized: string;
     isMatch: boolean;
     feedback: string;
+    feedbackLocalized: string;
     strokeAdvice: string;
+    strokeAdviceLocalized: string;
     engineUsed: 'ai';
   };
   error?: string;
@@ -572,6 +647,9 @@ export async function evaluateWritingWithGemini(params: {
     };
   }
 
+  const studentLang = normalizeEvalLang(params.lang);
+  const targetLangName =
+    studentLang === 'th' ? 'التايلاندية (Thai)' : studentLang === 'en' ? 'الإنجليزية (English)' : '';
   const topic = String(params.topic || '').trim();
   const category = String(params.category || 'كتابة عربية').trim();
   const difficulty = String(params.difficulty || '').trim();
@@ -588,10 +666,34 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
 1. وضوح الحرف أو الكلمة المطلوبة («${targetTitle}») وصحة شكلها واتجاه رسمها وموضع نقاطها (إن كانت حروفاً منقوطة).
 2. اذا كانت السبورة فارغة أو تحتوي على شخبطة عشوائية غير واضحة المعالم أو حرف/كلمة مختلفة تماماً، اجعل الدرجة منخفضة جداً (0-20) وisMatch = false.
 3. امنح درجة عادلة من 0 إلى 100 (score). إذا كانت المحاولة صحيحة ومقروءة بوضوح واجتازت مستوى القبول (>= 65) فاجعل isMatch = true.
-4. اكتب تعليقاً تعليمياً مشجعاً ومختصراً بالعربية الفصحى (feedback).
-5. اكتب نصيحة خطية عملية مختصرة لتحسين الرسم والخط (strokeAdvice) مثل اتجاه السطر أو موضع النقطة أو تقويس الحرف.`;
+4. اكتب تعليقاً تعليمياً مشجعاً ومختصراً بالعربية الفصحى (feedback) لتظهر للمعلم.
+5. اكتب نصيحة خطية عملية مختصرة بالعربية لتحسين الرسم والخط (strokeAdvice) مثل اتجاه السطر أو موضع النقطة أو تقويس الحرف.${
+    studentLang !== 'ar'
+      ? `\n6. مهم جداً: اكتب أيضاً نسخة مترجمة واضحة ومشجعة للطالب باللغة ${targetLangName} في حقلَي feedbackLocalized و strokeAdviceLocalized.`
+      : ''
+  }`;
 
   try {
+    const schemaProps: Record<string, any> = {
+      score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
+      isMatch: { type: Type.BOOLEAN, description: 'هل الكتابة صحيحة ومقروءة' },
+      feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية للمعلم' },
+      strokeAdvice: { type: Type.STRING, description: 'نصيحة خطية مختصرة بالعربية لتحسين رسم الحرف أو الكلمة' },
+    };
+    const requiredFields = ['score', 'isMatch', 'feedback', 'strokeAdvice'];
+
+    if (studentLang !== 'ar') {
+      schemaProps.feedbackLocalized = {
+        type: Type.STRING,
+        description: `Student handwriting feedback written naturally in ${studentLang === 'th' ? 'Thai' : 'English'}`,
+      };
+      schemaProps.strokeAdviceLocalized = {
+        type: Type.STRING,
+        description: `Practical handwriting tip written naturally in ${studentLang === 'th' ? 'Thai' : 'English'}`,
+      };
+      requiredFields.push('feedbackLocalized', 'strokeAdviceLocalized');
+    }
+
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
       contents: {
@@ -610,13 +712,8 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
-          properties: {
-            score: { type: Type.INTEGER, description: 'الدرجة من 0 إلى 100' },
-            isMatch: { type: Type.BOOLEAN, description: 'هل الكتابة صحيحة ومقروءة' },
-            feedback: { type: Type.STRING, description: 'تعليق تشجيعي وتصحيحي مختصر بالعربية' },
-            strokeAdvice: { type: Type.STRING, description: 'نصيحة خطية مختصرة لتحسين رسم الحرف أو الكلمة' },
-          },
-          required: ['score', 'isMatch', 'feedback', 'strokeAdvice'],
+          properties: schemaProps,
+          required: requiredFields,
         },
       },
     });
@@ -625,6 +722,24 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
     const parsed = JSON.parse(rawJson || '{}');
     const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
     const isMatch = Boolean(parsed.isMatch ?? score >= 65);
+    const feedbackAr =
+      String(parsed.feedback || '').trim() ||
+      (isMatch ? `كتابة جميلة وواضحة للمطلوب «${targetTitle}»` : `حاول تحسين رسم «${targetTitle}» مع الانتباه لتفاصيل الحرف`);
+    const strokeAr = String(parsed.strokeAdvice || '').trim();
+
+    let feedbackLocalized = feedbackAr;
+    let strokeAdviceLocalized = strokeAr;
+
+    if (studentLang !== 'ar') {
+      const rawLocFb = String(parsed.feedbackLocalized || '').trim();
+      feedbackLocalized = rawLocFb || (await translateWithHttpFallbacks(feedbackAr, studentLang)) || feedbackAr;
+      const rawLocAdv = String(parsed.strokeAdviceLocalized || '').trim();
+      if (rawLocAdv) {
+        strokeAdviceLocalized = rawLocAdv;
+      } else if (strokeAr) {
+        strokeAdviceLocalized = (await translateWithHttpFallbacks(strokeAr, studentLang)) || strokeAr;
+      }
+    }
 
     return {
       success: true,
@@ -632,11 +747,12 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
       evaluation: {
         score,
         grade: getGradeLabelAr(score),
+        gradeLocalized: getLocalizedGradeLabelServer(score, studentLang),
         isMatch,
-        feedback:
-          String(parsed.feedback || '').trim() ||
-          (isMatch ? `كتابة جميلة وواضحة للمطلوب «${targetTitle}»` : `حاول تحسين رسم «${targetTitle}» مع الانتباه لتفاصيل الحرف`),
-        strokeAdvice: String(parsed.strokeAdvice || '').trim(),
+        feedback: feedbackAr,
+        feedbackLocalized,
+        strokeAdvice: strokeAr,
+        strokeAdviceLocalized,
         engineUsed: 'ai',
       },
     };

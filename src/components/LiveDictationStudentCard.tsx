@@ -15,6 +15,10 @@ import {
   X,
   AlertCircle,
   ImageIcon,
+  Delete,
+  RotateCcw,
+  Space,
+  Layers,
 } from 'lucide-react';
 import {
   LiveExerciseActiveState,
@@ -29,6 +33,7 @@ import {
 import {
   DictationEvaluationResult,
   evaluateArabicDictation,
+  getDeterministicShuffledPool,
   parseDictationExerciseData,
 } from '../lib/dictationUtils';
 import { getLocalizedEvaluationGrade } from '../lib/pronunciationUtils';
@@ -41,6 +46,10 @@ interface LiveDictationStudentCardProps {
   sheetNumber: string;
   existingSubmission?: LiveExerciseSubmissionRecord | null;
 }
+
+type SelectedTileToken =
+  | { kind: 'tile'; poolIdx: number; text: string }
+  | { kind: 'space' };
 
 function isSafariOrWebmUnsupported(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
@@ -79,11 +88,32 @@ export default function LiveDictationStudentCard({
         questionText: exercise?.questionText || activeExercise?.questionText || '',
         correctAnswer: exercise?.correctAnswer || '',
         settingsString: exercise?.settingsString || '',
+        scrambledPool: exercise?.scrambledPool || '',
       }),
-    [exercise?.questionText, exercise?.correctAnswer, exercise?.settingsString, activeExercise?.questionText]
+    [
+      exercise?.questionText,
+      exercise?.correctAnswer,
+      exercise?.settingsString,
+      exercise?.scrambledPool,
+      activeExercise?.questionText,
+    ]
+  );
+
+  const shuffledPool = useMemo(
+    () =>
+      getDeterministicShuffledPool(
+        parsed.poolTokens,
+        `${activeExercise.roundId}_${exercise?.id || ''}`,
+        parsed.fullCorrectText
+      ),
+    [parsed.poolTokens, parsed.fullCorrectText, activeExercise.roundId, exercise?.id]
   );
 
   const [typedText, setTypedText] = useState<string>('');
+  const [selectedTiles, setSelectedTiles] = useState<SelectedTileToken[]>([]);
+  const [selectedBlankChoice, setSelectedBlankChoice] = useState<string>('');
+  const [useKeyboardMode, setUseKeyboardMode] = useState<boolean>(false);
+
   const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState<boolean>(false);
   const [audioNotice, setAudioNotice] = useState<string | null>(null);
@@ -132,6 +162,9 @@ export default function LiveDictationStudentCard({
   useEffect(() => {
     stopAudio();
     setTypedText('');
+    setSelectedTiles([]);
+    setSelectedBlankChoice('');
+    setUseKeyboardMode(false);
     setAudioNotice(null);
     setIsSubmitting(false);
     setInputError(null);
@@ -151,6 +184,43 @@ export default function LiveDictationStudentCard({
     };
   }, []);
 
+  // Build assembled string from selected tiles (for letter_order or word_order)
+  const assembledTileString = useMemo(() => {
+    if (selectedTiles.length === 0) return '';
+    if (parsed.mode === 'word_order') {
+      return selectedTiles
+        .map((tk) => (tk.kind === 'space' ? '' : tk.text))
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+    }
+    // letter_order: concatenate directly; space tokens insert a space
+    return selectedTiles
+      .map((tk) => (tk.kind === 'space' ? ' ' : tk.text))
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }, [selectedTiles, parsed.mode]);
+
+  const hasTilePool = shuffledPool.length > 0 && parsed.mode !== 'typing';
+  const showInteractiveTiles = hasTilePool && !useKeyboardMode;
+
+  const effectiveAnswerInput = useMemo(() => {
+    if (showInteractiveTiles) {
+      if (parsed.mode === 'fill_blank') return selectedBlankChoice.trim();
+      return assembledTileString.trim();
+    }
+    return typedText.trim();
+  }, [showInteractiveTiles, parsed.mode, selectedBlankChoice, assembledTileString, typedText]);
+
+  const usedPoolIndices = useMemo(() => {
+    const s = new Set<number>();
+    selectedTiles.forEach((tk) => {
+      if (tk.kind === 'tile') s.add(tk.poolIdx);
+    });
+    return s;
+  }, [selectedTiles]);
+
   // Reconstruct diff tokens cleanly even if student reloaded after submitting
   const effectiveEval: DictationEvaluationResult | null = useMemo(() => {
     if (localEval) return localEval;
@@ -164,6 +234,7 @@ export default function LiveDictationStudentCard({
       questionText: exercise.questionText,
       correctAnswer: exercise.correctAnswer,
       settingsString: exercise.settingsString,
+      scrambledPool: exercise.scrambledPool,
       strictness,
       lang: language,
     });
@@ -434,12 +505,51 @@ export default function LiveDictationStudentCard({
     setAudioNotice(t('dict_audio_unavailable', 'تعذر تشغيل الصوت على هذا المتصفح.'));
   };
 
+  const handleSelectPoolTile = (poolIdx: number, tokenText: string) => {
+    if (isSubmitting) return;
+    if (inputError) setInputError(null);
+    if (parsed.mode === 'fill_blank') {
+      setSelectedBlankChoice(tokenText);
+      return;
+    }
+    if (usedPoolIndices.has(poolIdx)) return;
+    setSelectedTiles((prev) => [...prev, { kind: 'tile', poolIdx, text: tokenText }]);
+  };
+
+  const handleRemovePlacedTile = (placedIdx: number) => {
+    if (isSubmitting) return;
+    setSelectedTiles((prev) => prev.filter((_, i) => i !== placedIdx));
+  };
+
+  const handleInsertSpace = () => {
+    if (isSubmitting || parsed.mode !== 'letter_order') return;
+    if (selectedTiles.length === 0) return;
+    if (selectedTiles[selectedTiles.length - 1]?.kind === 'space') return;
+    setSelectedTiles((prev) => [...prev, { kind: 'space' }]);
+  };
+
+  const handleBackspaceTile = () => {
+    if (isSubmitting || selectedTiles.length === 0) return;
+    setSelectedTiles((prev) => prev.slice(0, -1));
+  };
+
+  const handleClearTiles = () => {
+    if (isSubmitting) return;
+    setSelectedTiles([]);
+    setSelectedBlankChoice('');
+    setInputError(null);
+  };
+
   const handleSubmitDictation = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isSubmitting) return;
-    const cleanInput = typedText.trim();
+    const cleanInput = effectiveAnswerInput;
     if (!cleanInput) {
-      setInputError(t('dict_empty_input_err', 'يرجى كتابة الإجابة بالحروف العربية أولاً.'));
+      setInputError(
+        showInteractiveTiles
+          ? t('dict_empty_tiles_err', 'يرجى ترتيب البطاقات أو اختيار الإجابة أولاً.')
+          : t('dict_empty_input_err', 'يرجى كتابة الإجابة بالحروف العربية أولاً.')
+      );
       return;
     }
 
@@ -452,6 +562,7 @@ export default function LiveDictationStudentCard({
       questionText: exercise.questionText,
       correctAnswer: exercise.correctAnswer,
       settingsString: exercise.settingsString,
+      scrambledPool: exercise.scrambledPool,
       strictness,
       lang: language,
     });
@@ -472,7 +583,7 @@ export default function LiveDictationStudentCard({
           studentText: evalRes.studentText,
           score: evalRes.score,
           grade: evalRes.grade,
-          formulaString: `إملاء «${evalRes.expectedText}» — المكتوب: «${evalRes.studentText}» (${evalRes.score}%)`,
+          formulaString: `إملاء «${evalRes.expectedText}» — إجابة الطالب: «${evalRes.studentText}» (${evalRes.score}%)`,
         });
         spokeSynced = Boolean(spRes.success);
       } catch {}
@@ -491,12 +602,12 @@ export default function LiveDictationStudentCard({
         classroomName: activeExercise.classroomName,
         subjectName: activeExercise.subjectName || exercise.subjectName || '',
         exerciseNumber: exercise.exerciseNumber || activeExercise.exerciseNumber || 1,
-        exerciseTitle: `إملاء: ${evalRes.expectedText}`,
+        exerciseTitle: `إملاء: ${parsed.fullCorrectText}`,
         totalPairs: evalRes.totalUnits,
         correctCount: evalRes.correctCount,
         wrongCount: evalRes.wrongCount,
         percentage: evalRes.score,
-        formulaString: `إملاء «${evalRes.expectedText}» — ${evalRes.grade} (${evalRes.score}%)`,
+        formulaString: `إملاء «${parsed.fullCorrectText}» — ${evalRes.grade} (${evalRes.score}%)`,
         targetWord: evalRes.expectedText,
         typedAnswer: evalRes.studentText,
         grade: evalRes.grade,
@@ -518,9 +629,7 @@ export default function LiveDictationStudentCard({
   };
 
   const retriesRemaining = Math.max(0, Number(exercise.maxRetries ?? 3) - retriesUsed);
-  const canRetry = Boolean(
-    exercise.allowRetry && !parsed.noReview && retriesRemaining > 0 && !isSubmitting
-  );
+  const canRetry = Boolean(exercise.allowRetry && retriesRemaining > 0 && !isSubmitting);
 
   const handleRetryClick = () => {
     if (!canRetry) return;
@@ -528,6 +637,8 @@ export default function LiveDictationStudentCard({
     setLocalEval(null);
     setInputError(null);
     setTypedText('');
+    setSelectedTiles([]);
+    setSelectedBlankChoice('');
     setIsRetrying(true);
   };
 
@@ -542,6 +653,15 @@ export default function LiveDictationStudentCard({
       ? effectiveEval?.grade || existingSubmission?.grade || ''
       : effectiveEval?.gradeLocalized ||
         getLocalizedEvaluationGrade(existingSubmission?.grade || effectiveEval?.score || 0, language);
+
+  const modeBadgeLabel =
+    parsed.mode === 'letter_order'
+      ? t('dict_mode_letter_order', 'ترتيب الحروف')
+      : parsed.mode === 'word_order'
+      ? t('dict_mode_word_order', 'ترتيب الكلمات')
+      : parsed.mode === 'fill_blank'
+      ? t('dict_mode_fill_blank', 'إكمال الناقص')
+      : t('dict_mode_typing', 'كتابة حرة');
 
   if (isMinimized) {
     return (
@@ -582,11 +702,16 @@ export default function LiveDictationStudentCard({
         <div className="px-4 py-3 bg-gradient-to-r from-sky-950/85 via-slate-900 to-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/30 text-sky-300 flex items-center justify-center shrink-0">
-              <Keyboard className="w-4.5 h-4.5" />
+              {hasTilePool ? <Layers className="w-4.5 h-4.5" /> : <Keyboard className="w-4.5 h-4.5" />}
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-black text-sky-300">
-                {t('dict_badge_title', 'تمرين الإملاء الكتابي')}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-black text-sky-300">
+                  {t('dict_badge_title', 'تمرين الإملاء الكتابي')}
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/30 text-sky-200 text-[10px] font-bold">
+                  {modeBadgeLabel}
+                </span>
               </div>
               <div className="text-[11px] text-slate-400 truncate">
                 {activeExercise.subjectName} · {t('dict_exercise_num', 'تمرين')}{' '}
@@ -616,15 +741,6 @@ export default function LiveDictationStudentCard({
                 <h4 className="text-sm sm:text-base font-black text-white leading-relaxed">
                   {parsed.promptText}
                 </h4>
-
-                {parsed.isFillInBlank && parsed.blankTemplateDisplay && (
-                  <div
-                    dir="rtl"
-                    className="inline-block mt-1 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-amber-300 font-bold text-base sm:text-lg tracking-wide"
-                  >
-                    {parsed.blankTemplateDisplay}
-                  </div>
-                )}
               </div>
 
               <button
@@ -680,37 +796,251 @@ export default function LiveDictationStudentCard({
             )}
           </div>
 
-          {/* Typing Form (when attempting or retrying) */}
+          {/* Interactive Attempt Zone */}
           {showForm && (
-            <form onSubmit={handleSubmitDictation} className="space-y-3">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <label className="font-bold text-slate-300">
-                    {t('dict_input_label', 'اكتب الإملاء هنا بالكيبورد (العربية):')}
-                  </label>
-                  <span className="text-[11px] text-slate-400 tabular-nums">
-                    {strictness === 'strict'
-                      ? t('dict_mode_strict', 'دقيق بالحروف')
-                      : t('dict_mode_flex', 'مرن')}
-                  </span>
+            <form onSubmit={handleSubmitDictation} className="space-y-3.5">
+              {/* MODE A: Scrambled Tiles / Fill-in-Blank Selector */}
+              {showInteractiveTiles ? (
+                <div className="space-y-3.5">
+                  {/* Fill-in-Blank Visual Slot Frame */}
+                  {parsed.mode === 'fill_blank' && parsed.blankParts ? (
+                    <div className="p-4 rounded-2xl bg-slate-950 border-2 border-slate-700 flex flex-col items-center gap-2">
+                      <div className="text-[11px] font-bold text-slate-400">
+                        {t('dict_fill_slot_hint', 'اضغط على البطاقة المناسبة لإكمال الفراغ:')}
+                      </div>
+                      <div
+                        dir="rtl"
+                        className={`flex flex-wrap items-center justify-center ${
+                          parsed.blankParts.isWordJoined ? 'gap-1' : 'gap-2.5'
+                        } text-2xl sm:text-3xl font-black text-white py-2`}
+                      >
+                        {parsed.blankParts.before && (
+                          <span className="text-slate-200">{parsed.blankParts.before}</span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedBlankChoice('')}
+                          title={selectedBlankChoice ? t('dict_clear_btn', 'مسح') : undefined}
+                          className={`min-w-[4.2rem] px-3 py-1.5 rounded-xl border-2 text-center transition cursor-pointer ${
+                            selectedBlankChoice
+                              ? 'bg-sky-500/20 border-sky-400 text-sky-300 hover:bg-rose-500/15 hover:border-rose-400'
+                              : 'bg-slate-900 border-dashed border-amber-400/70 text-amber-300/70'
+                          }`}
+                        >
+                          {selectedBlankChoice || '.....'}
+                        </button>
+
+                        {parsed.blankParts.after && (
+                          <span className="text-slate-200">{parsed.blankParts.after}</span>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    /* Letter Ordering / Word Ordering Answer Construction Box */
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-slate-300">
+                          {parsed.mode === 'word_order'
+                            ? t('dict_arranged_words_label', 'ترتيب الجملة:')
+                            : t('dict_arranged_letters_label', 'الكلمة / الجملة المرتبة:')}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {parsed.mode === 'letter_order' && parsed.fullCorrectText.includes(' ') && (
+                            <button
+                              type="button"
+                              onClick={handleInsertSpace}
+                              disabled={isSubmitting || selectedTiles.length === 0}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                            >
+                              <Space className="w-3.5 h-3.5" />
+                              <span>{t('dict_space_btn', 'مسافة')}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleBackspaceTile}
+                            disabled={isSubmitting || selectedTiles.length === 0}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-amber-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Delete className="w-3.5 h-3.5" />
+                            <span>{t('dict_undo_btn', 'تراجع')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleClearTiles}
+                            disabled={isSubmitting || selectedTiles.length === 0}
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-900/40 disabled:opacity-40 text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{t('dict_clear_btn', 'مسح')}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div
+                        dir="rtl"
+                        className="min-h-[4.25rem] p-3 rounded-2xl bg-slate-950 border-2 border-slate-700 flex flex-wrap items-center gap-2"
+                      >
+                        {selectedTiles.length === 0 ? (
+                          <span className="text-xs sm:text-sm text-slate-500 font-bold">
+                            {parsed.mode === 'word_order'
+                              ? t('dict_tap_words_hint', 'اضغط على الكلمات في الأسفل لترتيب الجملة هنا...')
+                              : t('dict_tap_letters_hint', 'اضغط على الحروف في الأسفل لترتيب الإجابة هنا...')}
+                          </span>
+                        ) : (
+                          selectedTiles.map((tk, pIdx) =>
+                            tk.kind === 'space' ? (
+                              <button
+                                key={`sp_${pIdx}`}
+                                type="button"
+                                onClick={() => handleRemovePlacedTile(pIdx)}
+                                className="px-2.5 py-1.5 rounded-xl bg-slate-800 border border-slate-600 text-slate-400 text-xs font-bold cursor-pointer hover:border-rose-400 hover:text-rose-300"
+                                title={t('dict_remove_tile_hint', 'اضغط للإزالة')}
+                              >
+                                ␣
+                              </button>
+                            ) : (
+                              <button
+                                key={`pl_${tk.poolIdx}_${pIdx}`}
+                                type="button"
+                                onClick={() => handleRemovePlacedTile(pIdx)}
+                                className={`px-3.5 py-2 rounded-xl bg-sky-500/20 hover:bg-rose-500/20 border-2 border-sky-400/70 hover:border-rose-400 text-white font-black cursor-pointer transition ${
+                                  parsed.mode === 'word_order' ? 'text-sm sm:text-base' : 'text-lg sm:text-xl min-w-[2.6rem]'
+                                }`}
+                                title={t('dict_remove_tile_hint', 'اضغط للإزالة')}
+                              >
+                                {tk.text}
+                              </button>
+                            )
+                          )
+                        )}
+                      </div>
+
+                      {assembledTileString && (
+                        <div
+                          dir="rtl"
+                          className="px-3 py-1.5 rounded-xl bg-slate-950/60 border border-slate-800 text-sm sm:text-base font-black text-sky-300 flex items-center gap-2"
+                        >
+                          <span className="text-[11px] text-slate-400 font-bold">
+                            {t('dict_preview_assembled', 'النص المتكوّن:')}
+                          </span>
+                          <span>{assembledTileString}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Available Scrambled Pool Tray */}
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold text-slate-400">
+                      {parsed.mode === 'word_order'
+                        ? t('dict_pool_words_label', 'الكلمات المتاحة:')
+                        : parsed.mode === 'fill_blank'
+                        ? t('dict_pool_choices_label', 'الاختيارات المتاحة:')
+                        : t('dict_pool_letters_label', 'الحروف المتاحة:')}
+                    </div>
+                    <div
+                      dir="rtl"
+                      className="p-3 rounded-2xl bg-slate-950/70 border border-slate-800 flex flex-wrap items-center justify-center gap-2"
+                    >
+                      {shuffledPool.map((tok, idx) => {
+                        const isUsed =
+                          parsed.mode === 'fill_blank'
+                            ? selectedBlankChoice === tok
+                            : usedPoolIndices.has(idx);
+                        return (
+                          <button
+                            key={`pool_${idx}`}
+                            type="button"
+                            disabled={isSubmitting || (parsed.mode !== 'fill_blank' && isUsed)}
+                            onClick={() => handleSelectPoolTile(idx, tok)}
+                            className={`px-3.5 py-2 rounded-xl font-black border-2 transition cursor-pointer ${
+                              parsed.mode === 'word_order'
+                                ? 'text-sm sm:text-base'
+                                : 'text-lg sm:text-xl min-w-[2.75rem]'
+                            } ${
+                              isUsed
+                                ? parsed.mode === 'fill_blank'
+                                  ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-lg'
+                                  : 'bg-slate-900 text-slate-600 border-slate-800 opacity-40 cursor-not-allowed'
+                                : 'bg-slate-800 hover:bg-sky-500/20 text-white border-slate-600 hover:border-sky-400 active:scale-95 shadow'
+                            }`}
+                          >
+                            {tok}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
-                <textarea
-                  dir="rtl"
-                  rows={2}
-                  value={typedText}
-                  onChange={(e) => {
-                    setTypedText(e.target.value);
-                    if (inputError) setInputError(null);
-                  }}
-                  disabled={isSubmitting}
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="off"
-                  spellCheck={false}
-                  placeholder={t('dict_input_placeholder', 'اكتب الكلمة أو الجملة كما سمعتها...')}
-                  className="w-full px-4 py-3.5 rounded-2xl bg-slate-950 border-2 border-slate-700 focus:border-sky-400 text-white text-lg sm:text-xl font-bold outline-none resize-none transition placeholder:text-slate-600 placeholder:text-sm"
-                />
-              </div>
+              ) : (
+                /* MODE B: Direct Arabic Keyboard Input */
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <label className="font-bold text-slate-300">
+                      {parsed.mode === 'fill_blank'
+                        ? t('dict_fill_keyboard_label', 'اكتب الجزء الناقص أو الكلمة الكاملة:')
+                        : t('dict_input_label', 'اكتب الإملاء هنا بالكيبورد (العربية):')}
+                    </label>
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {strictness === 'strict'
+                        ? t('dict_mode_strict', 'دقيق بالحروف')
+                        : t('dict_mode_flex', 'مرن')}
+                    </span>
+                  </div>
+                  {parsed.mode === 'fill_blank' && parsed.blankTemplateDisplay && (
+                    <div
+                      dir="rtl"
+                      className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-amber-300 font-bold text-base sm:text-lg text-center"
+                    >
+                      {parsed.blankTemplateDisplay}
+                    </div>
+                  )}
+                  <textarea
+                    dir="rtl"
+                    rows={2}
+                    value={typedText}
+                    onChange={(e) => {
+                      setTypedText(e.target.value);
+                      if (inputError) setInputError(null);
+                    }}
+                    disabled={isSubmitting}
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    placeholder={t('dict_input_placeholder', 'اكتب الكلمة أو الجملة كما سمعتها...')}
+                    className="w-full px-4 py-3.5 rounded-2xl bg-slate-950 border-2 border-slate-700 focus:border-sky-400 text-white text-lg sm:text-xl font-bold outline-none resize-none transition placeholder:text-slate-600 placeholder:text-sm"
+                  />
+                </div>
+              )}
+
+              {/* Toggle between Tiles & Keyboard when pool is available */}
+              {hasTilePool && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUseKeyboardMode((v) => !v);
+                      setInputError(null);
+                    }}
+                    className="text-[11px] font-bold text-sky-300 hover:text-sky-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {useKeyboardMode ? (
+                      <>
+                        <Layers className="w-3.5 h-3.5" />
+                        <span>{t('dict_switch_to_tiles', 'العودة إلى بطاقات الترتيب')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Keyboard className="w-3.5 h-3.5" />
+                        <span>{t('dict_switch_to_keyboard', 'أو الكتابة بلوحة المفاتيح')}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
 
               {inputError && (
                 <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center gap-2">
@@ -721,7 +1051,7 @@ export default function LiveDictationStudentCard({
 
               <button
                 type="submit"
-                disabled={isSubmitting || !typedText.trim()}
+                disabled={isSubmitting || !effectiveAnswerInput}
                 className="w-full py-3.5 px-5 rounded-2xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20 cursor-pointer transition active:scale-[0.99]"
               >
                 {isSubmitting ? (
@@ -734,7 +1064,7 @@ export default function LiveDictationStudentCard({
             </form>
           )}
 
-          {/* Result Block (spoke-2 style letter comparison) */}
+          {/* Result Block (spoke-2 style comparison) */}
           {hasSavedResult && !isRetrying && (
             <div className="space-y-3">
               {!activeExercise.showResultsToStudents ? (
@@ -788,85 +1118,137 @@ export default function LiveDictationStudentCard({
                       </div>
                     </div>
 
-                    {/* Spoke-2 Style Letter-by-Letter Visual Comparison */}
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-bold">
-                        <span>{t('dict_letter_diff_title', 'مقارنة الحروف (أسلوب spoke-2):')}</span>
-                        <span className="tabular-nums">
-                          {t('dict_correct_letters', 'صحيح')}: {effectiveEval.correctCount} ·{' '}
-                          {t('dict_wrong_letters', 'اختلاف')}: {effectiveEval.wrongCount}
-                        </span>
+                    {/* Word-by-word comparison when word_order */}
+                    {effectiveEval.wordDiffTokens && effectiveEval.wordDiffTokens.length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-bold">
+                          <span>{t('dict_word_diff_title', 'مقارنة ترتيب الكلمات:')}</span>
+                          <span className="tabular-nums">
+                            {t('dict_correct_letters', 'صحيح')}: {effectiveEval.correctCount} ·{' '}
+                            {t('dict_wrong_letters', 'اختلاف')}: {effectiveEval.wrongCount}
+                          </span>
+                        </div>
+                        <div
+                          dir="rtl"
+                          className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-slate-900 border border-slate-800"
+                        >
+                          {effectiveEval.wordDiffTokens.map((wt, idx) => (
+                            <span
+                              key={idx}
+                              className={`inline-flex flex-col items-center px-3 py-1.5 rounded-xl border text-sm font-black ${
+                                wt.status === 'correct'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : wt.status === 'missing'
+                                  ? 'bg-amber-500/15 border-dashed border-amber-400/60 text-amber-300'
+                                  : 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+                              }`}
+                            >
+                              {wt.status === 'correct' ? (
+                                <>
+                                  <span>{wt.actualWord}</span>
+                                  <span className="text-[10px]">✓</span>
+                                </>
+                              ) : wt.status === 'wrong' ? (
+                                <>
+                                  <span className="line-through">{wt.actualWord}</span>
+                                  <span className="text-[11px] text-emerald-300">{wt.expectedWord} ✗</span>
+                                </>
+                              ) : wt.status === 'missing' ? (
+                                <>
+                                  <span>{wt.expectedWord}</span>
+                                  <span className="text-[10px]">{t('dict_missing_tag', 'ناقص')}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="line-through">{wt.actualWord}</span>
+                                  <span className="text-[10px]">{t('dict_extra_tag', 'زائد')}</span>
+                                </>
+                              )}
+                            </span>
+                          ))}
+                        </div>
                       </div>
+                    ) : (
+                      /* Spoke-2 Style Letter-by-Letter Visual Comparison */
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-bold">
+                          <span>{t('dict_letter_diff_title', 'مقارنة الحروف (أسلوب spoke-2):')}</span>
+                          <span className="tabular-nums">
+                            {t('dict_correct_letters', 'صحيح')}: {effectiveEval.correctCount} ·{' '}
+                            {t('dict_wrong_letters', 'اختلاف')}: {effectiveEval.wrongCount}
+                          </span>
+                        </div>
 
-                      <div
-                        dir="rtl"
-                        className="flex flex-wrap items-center gap-1.5 p-3 rounded-xl bg-slate-900 border border-slate-800"
-                      >
-                        {effectiveEval.diffTokens.map((tok, idx) => {
-                          if (tok.status === 'correct') {
-                            return (
-                              <span
-                                key={idx}
-                                className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300"
-                              >
-                                <span className="text-base sm:text-lg font-black leading-none">
-                                  {tok.actualChar === ' ' ? '␣' : tok.actualChar}
+                        <div
+                          dir="rtl"
+                          className="flex flex-wrap items-center gap-1.5 p-3 rounded-xl bg-slate-900 border border-slate-800"
+                        >
+                          {effectiveEval.diffTokens.map((tok, idx) => {
+                            if (tok.status === 'correct') {
+                              return (
+                                <span
+                                  key={idx}
+                                  className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300"
+                                >
+                                  <span className="text-base sm:text-lg font-black leading-none">
+                                    {tok.actualChar === ' ' ? '␣' : tok.actualChar}
+                                  </span>
+                                  <span className="text-[10px] font-bold mt-0.5 leading-none">✓</span>
                                 </span>
-                                <span className="text-[10px] font-bold mt-0.5 leading-none">✓</span>
-                              </span>
-                            );
-                          }
-                          if (tok.status === 'wrong') {
+                              );
+                            }
+                            if (tok.status === 'wrong') {
+                              return (
+                                <span
+                                  key={idx}
+                                  className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/45 text-rose-300"
+                                  title={`المكتوب: ${tok.actualChar} | الصحيح: ${tok.expectedChar}`}
+                                >
+                                  <span className="text-base sm:text-lg font-black leading-none line-through">
+                                    {tok.actualChar === ' ' ? '␣' : tok.actualChar}
+                                  </span>
+                                  <span className="text-[11px] font-black text-emerald-300 mt-0.5 leading-none">
+                                    {tok.expectedChar === ' ' ? '␣' : tok.expectedChar} ✗
+                                  </span>
+                                </span>
+                              );
+                            }
+                            if (tok.status === 'missing') {
+                              return (
+                                <span
+                                  key={idx}
+                                  className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-amber-500/15 border border-dashed border-amber-400/60 text-amber-300"
+                                  title={`حرف ناقص: ${tok.expectedChar}`}
+                                >
+                                  <span className="text-base sm:text-lg font-black leading-none">
+                                    {tok.expectedChar === ' ' ? '␣' : tok.expectedChar}
+                                  </span>
+                                  <span className="text-[10px] font-bold mt-0.5 leading-none">
+                                    {t('dict_missing_tag', 'ناقص')}
+                                  </span>
+                                </span>
+                              );
+                            }
                             return (
                               <span
                                 key={idx}
                                 className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/45 text-rose-300"
-                                title={`المكتوب: ${tok.actualChar} | الصحيح: ${tok.expectedChar}`}
+                                title={`حرف زائد: ${tok.actualChar}`}
                               >
                                 <span className="text-base sm:text-lg font-black leading-none line-through">
                                   {tok.actualChar === ' ' ? '␣' : tok.actualChar}
                                 </span>
-                                <span className="text-[11px] font-black text-emerald-300 mt-0.5 leading-none">
-                                  {tok.expectedChar === ' ' ? '␣' : tok.expectedChar} ✗
-                                </span>
-                              </span>
-                            );
-                          }
-                          if (tok.status === 'missing') {
-                            return (
-                              <span
-                                key={idx}
-                                className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-amber-500/15 border border-dashed border-amber-400/60 text-amber-300"
-                                title={`حرف ناقص: ${tok.expectedChar}`}
-                              >
-                                <span className="text-base sm:text-lg font-black leading-none">
-                                  {tok.expectedChar === ' ' ? '␣' : tok.expectedChar}
-                                </span>
                                 <span className="text-[10px] font-bold mt-0.5 leading-none">
-                                  {t('dict_missing_tag', 'ناقص')}
+                                  {t('dict_extra_tag', 'زائد')}
                                 </span>
                               </span>
                             );
-                          }
-                          return (
-                            <span
-                              key={idx}
-                              className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/45 text-rose-300"
-                              title={`حرف زائد: ${tok.actualChar}`}
-                            >
-                              <span className="text-base sm:text-lg font-black leading-none line-through">
-                                {tok.actualChar === ' ' ? '␣' : tok.actualChar}
-                              </span>
-                              <span className="text-[10px] font-bold mt-0.5 leading-none">
-                                {t('dict_extra_tag', 'زائد')}
-                              </span>
-                            </span>
-                          );
-                        })}
+                          })}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
-                    {/* Side-by-side Target vs Student Written Text */}
+                    {/* Side-by-side Target vs Student Answer */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                       <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
                         <div className="text-slate-400 font-bold">

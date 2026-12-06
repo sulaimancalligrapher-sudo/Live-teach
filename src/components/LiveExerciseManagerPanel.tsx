@@ -1873,10 +1873,19 @@ export default function LiveExerciseManagerPanel({
                             questionText: ex.questionText,
                             correctAnswer: ex.correctAnswer,
                             settingsString: ex.settingsString,
+                            scrambledPool: ex.scrambledPool,
                           });
+                          const modeTag =
+                            p.mode === 'letter_order'
+                              ? 'ترتيب حروف'
+                              : p.mode === 'word_order'
+                              ? 'ترتيب كلمات'
+                              : p.mode === 'fill_blank'
+                              ? 'إكمال'
+                              : 'كتابة';
                           return (
                             <option key={ex.id} value={ex.exerciseNumber}>
-                              تمرين {ex.exerciseNumber} — {p.fullCorrectText.slice(0, 28)}
+                              ت{ex.exerciseNumber} ({modeTag}) — {p.fullCorrectText.slice(0, 26)}
                             </option>
                           );
                         })}
@@ -2037,11 +2046,20 @@ export default function LiveExerciseManagerPanel({
                 questionText: selectedDictExercise.questionText,
                 correctAnswer: selectedDictExercise.correctAnswer,
                 settingsString: selectedDictExercise.settingsString,
+                scrambledPool: selectedDictExercise.scrambledPool,
               });
               const dictThumbUrl =
                 parsedDict.imageUrls.length > 0 && !parsedDict.isAudioOnly
                   ? normalizeSpokeMediaUrl(parsedDict.imageUrls[0], 'image')
                   : '';
+              const dictModeLabel =
+                parsedDict.mode === 'letter_order'
+                  ? 'ترتيب الحروف الملخبطة'
+                  : parsedDict.mode === 'word_order'
+                  ? 'ترتيب الكلمات الملخبطة'
+                  : parsedDict.mode === 'fill_blank'
+                  ? 'إكمال الحرف / الكلمة الناقصة'
+                  : 'كتابة حرة بالكيبورد';
               return (
                 <div className="p-3.5 rounded-xl bg-slate-900/90 border border-sky-500/30 space-y-2.5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2050,11 +2068,14 @@ export default function LiveExerciseManagerPanel({
                         <span className="text-base sm:text-lg font-black text-white">
                           {parsedDict.fullCorrectText}
                         </span>
+                        <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 border border-sky-500/35 text-sky-200 text-[11px] font-bold">
+                          {dictModeLabel}
+                        </span>
                         <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-sky-300 text-[11px] font-bold tabular-nums">
                           تمرين {selectedDictExercise.exerciseNumber}
                         </span>
                         <span className="px-2 py-0.5 rounded-lg bg-slate-800 text-amber-300 text-[11px] font-bold">
-                          {selectedDictExercise.allowRetry && !parsedDict.noReview
+                          {selectedDictExercise.allowRetry
                             ? `إعادة حتى ${selectedDictExercise.maxRetries}`
                             : 'بدون إعادة'}
                         </span>
@@ -2068,6 +2089,19 @@ export default function LiveExerciseManagerPanel({
                       {parsedDict.isFillInBlank && parsedDict.blankTemplateDisplay && (
                         <div className="text-[11px] text-amber-300 font-bold">
                           قالب الإكمال: {parsedDict.blankTemplateDisplay}
+                        </div>
+                      )}
+                      {parsedDict.poolTokens.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                          <span className="text-[11px] text-slate-400 font-bold ml-1">البطاقات:</span>
+                          {parsedDict.poolTokens.map((tk, i) => (
+                            <span
+                              key={i}
+                              className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-bold"
+                            >
+                              {tk}
+                            </span>
+                          ))}
                         </div>
                       )}
                     </div>

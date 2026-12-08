@@ -29,6 +29,7 @@ import {
   Search,
 } from 'lucide-react';
 import {
+  ExerciseResultVisibilityMode,
   LiveConnectedStudent,
   LiveExerciseActiveState,
   LiveExerciseConfigState,
@@ -63,6 +64,7 @@ import {
   closeLiveMatchingExercise,
   defaultLiveExerciseConfigState,
   exitAndResetLiveExercise,
+  revealLiveExerciseResults,
   startLiveDictationExercise,
   startLiveMatchingExercise,
   startLivePronunciationExercise,
@@ -71,6 +73,7 @@ import {
   subscribeToLiveExerciseConfig,
   subscribeToLiveExerciseSubmissions,
   updateLiveExerciseOptions,
+  updateLiveExerciseVisibilityByType,
   updateLiveExerciseWebhookUrl,
 } from '../lib/firebaseLiveService';
 import {
@@ -576,6 +579,16 @@ export default function LiveExerciseManagerPanel({
 
   const activeEx = config.activeExercise;
   const isRoundActive = activeEx?.status === 'active';
+  const selectedModeVisibility: ExerciseResultVisibilityMode =
+    config.visibilityModeByType?.[exerciseMode] || 'immediate';
+  const activeRoundVisMode: ExerciseResultVisibilityMode =
+    activeEx?.resultVisibilityMode ||
+    (activeEx?.showResultsToStudents === false ? 'always_hidden' : 'immediate');
+  const canRevealActiveRound =
+    (activeEx?.status === 'active' || activeEx?.status === 'closed') &&
+    (activeRoundVisMode === 'hidden_until_reveal' ||
+      activeRoundVisMode === 'score_only_until_reveal') &&
+    !activeEx?.resultsRevealed;
 
   // Real-time tracking: who solved vs who is still connected & hasn't solved
   const solvedKeysAndNames = useMemo(() => {
@@ -758,7 +771,8 @@ export default function LiveExerciseManagerPanel({
           subjectName: selectedPronSubject.subjectName,
           itemNumber: selectedPronIndex,
           item: selectedPronItem,
-          showResultsToStudents: activeEx.showResultsToStudents,
+          resultVisibilityMode: selectedModeVisibility,
+          showResultsToStudents: selectedModeVisibility === 'immediate',
           syncToSpoke2: activeEx.syncToSpoke2,
         });
         notify(
@@ -800,7 +814,8 @@ export default function LiveExerciseManagerPanel({
           subjectName: selectedWritingSubject.subjectName,
           lessonNumber: selectedWritingIndex,
           lesson: selectedWritingLesson,
-          showResultsToStudents: activeEx.showResultsToStudents,
+          resultVisibilityMode: selectedModeVisibility,
+          showResultsToStudents: selectedModeVisibility === 'immediate',
           syncToSpoke2: activeEx.syncToSpoke2,
         });
         notify(
@@ -849,7 +864,8 @@ export default function LiveExerciseManagerPanel({
           exerciseNumber: selectedDictExercise.exerciseNumber,
           exercise: selectedDictExercise,
           strictness: dictationStrictness,
-          showResultsToStudents: activeEx.showResultsToStudents,
+          resultVisibilityMode: selectedModeVisibility,
+          showResultsToStudents: selectedModeVisibility === 'immediate',
           syncToSpoke2: activeEx.syncToSpoke2,
         });
         notify(
@@ -894,7 +910,8 @@ export default function LiveExerciseManagerPanel({
         lockOnMistake: Boolean(selectedExercise.lockOnMistake),
         showMistakeFeedback: selectedExercise.showMistakeFeedback !== false,
         allowSmartReassign: selectedExercise.allowSmartReassign !== false,
-        showResultsToStudents: activeEx.showResultsToStudents,
+        resultVisibilityMode: selectedModeVisibility,
+        showResultsToStudents: selectedModeVisibility === 'immediate',
         captureSnapshot: activeEx.captureSnapshot,
         syncToSpoke2: activeEx.syncToSpoke2,
       });
@@ -1369,30 +1386,31 @@ export default function LiveExerciseManagerPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Promoted always-visible Student Results & Spoken-Word Visibility Toggle */}
-            <button
-              type="button"
-              onClick={() =>
-                updateLiveExerciseOptions({
-                  showResultsToStudents: !activeEx.showResultsToStudents,
-                })
-              }
-              className={`px-3 py-2 rounded-xl border text-xs font-black flex items-center gap-1.5 cursor-pointer transition ${
-                activeEx.showResultsToStudents
-                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/45 text-emerald-300'
-                  : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-300'
-              }`}
-              title="التحكم الفوري في ظهور الكلمة والدرجة والتقييم للطالب"
-            >
-              {activeEx.showResultsToStudents ? (
-                <Eye className="w-3.5 h-3.5" />
-              ) : (
-                <EyeOff className="w-3.5 h-3.5" />
+            {canRevealActiveRound && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await revealLiveExerciseResults();
+                  if (res.success) {
+                    notify('تم كشف النتائج والتفاصيل لجميع الطلاب الآن ✓', 'success');
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-1.5 shadow-lg shadow-emerald-500/20 cursor-pointer transition whitespace-nowrap"
+              >
+                <Eye className="w-3.5 h-3.5 shrink-0" />
+                <span>كشف النتائج للجميع</span>
+              </button>
+            )}
+
+            {(activeEx?.status === 'active' || activeEx?.status === 'closed') &&
+              (activeRoundVisMode === 'hidden_until_reveal' ||
+                activeRoundVisMode === 'score_only_until_reveal') &&
+              activeEx?.resultsRevealed && (
+                <span className="px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-black flex items-center gap-1.5 whitespace-nowrap">
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>تم كشف النتائج ✓</span>
+                </span>
               )}
-              <span>
-                إظهار النتيجة والكلمة للطالب: {activeEx.showResultsToStudents ? 'مفعّل ✓' : 'مخفي ⚠️'}
-              </span>
-            </button>
 
             <button
               type="button"
@@ -1407,6 +1425,63 @@ export default function LiveExerciseManagerPanel({
               <span>إعدادات</span>
               {openSettingsDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
             </button>
+          </div>
+        </div>
+
+        {/* Per-Exercise-Type 4-Mode Result Visibility Control */}
+        <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-300">
+            {selectedModeVisibility === 'always_hidden' ? (
+              <EyeOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            ) : (
+              <Eye className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+            )}
+            <span>
+              ظهور النتائج ({exerciseMode === 'matching' ? 'الوصل' : exerciseMode === 'pronunciation' ? 'النطق' : exerciseMode === 'writing' ? 'الكتابة' : 'الإملاء'}):
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 w-full sm:w-auto">
+            {(
+              [
+                {
+                  mode: 'immediate' as ExerciseResultVisibilityMode,
+                  label: 'إظهار فوري',
+                  activeCls: 'bg-emerald-500 text-slate-950 border-emerald-400',
+                },
+                {
+                  mode: 'hidden_until_reveal' as ExerciseResultVisibilityMode,
+                  label: 'إخفاء مؤقت',
+                  activeCls: 'bg-amber-500 text-slate-950 border-amber-400',
+                },
+                {
+                  mode: 'score_only_until_reveal' as ExerciseResultVisibilityMode,
+                  label: 'الدرجة فقط ثم كشف',
+                  activeCls: 'bg-sky-500 text-slate-950 border-sky-400',
+                },
+                {
+                  mode: 'always_hidden' as ExerciseResultVisibilityMode,
+                  label: 'إخفاء كامل',
+                  activeCls: 'bg-rose-500 text-white border-rose-400',
+                },
+              ]
+            ).map((opt) => {
+              const isSelected = selectedModeVisibility === opt.mode;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  onClick={() => updateLiveExerciseVisibilityByType(exerciseMode, opt.mode)}
+                  className={`px-3 py-1.5 rounded-xl border text-[11px] sm:text-xs font-black transition cursor-pointer whitespace-nowrap ${
+                    isSelected
+                      ? `${opt.activeCls} shadow`
+                      : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -2325,9 +2400,17 @@ export default function LiveExerciseManagerPanel({
                                   <span className="text-slate-400">الدرس: </span>
                                   <strong className="text-white">{sub.targetWord || sub.subjectName}</strong>
                                 </span>
-                                {typeof sub.stepScore === 'number' && typeof sub.aiScore === 'number' && (
+                                {(typeof sub.stepScore === 'number' ||
+                                  typeof sub.templateScore === 'number' ||
+                                  typeof sub.aiScore === 'number') && (
                                   <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono tabular-nums text-emerald-300">
-                                    خطوات {sub.stepScore}% • شكل {sub.aiScore}%
+                                    {[
+                                      typeof sub.stepScore === 'number' ? `خطوات ${sub.stepScore}%` : null,
+                                      typeof sub.templateScore === 'number' ? `قالب ${sub.templateScore}%` : null,
+                                      typeof sub.aiScore === 'number' ? `شكل ${sub.aiScore}%` : null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' • ')}
                                   </span>
                                 )}
                               </div>

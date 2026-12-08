@@ -1082,6 +1082,12 @@ export interface LiveExerciseConnectionAttempt {
   correctLeftText: string;
 }
 
+export type ExerciseResultVisibilityMode =
+  | 'immediate'
+  | 'hidden_until_reveal'
+  | 'score_only_until_reveal'
+  | 'always_hidden';
+
 export interface LiveExerciseActiveState {
   roundId: string;
   exerciseType: LiveExerciseType;
@@ -1102,6 +1108,9 @@ export interface LiveExerciseActiveState {
   showMistakeFeedback: boolean;
   allowSmartReassign: boolean;
   showResultsToStudents: boolean;
+  resultVisibilityMode?: ExerciseResultVisibilityMode;
+  resultsRevealed?: boolean;
+  resultsRevealedAt?: number | null;
   captureSnapshot: boolean;
   syncToSpoke2: boolean;
   startedAt: number | null;
@@ -1109,11 +1118,52 @@ export interface LiveExerciseActiveState {
   exitedAt?: number | null;
 }
 
+export function resolveExerciseStudentVisibility(ex?: LiveExerciseActiveState | null): {
+  mode: ExerciseResultVisibilityMode;
+  isRevealed: boolean;
+  canShowScore: boolean;
+  canShowDetails: boolean;
+  keepClosedResultOpen: boolean;
+} {
+  const rawMode = ex?.resultVisibilityMode;
+  const mode: ExerciseResultVisibilityMode =
+    rawMode === 'hidden_until_reveal' ||
+    rawMode === 'score_only_until_reveal' ||
+    rawMode === 'always_hidden' ||
+    rawMode === 'immediate'
+      ? rawMode
+      : ex?.showResultsToStudents === false
+      ? 'always_hidden'
+      : 'immediate';
+
+  const isClosed = ex?.status === 'closed';
+  const isRevealed =
+    mode === 'immediate'
+      ? true
+      : mode === 'always_hidden'
+      ? false
+      : Boolean(ex?.resultsRevealed || isClosed);
+
+  return {
+    mode,
+    isRevealed,
+    canShowScore:
+      mode === 'immediate' ||
+      mode === 'score_only_until_reveal' ||
+      (mode === 'hidden_until_reveal' && isRevealed),
+    canShowDetails:
+      mode === 'immediate' ||
+      ((mode === 'hidden_until_reveal' || mode === 'score_only_until_reveal') && isRevealed),
+    keepClosedResultOpen: mode !== 'always_hidden',
+  };
+}
+
 export type LiveExerciseRosterSource = 'spoke_registrants' | 'settings';
 
 export interface LiveExerciseConfigState {
   spokeWebhookUrl: string;
   rosterSource?: LiveExerciseRosterSource;
+  visibilityModeByType?: Partial<Record<LiveExerciseType, ExerciseResultVisibilityMode>>;
   activeExercise: LiveExerciseActiveState;
   updatedAt?: number;
 }
@@ -1147,6 +1197,7 @@ export interface LiveExerciseSubmissionRecord {
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   stepScore?: number;
+  templateScore?: number;
   aiScore?: number;
   engineUsed?: string;
   snapshotUrl?: string;

@@ -17,7 +17,11 @@ import {
   Clock,
   Info,
 } from 'lucide-react';
-import { LiveExerciseActiveState, LiveExerciseSubmissionRecord } from '../types';
+import {
+  LiveExerciseActiveState,
+  LiveExerciseSubmissionRecord,
+  resolveExerciseStudentVisibility,
+} from '../types';
 import { getAlternativeSpokeAudioUrls } from '../lib/matchingExerciseUtils';
 import { decodeWebmOrOggToAudioBuffer } from '../lib/webmOpusDecoder';
 import {
@@ -117,6 +121,13 @@ export default function LivePronunciationStudentCard({
   const [dismissedExitedRound, setDismissedExitedRound] = useState<string>(() => {
     try {
       return localStorage.getItem('livePronunciationDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [dismissedClosedRound, setDismissedClosedRound] = useState<string>(() => {
+    try {
+      return localStorage.getItem('livePronunciationDismissedClosedRoundId') || '';
     } catch {
       return '';
     }
@@ -293,11 +304,36 @@ export default function LivePronunciationStudentCard({
     return () => clearTimeout(timer);
   }, [activeExercise?.status, activeExercise?.roundId, activeExercise?.exitedAt, activeExercise?.exerciseType]);
 
+  const isClosed = activeExercise?.status === 'closed';
+  const visibility = React.useMemo(
+    () => resolveExerciseStudentVisibility(activeExercise),
+    [
+      activeExercise?.status,
+      activeExercise?.resultVisibilityMode,
+      activeExercise?.resultsRevealed,
+      activeExercise?.showResultsToStudents,
+    ]
+  );
+
+  useEffect(() => {
+    if (activeExercise?.exerciseType !== 'pronunciation') return;
+    if ((isClosed && visibility.keepClosedResultOpen) || visibility.isRevealed) {
+      if (isMinimized) setIsMinimized(false);
+    }
+  }, [activeExercise?.exerciseType, isClosed, visibility.keepClosedResultOpen, visibility.isRevealed]);
+
   if (!activeExercise || activeExercise.exerciseType !== 'pronunciation') {
     return null;
   }
 
-  if (activeExercise.status === 'idle' || activeExercise.status === 'closed') {
+  if (activeExercise.status === 'idle') {
+    return null;
+  }
+
+  if (
+    isClosed &&
+    (!visibility.keepClosedResultOpen || dismissedClosedRound === activeExercise.roundId)
+  ) {
     return null;
   }
 
@@ -831,7 +867,7 @@ export default function LivePronunciationStudentCard({
         activeMakhrajAdvice;
 
   const retriesRemaining = Math.max(0, Number(item.maxRetries || 0) - retriesUsed);
-  const canRetry = Boolean(item.allowRetry && retriesRemaining > 0 && !isRecording && !isEvaluating);
+  const canRetry = Boolean(!isClosed && item.allowRetry && retriesRemaining > 0 && !isRecording && !isEvaluating);
 
   const handleRetryClick = () => {
     if (!canRetry) return;
@@ -899,14 +935,30 @@ export default function LivePronunciationStudentCard({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsMinimized(true)}
-          className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
-          title={t('matching_minimize_btn', 'تصغير البطاقة')}
-        >
-          <Minimize2 className="w-4 h-4" />
-        </button>
+        {isClosed ? (
+          <button
+            type="button"
+            onClick={() => {
+              setDismissedClosedRound(activeExercise.roundId);
+              try {
+                localStorage.setItem('livePronunciationDismissedClosedRoundId', activeExercise.roundId);
+              } catch {}
+            }}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+          >
+            <X className="w-4 h-4" />
+            <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setIsMinimized(true)}
+            className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+            title={t('matching_minimize_btn', 'تصغير البطاقة')}
+          >
+            <Minimize2 className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Main Content */}
@@ -1014,7 +1066,7 @@ export default function LivePronunciationStudentCard({
               {t('pron_evaluating', 'جاري تحليل النطق وتقييم المخارج...')}
             </div>
           </div>
-        ) : isRecording || !hasSavedResult ? (
+        ) : !isClosed && (isRecording || !hasSavedResult) ? (
           <div className="p-5 rounded-2xl bg-slate-950/75 border border-slate-800 flex flex-col items-center gap-3 text-center">
             {isRecording ? (
               <>
@@ -1049,7 +1101,17 @@ export default function LivePronunciationStudentCard({
           </div>
         ) : (
           <div className="p-4 sm:p-5 rounded-2xl bg-slate-950 border border-emerald-500/35 space-y-3.5">
-            {activeExercise.showResultsToStudents ? (
+            {isClosed && !hasSavedResult && (
+              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs font-bold flex items-center justify-between gap-2">
+                <span>{t('matching_closed_by_teacher', 'أغلق المعلم وقت هذا التمرين الآن.')}</span>
+                {visibility.canShowScore && (
+                  <span className="px-2.5 py-0.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 font-mono font-black tabular-nums">
+                    0%
+                  </span>
+                )}
+              </div>
+            )}
+            {visibility.canShowDetails ? (
               <>
                 {/* Score & Grade Header + Progress Bar */}
                 <div className="space-y-2">
@@ -1152,6 +1214,44 @@ export default function LivePronunciationStudentCard({
                   </div>
                 )}
               </>
+            ) : visibility.canShowScore ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-300 text-xs font-black">
+                    <CheckCircle2 className="w-5 h-5 shrink-0" />
+                    <span>{t('pron_submitted_score_only', 'تم تسجيل نطقك — درجتك المبدئية:')}</span>
+                  </div>
+                  <span
+                    className={`px-4 py-1.5 rounded-2xl font-mono text-lg font-black tabular-nums ${
+                      Number(activeScore ?? 0) >= 80
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : Number(activeScore ?? 0) >= 60
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    }`}
+                  >
+                    {activeScore ?? 0}%
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      Number(activeScore ?? 0) >= 80
+                        ? 'bg-emerald-500'
+                        : Number(activeScore ?? 0) >= 60
+                        ? 'bg-amber-500'
+                        : 'bg-rose-500'
+                    }`}
+                    style={{ width: `${Math.max(4, Math.min(100, Number(activeScore ?? 0)))}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-400 font-bold">
+                  {t(
+                    'ex_score_only_note',
+                    'سيتم كشف التقييم الكامل والتصحيح تلقائياً عند إغلاق التمرين أو من المعلم.'
+                  )}
+                </div>
+              </div>
             ) : (
               <div className="space-y-1">
                 <div className="flex items-center gap-2 text-emerald-300 text-xs font-black">
@@ -1160,18 +1260,21 @@ export default function LivePronunciationStudentCard({
                     {t('matching_submitted_hidden', 'تم تسجيل نطقك وإرساله للمعلم بنجاح ✅')}
                   </span>
                 </div>
-                {canRetry && (
-                  <div className="text-[11px] text-slate-400 font-bold">
-                    {t(
-                      'pron_hidden_note',
-                      'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
-                    )}
-                  </div>
-                )}
+                <div className="text-[11px] text-slate-400 font-bold">
+                  {visibility.mode === 'hidden_until_reveal'
+                    ? t(
+                        'ex_hidden_until_reveal_note',
+                        'النتيجة مخفية مؤقتاً وستظهر تلقائياً عند إغلاق التمرين أو كشفها من المعلم.'
+                      )
+                    : t(
+                        'pron_hidden_note',
+                        'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
+                      )}
+                </div>
               </div>
             )}
 
-            {localRecordedUrl && (
+            {localRecordedUrl && visibility.canShowDetails && (
               <div className="p-2.5 rounded-xl bg-slate-900/70 border border-slate-800 space-y-1.5">
                 <div className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
                   <Volume2 className="w-3.5 h-3.5 text-violet-400" />
@@ -1188,18 +1291,36 @@ export default function LivePronunciationStudentCard({
                 </span>
               )}
 
-              {canRetry && (
-                <button
-                  type="button"
-                  onClick={handleRetryClick}
-                  className="mr-auto px-4 py-2.5 rounded-xl bg-violet-600/25 hover:bg-violet-600/40 border border-violet-500/40 text-violet-200 text-xs font-black flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>
-                    {t('pron_retry_btn', 'إعادة التسجيل لتحسين الدرجة')} ({retriesRemaining})
-                  </span>
-                </button>
-              )}
+              <div className="mr-auto flex flex-wrap items-center gap-2">
+                {canRetry && (
+                  <button
+                    type="button"
+                    onClick={handleRetryClick}
+                    className="px-4 py-2.5 rounded-xl bg-violet-600/25 hover:bg-violet-600/40 border border-violet-500/40 text-violet-200 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {t('pron_retry_btn', 'إعادة التسجيل لتحسين الدرجة')} ({retriesRemaining})
+                    </span>
+                  </button>
+                )}
+
+                {isClosed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedClosedRound(activeExercise.roundId);
+                      try {
+                        localStorage.setItem('livePronunciationDismissedClosedRoundId', activeExercise.roundId);
+                      } catch {}
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}

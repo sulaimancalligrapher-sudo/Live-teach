@@ -747,6 +747,63 @@ async function startServer() {
     }
   });
 
+  app.get("/api/image-proxy", async (req, res) => {
+    const rawUrl = String(req.query?.url || '').trim();
+    if (!rawUrl) {
+      return res.status(400).json({ success: false, error: 'Missing url parameter' });
+    }
+    try {
+      const driveIdMatch =
+        rawUrl.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/) ||
+        rawUrl.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/) ||
+        rawUrl.match(/drive\.google\.com\/uc\?.*id=([a-zA-Z0-9_-]+)/);
+      const targetStr = driveIdMatch?.[1]
+        ? `https://drive.google.com/uc?export=download&id=${driveIdMatch[1]}`
+        : rawUrl;
+      const parsed = new URL(targetStr);
+      const host = parsed.hostname.toLowerCase();
+      const blocked =
+        host === 'localhost' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.includes('metadata.google') ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^169\.254\./.test(host);
+      if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || blocked) {
+        return res.status(403).json({ success: false, error: 'Blocked image URL' });
+      }
+
+      const upstream = await fetch(parsed.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; aistudio-build/1.0)',
+          Accept: 'image/*,*/*;q=0.8',
+        },
+      });
+      if (!upstream.ok) {
+        return res.status(upstream.status).json({ success: false, error: `Upstream ${upstream.status}` });
+      }
+      const ct = String(upstream.headers.get('content-type') || 'image/png').split(';')[0].trim();
+      if (!ct.startsWith('image/') && ct !== 'application/octet-stream') {
+        return res.status(415).json({ success: false, error: 'Not an image response' });
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength > 8 * 1024 * 1024) {
+        return res.status(413).json({ success: false, error: 'Image too large' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Content-Type', ct.startsWith('image/') ? ct : 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.status(200).send(buf);
+    } catch (err: any) {
+      return res.status(502).json({ success: false, error: err?.message || 'Image proxy failed' });
+    }
+  });
+
   // Direct Telegram Bot API dispatcher (reads chatId from spoke-2, sends directly via api.telegram.org)
   app.get("/api/telegram-send", async (req, res) => {
     const webhookUrl = String(req.query?.webhookUrl || '').trim() || undefined;
@@ -1632,6 +1689,7 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
         imageMimeType: body.imageMimeType,
         lang: body.lang,
         stepStats: body.stepStats || null,
+        templateStats: body.templateStats || null,
       });
 
       if (!result.success) {

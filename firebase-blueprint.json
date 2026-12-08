@@ -95,6 +95,7 @@
       "fields": {
         "spokeWebhookUrl": { "type": "string" },
         "rosterSource": { "type": "string", "nullable": true },
+        "visibilityModeByType": { "type": "object", "nullable": true },
         "activeExercise": { "type": "object" },
         "updatedAt": { "type": "number" }
       }
@@ -117,6 +118,9 @@
         "targetWord": { "type": "string", "nullable": true },
         "typedAnswer": { "type": "string", "nullable": true },
         "grade": { "type": "string", "nullable": true },
+        "stepScore": { "type": "number", "nullable": true },
+        "templateScore": { "type": "number", "nullable": true },
+        "aiScore": { "type": "number", "nullable": true },
         "snapshotUrl": { "type": "string", "nullable": true },
         "spokeSynced": { "type": "boolean", "nullable": true },
         "submittedAt": { "type": "number" }

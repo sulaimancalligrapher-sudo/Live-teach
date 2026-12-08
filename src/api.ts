@@ -4422,12 +4422,19 @@ export async function evaluateWritingDrawingApi(payload: {
     endViolations: number;
     stepScore: number;
   } | null;
+  templateStats?: {
+    hasTemplate: boolean;
+    coveragePct: number;
+    precisionPct: number;
+    templateScore: number;
+  } | null;
 }): Promise<{
   success: boolean;
   evaluation?: {
     score: number;
     aiScore?: number;
     stepScore?: number;
+    templateScore?: number;
     grade: string;
     gradeLocalized?: string;
     isMatch: boolean;

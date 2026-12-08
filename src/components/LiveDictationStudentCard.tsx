@@ -23,6 +23,7 @@ import {
 import {
   LiveExerciseActiveState,
   LiveExerciseSubmissionRecord,
+  resolveExerciseStudentVisibility,
 } from '../types';
 import { submitSpokeDictationAnswerApi } from '../api';
 import { submitLiveExerciseStudentResult } from '../lib/firebaseLiveService';
@@ -130,6 +131,13 @@ export default function LiveDictationStudentCard({
   const [dismissedExitedRound, setDismissedExitedRound] = useState<string>(() => {
     try {
       return localStorage.getItem('liveDictationDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [dismissedClosedRound, setDismissedClosedRound] = useState<string>(() => {
+    try {
+      return localStorage.getItem('liveDictationDismissedClosedRoundId') || '';
     } catch {
       return '';
     }
@@ -246,6 +254,24 @@ export default function LiveDictationStudentCard({
   const hasSavedResult = activeScore !== null;
   const hasAttemptedOrSaved = Boolean(localEval || existingSubmission);
 
+  const isClosed = activeExercise?.status === 'closed';
+  const visibility = useMemo(
+    () => resolveExerciseStudentVisibility(activeExercise),
+    [
+      activeExercise?.status,
+      activeExercise?.resultVisibilityMode,
+      activeExercise?.resultsRevealed,
+      activeExercise?.showResultsToStudents,
+    ]
+  );
+
+  useEffect(() => {
+    if (activeExercise?.exerciseType !== 'dictation') return;
+    if ((isClosed && visibility.keepClosedResultOpen) || visibility.isRevealed) {
+      if (isMinimized) setIsMinimized(false);
+    }
+  }, [activeExercise?.exerciseType, isClosed, visibility.keepClosedResultOpen, visibility.isRevealed]);
+
   // Auto-submit 0% if teacher closes round before student submits
   useEffect(() => {
     if (!activeExercise || activeExercise.exerciseType !== 'dictation') return;
@@ -334,7 +360,14 @@ export default function LiveDictationStudentCard({
     return null;
   }
 
-  if (activeExercise.status === 'idle' || activeExercise.status === 'closed') {
+  if (activeExercise.status === 'idle') {
+    return null;
+  }
+
+  if (
+    isClosed &&
+    (!visibility.keepClosedResultOpen || dismissedClosedRound === activeExercise.roundId)
+  ) {
     return null;
   }
 
@@ -629,7 +662,7 @@ export default function LiveDictationStudentCard({
   };
 
   const retriesRemaining = Math.max(0, Number(exercise.maxRetries ?? 3) - retriesUsed);
-  const canRetry = Boolean(exercise.allowRetry && retriesRemaining > 0 && !isSubmitting);
+  const canRetry = Boolean(!isClosed && exercise.allowRetry && retriesRemaining > 0 && !isSubmitting);
 
   const handleRetryClick = () => {
     if (!canRetry) return;
@@ -642,7 +675,7 @@ export default function LiveDictationStudentCard({
     setIsRetrying(true);
   };
 
-  const showForm = isRetrying || !hasSavedResult;
+  const showForm = !isClosed && (isRetrying || !hasSavedResult);
   const activeImageUrl =
     parsed.imageUrls.length > 0 && !parsed.isAudioOnly
       ? normalizeSpokeMediaUrl(parsed.imageUrls[0], 'image')
@@ -720,14 +753,30 @@ export default function LiveDictationStudentCard({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsMinimized(true)}
-            className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer shrink-0"
-            title={t('matching_minimize_title', 'تصغير مؤقت لمتابعة البث')}
-          >
-            <Minimize2 className="w-4 h-4" />
-          </button>
+          {isClosed ? (
+            <button
+              type="button"
+              onClick={() => {
+                setDismissedClosedRound(activeExercise.roundId);
+                try {
+                  localStorage.setItem('liveDictationDismissedClosedRoundId', activeExercise.roundId);
+                } catch {}
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <X className="w-4 h-4" />
+              <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setIsMinimized(true)}
+              className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white cursor-pointer shrink-0"
+              title={t('matching_minimize_title', 'تصغير مؤقت لمتابعة البث')}
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <div className="p-4 sm:p-5 space-y-4">
@@ -1064,24 +1113,66 @@ export default function LiveDictationStudentCard({
             </form>
           )}
 
-          {/* Result Block (spoke-2 style comparison) */}
-          {hasSavedResult && !isRetrying && (
+          {/* Result Block (4-Mode Visibility + spoke-2 style comparison + Close Window) */}
+          {(isClosed || (hasSavedResult && !isRetrying)) && (
             <div className="space-y-3">
-              {!activeExercise.showResultsToStudents ? (
+              {isClosed && !hasSavedResult && (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs font-bold flex items-center justify-between gap-2">
+                  <span>{t('matching_closed_by_teacher', 'أغلق المعلم وقت هذا التمرين الآن.')}</span>
+                  {visibility.canShowScore && (
+                    <span className="px-2.5 py-0.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 font-mono font-black tabular-nums">
+                      0%
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {!visibility.canShowScore ? (
                 <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-center space-y-1.5">
                   <div className="flex items-center justify-center gap-2 text-emerald-300 font-black text-sm">
                     <CheckCircle2 className="w-5 h-5" />
                     <span>{t('dict_submitted_hidden', 'تم إرسال إجابتك الإملائية للمعلم بنجاح ✅')}</span>
                   </div>
                   <p className="text-xs text-slate-400">
-                    {t(
-                      'pron_hidden_note',
-                      'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
-                    )}
+                    {visibility.mode === 'hidden_until_reveal'
+                      ? t(
+                          'ex_hidden_until_reveal_note',
+                          'النتيجة مخفية مؤقتاً وستظهر تلقائياً عند إغلاق التمرين أو كشفها من المعلم.'
+                        )
+                      : t(
+                          'pron_hidden_note',
+                          'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
+                        )}
                   </p>
                 </div>
+              ) : !visibility.canShowDetails ? (
+                <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-emerald-300 font-black text-sm">
+                      <CheckCircle2 className="w-5 h-5 shrink-0" />
+                      <span>{t('dict_submitted_score_only', 'تم إرسال إجابتك — درجتك المبدئية:')}</span>
+                    </div>
+                    <span
+                      className={`px-4 py-1.5 rounded-xl font-mono text-lg font-black tabular-nums border ${
+                        Number(activeScore ?? 0) >= 80
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                          : Number(activeScore ?? 0) >= 50
+                          ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                          : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                      }`}
+                    >
+                      {activeScore ?? 0}%
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-bold">
+                    {t(
+                      'ex_score_only_note',
+                      'سيتم كشف التقييم الكامل والتصحيح تلقائياً عند إغلاق التمرين أو من المعلم.'
+                    )}
+                  </div>
+                </div>
               ) : (
-                effectiveEval && (
+                effectiveEval ? (
                   <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-4">
                     {/* Score + Grade Row */}
                     <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
@@ -1284,22 +1375,51 @@ export default function LiveDictationStudentCard({
                       </div>
                     )}
                   </div>
+                ) : (
+                  isClosed && (
+                    <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-2 text-xs">
+                      <div className="text-emerald-300 font-bold">
+                        {t('dict_correct_answer_label', 'الإجابة الصحيحة:')}
+                      </div>
+                      <div dir="rtl" className="text-base font-black text-emerald-300 break-words">
+                        {parsed.fullCorrectText}
+                      </div>
+                    </div>
+                  )
                 )
               )}
 
-              {canRetry && (
-                <button
-                  type="button"
-                  onClick={handleRetryClick}
-                  className="w-full py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>
-                    {t('dict_retry_btn', 'إعادة المحاولة لتحسين الدرجة')} (
-                    <span className="tabular-nums">{retriesRemaining}</span>)
-                  </span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canRetry && (
+                  <button
+                    type="button"
+                    onClick={handleRetryClick}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-black text-xs flex items-center justify-center gap-2 cursor-pointer transition"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {t('dict_retry_btn', 'إعادة المحاولة لتحسين الدرجة')} (
+                      <span className="tabular-nums">{retriesRemaining}</span>)
+                    </span>
+                  </button>
+                )}
+
+                {isClosed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedClosedRound(activeExercise.roundId);
+                      try {
+                        localStorage.setItem('liveDictationDismissedClosedRoundId', activeExercise.roundId);
+                      } catch {}
+                    }}
+                    className="mr-auto py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>

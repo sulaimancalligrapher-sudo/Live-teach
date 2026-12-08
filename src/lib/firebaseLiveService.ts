@@ -55,7 +55,8 @@ import {
   SpokeWritingLesson,
   SpokeWritingStep,
   SpokeDictationExercise,
-  AutoCloseConfig
+  AutoCloseConfig,
+  ExerciseResultVisibilityMode
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -3780,9 +3781,30 @@ export async function submitVoteExtraDetails(
 export const SPOKE2_DEFAULT_FIREBASE_WEBHOOK =
   'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec';
 
+const sanitizeVisibilityMode = (
+  raw: any,
+  fallbackShow = true
+): ExerciseResultVisibilityMode => {
+  if (
+    raw === 'immediate' ||
+    raw === 'hidden_until_reveal' ||
+    raw === 'score_only_until_reveal' ||
+    raw === 'always_hidden'
+  ) {
+    return raw;
+  }
+  return fallbackShow === false ? 'always_hidden' : 'immediate';
+};
+
 export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
   spokeWebhookUrl: SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
   rosterSource: 'spoke_registrants',
+  visibilityModeByType: {
+    matching: 'immediate',
+    pronunciation: 'immediate',
+    writing: 'immediate',
+    dictation: 'immediate',
+  },
   activeExercise: {
     roundId: 'ex_initial',
     exerciseType: 'matching',
@@ -3803,6 +3825,9 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
     showMistakeFeedback: true,
     allowSmartReassign: true,
     showResultsToStudents: true,
+    resultVisibilityMode: 'immediate',
+    resultsRevealed: true,
+    resultsRevealedAt: null,
     captureSnapshot: true,
     syncToSpoke2: false,
     startedAt: null,
@@ -3923,12 +3948,32 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       })).filter((p: SpokeMatchingPair) => p.rightText.trim() !== '' || p.leftText.trim() !== '')
     : [];
 
+  const rawByType = data?.visibilityModeByType || {};
+  const visibilityModeByType: Partial<Record<LiveExerciseType, ExerciseResultVisibilityMode>> = {
+    matching: sanitizeVisibilityMode(rawByType.matching, true),
+    pronunciation: sanitizeVisibilityMode(rawByType.pronunciation, true),
+    writing: sanitizeVisibilityMode(rawByType.writing, true),
+    dictation: sanitizeVisibilityMode(rawByType.dictation, true),
+  };
+
+  const resolvedMode = sanitizeVisibilityMode(
+    rawEx.resultVisibilityMode ?? visibilityModeByType[exerciseType],
+    rawEx.showResultsToStudents !== false
+  );
+  const resultsRevealed =
+    resolvedMode === 'immediate'
+      ? true
+      : resolvedMode === 'always_hidden'
+      ? false
+      : Boolean(rawEx.resultsRevealed || validStatus === 'closed');
+
   return {
     spokeWebhookUrl:
       typeof data?.spokeWebhookUrl === 'string' && data.spokeWebhookUrl.trim().startsWith('http')
         ? data.spokeWebhookUrl.trim()
         : SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
     rosterSource: data?.rosterSource === 'settings' ? 'settings' : 'spoke_registrants',
+    visibilityModeByType,
     activeExercise: {
       roundId: String(rawEx.roundId || 'ex_initial'),
       exerciseType,
@@ -3948,7 +3993,13 @@ function sanitizeLiveExerciseState(data: any): LiveExerciseConfigState {
       lockOnMistake: Boolean(rawEx.lockOnMistake),
       showMistakeFeedback: rawEx.showMistakeFeedback !== false,
       allowSmartReassign: rawEx.allowSmartReassign !== false,
-      showResultsToStudents: rawEx.showResultsToStudents !== false,
+      showResultsToStudents:
+        resolvedMode === 'immediate' ||
+        (resultsRevealed && resolvedMode !== 'always_hidden'),
+      resultVisibilityMode: resolvedMode,
+      resultsRevealed,
+      resultsRevealedAt:
+        typeof rawEx.resultsRevealedAt === 'number' ? rawEx.resultsRevealedAt : null,
       captureSnapshot: rawEx.captureSnapshot !== false,
       syncToSpoke2: Boolean(rawEx.syncToSpoke2),
       startedAt: typeof rawEx.startedAt === 'number' ? rawEx.startedAt : null,
@@ -4047,6 +4098,9 @@ export async function updateLiveExerciseOptions(
     Pick<
       LiveExerciseActiveState,
       | 'showResultsToStudents'
+      | 'resultVisibilityMode'
+      | 'resultsRevealed'
+      | 'resultsRevealedAt'
       | 'captureSnapshot'
       | 'syncToSpoke2'
       | 'lockOnMistake'
@@ -4068,6 +4122,69 @@ export async function updateLiveExerciseOptions(
   return { success: true };
 }
 
+export async function updateLiveExerciseVisibilityByType(
+  exerciseType: LiveExerciseType,
+  mode: ExerciseResultVisibilityMode
+): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  const nextByType = {
+    ...(existing.visibilityModeByType || {}),
+    [exerciseType]: mode,
+  };
+
+  let nextActive = { ...existing.activeExercise };
+  if (existing.activeExercise.exerciseType === exerciseType) {
+    const revealed =
+      mode === 'immediate'
+        ? true
+        : mode === 'always_hidden'
+        ? false
+        : existing.activeExercise.status === 'closed';
+    nextActive = {
+      ...nextActive,
+      resultVisibilityMode: mode,
+      resultsRevealed: revealed,
+      resultsRevealedAt: revealed ? Date.now() : null,
+      showResultsToStudents: mode === 'immediate' || (revealed && mode !== 'always_hidden'),
+    };
+  }
+
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    visibilityModeByType: nextByType,
+    activeExercise: nextActive,
+    updatedAt: Date.now(),
+    serverUpdatedAt: serverTimestamp(),
+  });
+  void touchAdminActivity(true);
+  return { success: true };
+}
+
+export async function revealLiveExerciseResults(): Promise<{ success: boolean }> {
+  const existing = await getLiveExerciseConfig();
+  const mode = sanitizeVisibilityMode(
+    existing.activeExercise.resultVisibilityMode,
+    existing.activeExercise.showResultsToStudents
+  );
+  if (mode === 'always_hidden') {
+    return { success: false };
+  }
+  const now = Date.now();
+  await setDoc(LIVE_EXERCISE_DOC_REF, {
+    ...existing,
+    activeExercise: {
+      ...existing.activeExercise,
+      resultsRevealed: true,
+      resultsRevealedAt: now,
+      showResultsToStudents: true,
+    },
+    updatedAt: now,
+    serverUpdatedAt: serverTimestamp(),
+  });
+  void touchAdminActivity(true);
+  return { success: true };
+}
+
 export async function startLiveMatchingExercise(params: {
   spokeWebhookUrl?: string;
   programId?: string;
@@ -4082,6 +4199,7 @@ export async function startLiveMatchingExercise(params: {
   showMistakeFeedback?: boolean;
   allowSmartReassign?: boolean;
   showResultsToStudents?: boolean;
+  resultVisibilityMode?: ExerciseResultVisibilityMode;
   captureSnapshot?: boolean;
   syncToSpoke2?: boolean;
 }): Promise<{ success: boolean; roundId: string }> {
@@ -4092,6 +4210,11 @@ export async function startLiveMatchingExercise(params: {
     rightText: String(p.rightText || ''),
     leftText: String(p.leftText || ''),
   }));
+  const visMode = sanitizeVisibilityMode(
+    params.resultVisibilityMode ?? existing.visibilityModeByType?.matching,
+    params.showResultsToStudents ?? existing.activeExercise.showResultsToStudents
+  );
+  const revealed = visMode === 'immediate';
 
   const nextExercise: LiveExerciseActiveState = {
     roundId,
@@ -4111,10 +4234,10 @@ export async function startLiveMatchingExercise(params: {
     lockOnMistake: Boolean(params.lockOnMistake),
     showMistakeFeedback: params.showMistakeFeedback !== false,
     allowSmartReassign: params.allowSmartReassign !== false,
-    showResultsToStudents:
-      params.showResultsToStudents !== undefined
-        ? params.showResultsToStudents
-        : existing.activeExercise.showResultsToStudents,
+    showResultsToStudents: revealed,
+    resultVisibilityMode: visMode,
+    resultsRevealed: revealed,
+    resultsRevealedAt: null,
     captureSnapshot:
       params.captureSnapshot !== undefined
         ? params.captureSnapshot
@@ -4131,6 +4254,7 @@ export async function startLiveMatchingExercise(params: {
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
     rosterSource: existing.rosterSource || 'spoke_registrants',
+    visibilityModeByType: existing.visibilityModeByType || defaultLiveExerciseConfigState.visibilityModeByType,
     activeExercise: nextExercise,
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
@@ -4150,11 +4274,17 @@ export async function startLivePronunciationExercise(params: {
   itemNumber: number;
   item: SpokePronunciationItem;
   showResultsToStudents?: boolean;
+  resultVisibilityMode?: ExerciseResultVisibilityMode;
   syncToSpoke2?: boolean;
 }): Promise<{ success: boolean; roundId: string }> {
   const existing = await getLiveExerciseConfig();
   const roundId = `pron_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const cleanItem = sanitizePronunciationItem(params.item);
+  const visMode = sanitizeVisibilityMode(
+    params.resultVisibilityMode ?? existing.visibilityModeByType?.pronunciation,
+    params.showResultsToStudents ?? existing.activeExercise.showResultsToStudents
+  );
+  const revealed = visMode === 'immediate';
 
   const nextExercise: LiveExerciseActiveState = {
     roundId,
@@ -4174,10 +4304,10 @@ export async function startLivePronunciationExercise(params: {
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
-    showResultsToStudents:
-      params.showResultsToStudents !== undefined
-        ? params.showResultsToStudents
-        : existing.activeExercise.showResultsToStudents,
+    showResultsToStudents: revealed,
+    resultVisibilityMode: visMode,
+    resultsRevealed: revealed,
+    resultsRevealedAt: null,
     captureSnapshot: existing.activeExercise.captureSnapshot,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
@@ -4191,6 +4321,7 @@ export async function startLivePronunciationExercise(params: {
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
     rosterSource: existing.rosterSource || 'spoke_registrants',
+    visibilityModeByType: existing.visibilityModeByType || defaultLiveExerciseConfigState.visibilityModeByType,
     activeExercise: nextExercise,
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
@@ -4210,11 +4341,17 @@ export async function startLiveWritingExercise(params: {
   lessonNumber: number;
   lesson: SpokeWritingLesson;
   showResultsToStudents?: boolean;
+  resultVisibilityMode?: ExerciseResultVisibilityMode;
   syncToSpoke2?: boolean;
 }): Promise<{ success: boolean; roundId: string }> {
   const existing = await getLiveExerciseConfig();
   const roundId = `write_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const cleanLesson = sanitizeWritingLesson(params.lesson);
+  const visMode = sanitizeVisibilityMode(
+    params.resultVisibilityMode ?? existing.visibilityModeByType?.writing,
+    params.showResultsToStudents ?? existing.activeExercise.showResultsToStudents
+  );
+  const revealed = visMode === 'immediate';
 
   const nextExercise: LiveExerciseActiveState = {
     roundId,
@@ -4234,10 +4371,10 @@ export async function startLiveWritingExercise(params: {
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
-    showResultsToStudents:
-      params.showResultsToStudents !== undefined
-        ? params.showResultsToStudents
-        : existing.activeExercise.showResultsToStudents,
+    showResultsToStudents: revealed,
+    resultVisibilityMode: visMode,
+    resultsRevealed: revealed,
+    resultsRevealedAt: null,
     captureSnapshot: true,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
@@ -4251,6 +4388,7 @@ export async function startLiveWritingExercise(params: {
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
     rosterSource: existing.rosterSource || 'spoke_registrants',
+    visibilityModeByType: existing.visibilityModeByType || defaultLiveExerciseConfigState.visibilityModeByType,
     activeExercise: nextExercise,
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
@@ -4271,11 +4409,17 @@ export async function startLiveDictationExercise(params: {
   exercise: SpokeDictationExercise;
   strictness?: 'flexible' | 'strict';
   showResultsToStudents?: boolean;
+  resultVisibilityMode?: ExerciseResultVisibilityMode;
   syncToSpoke2?: boolean;
 }): Promise<{ success: boolean; roundId: string }> {
   const existing = await getLiveExerciseConfig();
   const roundId = `dict_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const cleanEx = sanitizeDictationExercise(params.exercise);
+  const visMode = sanitizeVisibilityMode(
+    params.resultVisibilityMode ?? existing.visibilityModeByType?.dictation,
+    params.showResultsToStudents ?? existing.activeExercise.showResultsToStudents
+  );
+  const revealed = visMode === 'immediate';
 
   const nextExercise: LiveExerciseActiveState = {
     roundId,
@@ -4296,10 +4440,10 @@ export async function startLiveDictationExercise(params: {
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
-    showResultsToStudents:
-      params.showResultsToStudents !== undefined
-        ? params.showResultsToStudents
-        : existing.activeExercise.showResultsToStudents,
+    showResultsToStudents: revealed,
+    resultVisibilityMode: visMode,
+    resultsRevealed: revealed,
+    resultsRevealedAt: null,
     captureSnapshot: false,
     syncToSpoke2:
       params.syncToSpoke2 !== undefined
@@ -4313,6 +4457,7 @@ export async function startLiveDictationExercise(params: {
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     spokeWebhookUrl: params.spokeWebhookUrl?.trim() || existing.spokeWebhookUrl,
     rosterSource: existing.rosterSource || 'spoke_registrants',
+    visibilityModeByType: existing.visibilityModeByType || defaultLiveExerciseConfigState.visibilityModeByType,
     activeExercise: nextExercise,
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
@@ -4324,14 +4469,28 @@ export async function startLiveDictationExercise(params: {
 
 export async function closeLiveMatchingExercise(): Promise<{ success: boolean }> {
   const existing = await getLiveExerciseConfig();
+  const mode = sanitizeVisibilityMode(
+    existing.activeExercise.resultVisibilityMode,
+    existing.activeExercise.showResultsToStudents
+  );
+  const autoRevealOnClose =
+    mode === 'immediate' ||
+    mode === 'hidden_until_reveal' ||
+    mode === 'score_only_until_reveal';
+  const now = Date.now();
   await setDoc(LIVE_EXERCISE_DOC_REF, {
     ...existing,
     activeExercise: {
       ...existing.activeExercise,
       status: 'closed',
-      closedAt: Date.now(),
+      closedAt: now,
+      resultsRevealed: autoRevealOnClose,
+      resultsRevealedAt: autoRevealOnClose
+        ? existing.activeExercise.resultsRevealedAt || now
+        : null,
+      showResultsToStudents: autoRevealOnClose,
     },
-    updatedAt: Date.now(),
+    updatedAt: now,
     serverUpdatedAt: serverTimestamp(),
   });
   void touchAdminActivity(true);
@@ -4385,11 +4544,13 @@ export async function submitLiveMatchingStudentResult(payload: {
   repetitionsDetected?: number;
   requiredRepetitions?: number;
   stepScore?: number;
+  templateScore?: number;
   aiScore?: number;
   engineUsed?: string;
   snapshotUrl?: string;
   snapshotPreview?: string;
   spokeSynced?: boolean;
+  submittedAt?: number;
   sessionId?: string;
   programId?: string;
   programName?: string;
@@ -4451,6 +4612,9 @@ export async function submitLiveMatchingStudentResult(payload: {
   }
   if (typeof payload.stepScore === 'number') {
     recordToSave.stepScore = payload.stepScore;
+  }
+  if (typeof payload.templateScore === 'number') {
+    recordToSave.templateScore = payload.templateScore;
   }
   if (typeof payload.aiScore === 'number') {
     recordToSave.aiScore = payload.aiScore;

@@ -26,6 +26,7 @@ import {
   LiveExerciseActiveState,
   LiveExerciseSubmissionRecord,
   SpokeWritingStep,
+  resolveExerciseStudentVisibility,
 } from '../types';
 import {
   evaluateWritingDrawingApi,
@@ -63,6 +64,7 @@ interface WritingEvaluationResult {
   score: number;
   aiScore?: number;
   stepScore?: number;
+  templateScore?: number;
   grade: string;
   gradeLocalized?: string;
   isMatch: boolean;
@@ -184,12 +186,61 @@ function drawStrokesOnContext(
   }
 }
 
-function buildCompositeBoardImages(strokes: WritingStroke[]): {
+function buildCompositeBoardImages(params: {
+  strokes: WritingStroke[];
+  boardSize: { width: number; height: number };
+  stageLeft: number;
+  stageTop: number;
+  stageW: number;
+  stageH: number;
+  stageRatio: number;
+}): {
   fullPngBase64: string;
   compactThumbnailDataUrl: string;
+  stageStrokes: WritingStroke[];
 } {
+  const { strokes, boardSize, stageLeft, stageTop, stageW, stageH, stageRatio } = params;
   const exportW = 800;
   const exportH = 440;
+  const safeBoardW = Math.max(1, boardSize.width || 640);
+  const safeBoardH = Math.max(1, boardSize.height || 320);
+  const safeStageW = Math.max(1, stageW || safeBoardW);
+  const safeStageH = Math.max(1, stageH || safeBoardH);
+  const safeRatio = Math.max(0.25, Math.min(4, stageRatio || 1));
+
+  // Keep centered stage inside 800x440 preserving exact aspect ratio (zero stretching across mobile/desktop)
+  const padW = exportW * 0.92;
+  const padH = exportH * 0.92;
+  const exStageH = Math.min(padH, padW / safeRatio);
+  const exStageW = exStageH * safeRatio;
+  const exLeft = (exportW - exStageW) / 2;
+  const exTop = (exportH - exStageH) / 2;
+
+  const stageStrokes: WritingStroke[] = strokes.map((s) => ({
+    ...s,
+    points: s.points.map((pt) => {
+      const bx = pt.x * safeBoardW;
+      const by = pt.y * safeBoardH;
+      return {
+        x: (bx - stageLeft) / safeStageW,
+        y: (by - stageTop) / safeStageH,
+      };
+    }),
+  }));
+
+  const exportStrokes: WritingStroke[] = stageStrokes.map((s) => {
+    const screenStrokePx = s.width * (safeBoardW / 800);
+    const scaledWidth = Math.max(4, screenStrokePx * (exStageW / safeStageW));
+    return {
+      ...s,
+      width: scaledWidth,
+      points: s.points.map((p) => ({
+        x: (exLeft + p.x * exStageW) / exportW,
+        y: (exTop + p.y * exStageH) / exportH,
+      })),
+    };
+  });
+
   const fullCanvas = document.createElement('canvas');
   fullCanvas.width = exportW;
   fullCanvas.height = exportH;
@@ -199,7 +250,7 @@ function buildCompositeBoardImages(strokes: WritingStroke[]): {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, exportW, exportH);
 
-    drawStrokesOnContext(ctx, strokes, exportW, exportH);
+    drawStrokesOnContext(ctx, exportStrokes, exportW, exportH);
   }
 
   const fullDataUrl = fullCanvas.toDataURL('image/png');
@@ -220,7 +271,189 @@ function buildCompositeBoardImages(strokes: WritingStroke[]): {
   }
   const compactThumbnailDataUrl = thumbCanvas.toDataURL('image/jpeg', 0.65);
 
-  return { fullPngBase64, compactThumbnailDataUrl };
+  return { fullPngBase64, compactThumbnailDataUrl, stageStrokes };
+}
+
+function loadProxiedTemplateImage(imageUrl: string, timeoutMs = 4000): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const cleanUrl = String(imageUrl || '').trim();
+    if (!cleanUrl) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    }, timeoutMs);
+    img.onload = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(img.naturalWidth > 0 && img.naturalHeight > 0 ? img : null);
+      }
+    };
+    img.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(null);
+      }
+    };
+    img.src = `/api/image-proxy?url=${encodeURIComponent(cleanUrl)}`;
+  });
+}
+
+function dilateBinaryMask(src: Uint8Array, w: number, h: number, radius: number): Uint8Array {
+  const dst = new Uint8Array(w * h);
+  const r2 = radius * radius;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (!src[y * w + x]) continue;
+      const yMin = Math.max(0, y - radius);
+      const yMax = Math.min(h - 1, y + radius);
+      const xMin = Math.max(0, x - radius);
+      const xMax = Math.min(w - 1, x + radius);
+      for (let yy = yMin; yy <= yMax; yy++) {
+        const dy = yy - y;
+        for (let xx = xMin; xx <= xMax; xx++) {
+          const dx = xx - x;
+          if (dx * dx + dy * dy <= r2) {
+            dst[yy * w + xx] = 1;
+          }
+        }
+      }
+    }
+  }
+  return dst;
+}
+
+async function computeWritingTemplateStats(params: {
+  stageStrokes: WritingStroke[];
+  imageUrl?: string;
+  stageRatio: number;
+  penWidth: number;
+}): Promise<{
+  hasTemplate: boolean;
+  coveragePct: number;
+  precisionPct: number;
+  templateScore: number;
+} | null> {
+  if (!params.imageUrl || params.stageStrokes.length === 0) return null;
+  const img = await loadProxiedTemplateImage(params.imageUrl);
+  if (!img) return null;
+
+  const safeRatio = Math.max(0.25, Math.min(4, params.stageRatio || 1));
+  const baseDim = 140;
+  const cW = safeRatio >= 1 ? Math.round(baseDim * Math.min(2.2, safeRatio)) : baseDim;
+  const cH = safeRatio >= 1 ? baseDim : Math.round(baseDim / Math.max(0.45, safeRatio));
+
+  const tmplCanvas = document.createElement('canvas');
+  tmplCanvas.width = cW;
+  tmplCanvas.height = cH;
+  const tCtx = tmplCanvas.getContext('2d');
+  if (!tCtx) return null;
+  tCtx.fillStyle = '#ffffff';
+  tCtx.fillRect(0, 0, cW, cH);
+  tCtx.drawImage(img, 0, 0, cW, cH);
+
+  let tmplData: Uint8ClampedArray;
+  try {
+    tmplData = tCtx.getImageData(0, 0, cW, cH).data;
+  } catch {
+    return null;
+  }
+
+  const totalPx = cW * cH;
+  const tmplInk = new Uint8Array(totalPx);
+  let tmplInkCount = 0;
+  for (let i = 0; i < totalPx; i++) {
+    const idx = i * 4;
+    const lum = 0.299 * tmplData[idx] + 0.587 * tmplData[idx + 1] + 0.114 * tmplData[idx + 2];
+    if (lum < 215) {
+      tmplInk[i] = 1;
+      tmplInkCount += 1;
+    }
+  }
+  if (tmplInkCount < 15) return null;
+
+  const drawCanvas = document.createElement('canvas');
+  drawCanvas.width = cW;
+  drawCanvas.height = cH;
+  const dCtx = drawCanvas.getContext('2d');
+  if (!dCtx) return null;
+  dCtx.clearRect(0, 0, cW, cH);
+  dCtx.lineCap = 'round';
+  dCtx.lineJoin = 'round';
+  dCtx.strokeStyle = '#000000';
+  dCtx.fillStyle = '#000000';
+  const strokePx = Math.max(5, Math.round(params.penWidth * (cW / 420)));
+  dCtx.lineWidth = strokePx;
+
+  for (const s of params.stageStrokes) {
+    if (!s.points.length) continue;
+    if (s.points.length === 1) {
+      dCtx.beginPath();
+      dCtx.arc(s.points[0].x * cW, s.points[0].y * cH, strokePx / 2, 0, Math.PI * 2);
+      dCtx.fill();
+      continue;
+    }
+    dCtx.beginPath();
+    dCtx.moveTo(s.points[0].x * cW, s.points[0].y * cH);
+    for (let i = 1; i < s.points.length - 1; i++) {
+      const curr = s.points[i];
+      const next = s.points[i + 1];
+      dCtx.quadraticCurveTo(curr.x * cW, curr.y * cH, ((curr.x + next.x) / 2) * cW, ((curr.y + next.y) / 2) * cH);
+    }
+    const last = s.points[s.points.length - 1];
+    dCtx.lineTo(last.x * cW, last.y * cH);
+    dCtx.stroke();
+  }
+
+  let drawData: Uint8ClampedArray;
+  try {
+    drawData = dCtx.getImageData(0, 0, cW, cH).data;
+  } catch {
+    return null;
+  }
+
+  const drawInk = new Uint8Array(totalPx);
+  let drawInkCount = 0;
+  for (let i = 0; i < totalPx; i++) {
+    if (drawData[i * 4 + 3] > 60) {
+      drawInk[i] = 1;
+      drawInkCount += 1;
+    }
+  }
+  if (drawInkCount < 8) return null;
+
+  const tolR = Math.max(3, Math.round(Math.min(cW, cH) * 0.036));
+  const tmplNear = dilateBinaryMask(tmplInk, cW, cH, tolR);
+  const drawNear = dilateBinaryMask(drawInk, cW, cH, tolR);
+
+  let covered = 0;
+  let matchedDrawn = 0;
+  for (let i = 0; i < totalPx; i++) {
+    if (tmplInk[i] && drawNear[i]) covered += 1;
+    if (drawInk[i] && tmplNear[i]) matchedDrawn += 1;
+  }
+
+  const coveragePct = Math.round((covered / tmplInkCount) * 100);
+  const precisionPct = Math.round((matchedDrawn / drawInkCount) * 100);
+  const linearBlend = 0.55 * coveragePct + 0.45 * precisionPct;
+  const harmonicBlend = (2 * coveragePct * precisionPct) / Math.max(1, coveragePct + precisionPct);
+  const templateScore = Math.max(0, Math.min(100, Math.round(0.6 * linearBlend + 0.4 * harmonicBlend)));
+
+  return {
+    hasTemplate: true,
+    coveragePct,
+    precisionPct,
+    templateScore,
+  };
 }
 
 export default function LiveWritingStudentCard({
@@ -251,7 +484,7 @@ export default function LiveWritingStudentCard({
 
   const [strokes, setStrokes] = useState<WritingStroke[]>([]);
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
-  const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS[1].value);
+  const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS[2].value);
   const [openColorMenu, setOpenColorMenu] = useState<boolean>(false);
   const [openWidthMenu, setOpenWidthMenu] = useState<boolean>(false);
   const [showSteps, setShowSteps] = useState<boolean>(true);
@@ -282,6 +515,13 @@ export default function LiveWritingStudentCard({
   const [dismissedExitedRound, setDismissedExitedRound] = useState<string>(() => {
     try {
       return localStorage.getItem('liveWritingDismissedExitRoundId') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [dismissedClosedRound, setDismissedClosedRound] = useState<string>(() => {
+    try {
+      return localStorage.getItem('liveWritingDismissedClosedRoundId') || '';
     } catch {
       return '';
     }
@@ -471,6 +711,29 @@ export default function LiveWritingStudentCard({
   const stageLeft = (boardSize.width - stageW) / 2;
   const stageTop = (boardSize.height - stageH) / 2;
 
+  const visibility = useMemo(
+    () => resolveExerciseStudentVisibility(activeExercise),
+    [
+      activeExercise?.status,
+      activeExercise?.resultVisibilityMode,
+      activeExercise?.resultsRevealed,
+      activeExercise?.showResultsToStudents,
+    ]
+  );
+
+  const isClosed = activeExercise?.status === 'closed';
+
+  // Auto-expand card if teacher reveals results or closes round while result window should stay open
+  useEffect(() => {
+    if (activeExercise?.exerciseType !== 'writing') return;
+    if (
+      (activeExercise.status === 'closed' && visibility.keepClosedResultOpen) ||
+      visibility.isRevealed
+    ) {
+      if (isMinimized) setIsMinimized(false);
+    }
+  }, [activeExercise?.exerciseType, activeExercise?.status, visibility.keepClosedResultOpen, visibility.isRevealed]);
+
   // Auto-submit 0% if teacher closes round before student writes anything
   const activeScore =
     localEval?.score ??
@@ -481,6 +744,11 @@ export default function LiveWritingStudentCard({
   const activeStepScore =
     localEval?.stepScore ??
     (typeof existingSubmission?.stepScore === 'number' ? existingSubmission.stepScore : undefined);
+  const activeTemplateScore =
+    localEval?.templateScore ??
+    (typeof existingSubmission?.templateScore === 'number'
+      ? existingSubmission.templateScore
+      : undefined);
   const activeGrade = localEval?.grade ?? existingSubmission?.grade ?? '';
   const activeFeedback = localEval?.feedback ?? existingSubmission?.feedback ?? '';
   const activeStrokeAdvice =
@@ -597,7 +865,14 @@ export default function LiveWritingStudentCard({
     return null;
   }
 
-  if (activeExercise.status === 'idle' || activeExercise.status === 'closed') {
+  if (activeExercise.status === 'idle') {
+    return null;
+  }
+
+  if (
+    isClosed &&
+    (!visibility.keepClosedResultOpen || dismissedClosedRound === activeExercise.roundId)
+  ) {
     return null;
   }
 
@@ -869,7 +1144,15 @@ export default function LiveWritingStudentCard({
     setSyncWarning(null);
 
     try {
-      const { fullPngBase64, compactThumbnailDataUrl } = buildCompositeBoardImages(strokes);
+      const { fullPngBase64, compactThumbnailDataUrl, stageStrokes } = buildCompositeBoardImages({
+        strokes,
+        boardSize,
+        stageLeft,
+        stageTop,
+        stageW,
+        stageH,
+        stageRatio,
+      });
 
       const stepStatsPayload = hasActiveSteps
         ? {
@@ -882,6 +1165,15 @@ export default function LiveWritingStudentCard({
           }
         : null;
 
+      const templateStatsPayload = !parsedDiff.hideImage && lesson.imageUrl
+        ? await computeWritingTemplateStats({
+            stageStrokes,
+            imageUrl: lesson.imageUrl,
+            stageRatio,
+            penWidth,
+          })
+        : null;
+
       const aiRes = await evaluateWritingDrawingApi({
         targetTitle: lesson.title,
         topic: lesson.topic,
@@ -892,6 +1184,7 @@ export default function LiveWritingStudentCard({
         imageMimeType: 'image/png',
         lang: language,
         stepStats: stepStatsPayload,
+        templateStats: templateStatsPayload,
       });
 
       if (!aiRes.success || !aiRes.evaluation) {
@@ -970,6 +1263,7 @@ export default function LiveWritingStudentCard({
             finalResult.strokeAdviceLocalized || finalResult.strokeAdvice,
           engineUsed: 'ai',
           stepScore: finalResult.stepScore,
+          templateScore: finalResult.templateScore,
           aiScore: finalResult.aiScore,
           snapshotPreview: compactThumbnailDataUrl,
           spokeSynced,
@@ -991,7 +1285,7 @@ export default function LiveWritingStudentCard({
   };
 
   const retriesRemaining = Math.max(0, Number(lesson.maxRetries || 0) - retriesUsed);
-  const canRetry = Boolean(lesson.allowRetry && retriesRemaining > 0 && !isEvaluating);
+  const canRetry = Boolean(!isClosed && lesson.allowRetry && retriesRemaining > 0 && !isEvaluating);
 
   const handleRetryClick = () => {
     if (!canRetry) return;
@@ -1067,14 +1361,30 @@ export default function LiveWritingStudentCard({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setIsMinimized(true)}
-          className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
-          title={t('matching_minimize_btn', 'تصغير البطاقة')}
-        >
-          <Minimize2 className="w-4 h-4" />
-        </button>
+        {isClosed ? (
+          <button
+            type="button"
+            onClick={() => {
+              setDismissedClosedRound(activeExercise.roundId);
+              try {
+                localStorage.setItem('liveWritingDismissedClosedRoundId', activeExercise.roundId);
+              } catch {}
+            }}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+          >
+            <X className="w-4 h-4" />
+            <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setIsMinimized(true)}
+            className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer shrink-0"
+            title={t('matching_minimize_btn', 'تصغير البطاقة')}
+          >
+            <Minimize2 className="w-4 h-4" />
+          </button>
+        )}
       </div>
 
       {/* Main Content */}
@@ -1156,7 +1466,7 @@ export default function LiveWritingStudentCard({
               {t('writing_evaluating', 'جاري فحص خطك وتقييم جودة الكتابة...')}
             </div>
           </div>
-        ) : isRewriting || !hasSavedResult ? (
+        ) : !isClosed && (isRewriting || !hasSavedResult) ? (
           <div className="space-y-3">
             {/* Drawing Toolbar */}
             <div
@@ -1543,14 +1853,25 @@ export default function LiveWritingStudentCard({
             </div>
           </div>
         ) : (
-          /* Evaluation & Preview Box */
+          /* Evaluation & Preview Box (4-Mode Result Visibility + Closeable Window on Close) */
           <div className="p-4 sm:p-5 rounded-2xl bg-slate-950 border border-emerald-500/35 space-y-3.5">
-            {activeExercise.showResultsToStudents ? (
+            {isClosed && !hasSavedResult && (
+              <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-200 text-xs font-bold flex items-center justify-between gap-2">
+                <span>{t('matching_closed_by_teacher', 'أغلق المعلم وقت هذا التمرين الآن.')}</span>
+                {visibility.canShowScore && (
+                  <span className="px-2.5 py-0.5 rounded-lg bg-rose-500/20 border border-rose-500/40 text-rose-200 font-mono font-black tabular-nums">
+                    0%
+                  </span>
+                )}
+              </div>
+            )}
+
+            {visibility.canShowDetails ? (
               <>
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      {Number(activeScore) >= 65 ? (
+                      {Number(activeScore ?? 0) >= 65 ? (
                         <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0" />
                       ) : (
                         <XCircle className="w-6 h-6 text-amber-400 shrink-0" />
@@ -1560,55 +1881,70 @@ export default function LiveWritingStudentCard({
                           {t('writing_score_label', 'تقييم الخط والكتابة')}
                         </div>
                         <div className="text-sm sm:text-base font-black text-white">
-                          {activeGradeDisplay || getLocalizedEvaluationGrade('تم التقييم', language)}
+                          {activeGradeDisplay || getLocalizedEvaluationGrade(hasSavedResult ? 'تم التقييم' : 'لم يُجب', language)}
                         </div>
                       </div>
                     </div>
 
                     <span
                       className={`px-4 py-1.5 rounded-2xl font-mono text-lg font-black tabular-nums ${
-                        Number(activeScore) >= 80
+                        Number(activeScore ?? 0) >= 80
                           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                          : Number(activeScore) >= 60
+                          : Number(activeScore ?? 0) >= 60
                           ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                           : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                       }`}
                     >
-                      {activeScore}%
+                      {activeScore ?? 0}%
                     </span>
                   </div>
 
                   <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
                     <div
                       className={`h-full rounded-full transition-all duration-500 ${
-                        Number(activeScore) >= 80
+                        Number(activeScore ?? 0) >= 80
                           ? 'bg-emerald-500'
-                          : Number(activeScore) >= 60
+                          : Number(activeScore ?? 0) >= 60
                           ? 'bg-amber-500'
                           : 'bg-rose-500'
                       }`}
                       style={{
-                        width: `${Math.max(4, Math.min(100, Number(activeScore || 0)))}%`,
+                        width: `${Math.max(4, Math.min(100, Number(activeScore ?? 0)))}%`,
                       }}
                     />
                   </div>
 
-                  {typeof activeStepScore === 'number' && typeof activeAiScore === 'number' && (
+                  {(typeof activeStepScore === 'number' ||
+                    typeof activeTemplateScore === 'number' ||
+                    typeof activeAiScore === 'number') && (
                     <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold">
-                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono tabular-nums">
-                        {language === 'th'
-                          ? `คะแนนขั้นตอน: ${activeStepScore}%`
-                          : language === 'en'
-                          ? `Steps Score: ${activeStepScore}%`
-                          : `درجة الالتزام بالخطوات: ${activeStepScore}%`}
-                      </span>
-                      <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono tabular-nums">
-                        {language === 'th'
-                          ? `คะแนนลายมือ AI: ${activeAiScore}%`
-                          : language === 'en'
-                          ? `Shape (AI): ${activeAiScore}%`
-                          : `تقييم الشكل AI: ${activeAiScore}%`}
-                      </span>
+                      {typeof activeStepScore === 'number' && (
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono tabular-nums">
+                          {language === 'th'
+                            ? `ขั้นตอน: ${activeStepScore}%`
+                            : language === 'en'
+                            ? `Steps: ${activeStepScore}%`
+                            : `الخطوات: ${activeStepScore}%`}
+                        </span>
+                      )}
+                      {typeof activeTemplateScore === 'number' && (
+                        <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono tabular-nums">
+                          {language === 'th'
+                            ? `ตรงแบบ: ${activeTemplateScore}%`
+                            : language === 'en'
+                            ? `Template: ${activeTemplateScore}%`
+                            : `تطابق القالب: ${activeTemplateScore}%`}
+                        </span>
+                      )}
+                      {typeof activeAiScore === 'number' && (
+                        <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono tabular-nums">
+                          {language === 'th'
+                            ? `ลายมือ AI: ${activeAiScore}%`
+                            : language === 'en'
+                            ? `Shape AI: ${activeAiScore}%`
+                            : `تقييم الشكل AI: ${activeAiScore}%`}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1626,6 +1962,46 @@ export default function LiveWritingStudentCard({
                   </div>
                 )}
               </>
+            ) : visibility.canShowScore ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-300 text-xs font-black">
+                    <CheckCircle2 className="w-5 h-5 shrink-0" />
+                    <span>{t('writing_submitted_score_only', 'تم إرسال كتابتك — درجتك المبدئية:')}</span>
+                  </div>
+                  <span
+                    className={`px-4 py-1.5 rounded-2xl font-mono text-lg font-black tabular-nums ${
+                      Number(activeScore ?? 0) >= 80
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : Number(activeScore ?? 0) >= 60
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                    }`}
+                  >
+                    {activeScore ?? 0}%
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-500 ${
+                      Number(activeScore ?? 0) >= 80
+                        ? 'bg-emerald-500'
+                        : Number(activeScore ?? 0) >= 60
+                        ? 'bg-amber-500'
+                        : 'bg-rose-500'
+                    }`}
+                    style={{
+                      width: `${Math.max(4, Math.min(100, Number(activeScore ?? 0)))}%`,
+                    }}
+                  />
+                </div>
+                <div className="text-[11px] text-slate-400 font-bold">
+                  {t(
+                    'ex_score_only_note',
+                    'سيتم كشف التقييم الكامل والتصحيح تلقائياً عند إغلاق التمرين أو من المعلم.'
+                  )}
+                </div>
+              </div>
             ) : (
               <div className="space-y-1">
                 <div className="flex items-center gap-2 text-emerald-300 text-xs font-black">
@@ -1634,18 +2010,21 @@ export default function LiveWritingStudentCard({
                     {t('writing_submitted_hidden', 'تم إرسال كتابتك للمعلم بنجاح ✅')}
                   </span>
                 </div>
-                {canRetry && (
-                  <div className="text-[11px] text-slate-400 font-bold">
-                    {t(
-                      'pron_hidden_note',
-                      'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
-                    )}
-                  </div>
-                )}
+                <div className="text-[11px] text-slate-400 font-bold">
+                  {visibility.mode === 'hidden_until_reveal'
+                    ? t(
+                        'ex_hidden_until_reveal_note',
+                        'النتيجة مخفية مؤقتاً وستظهر تلقائياً عند إغلاق التمرين أو كشفها من المعلم.'
+                      )
+                    : t(
+                        'pron_hidden_note',
+                        'ملاحظة: عرض الدرجة والكلمة للطالب مخفي حالياً من خيارات المعلم.'
+                      )}
+                </div>
               </div>
             )}
 
-            {activeSnapshot && (
+            {activeSnapshot && visibility.canShowDetails && (
               <div className="p-2 rounded-xl bg-slate-900/80 border border-slate-800 space-y-1.5">
                 <div className="text-[11px] font-bold text-slate-400">
                   {t('writing_your_board', 'لوحة كتابتك المرسلة:')}
@@ -1665,18 +2044,36 @@ export default function LiveWritingStudentCard({
                 </span>
               )}
 
-              {canRetry && (
-                <button
-                  type="button"
-                  onClick={handleRetryClick}
-                  className="mr-auto px-4 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-200 text-xs font-black flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>
-                    {t('writing_retry_btn', 'إعادة الكتابة لتحسين الخط')} ({retriesRemaining})
-                  </span>
-                </button>
-              )}
+              <div className="mr-auto flex flex-wrap items-center gap-2">
+                {canRetry && (
+                  <button
+                    type="button"
+                    onClick={handleRetryClick}
+                    className="px-4 py-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-200 text-xs font-black flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>
+                      {t('writing_retry_btn', 'إعادة الكتابة لتحسين الخط')} ({retriesRemaining})
+                    </span>
+                  </button>
+                )}
+
+                {isClosed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedClosedRound(activeExercise.roundId);
+                      try {
+                        localStorage.setItem('liveWritingDismissedClosedRoundId', activeExercise.roundId);
+                      } catch {}
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}

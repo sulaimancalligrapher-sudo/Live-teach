@@ -850,6 +850,13 @@ export interface WritingStepStatsPayload {
   stepScore: number;
 }
 
+export interface WritingTemplateStatsPayload {
+  hasTemplate: boolean;
+  coveragePct: number;
+  precisionPct: number;
+  templateScore: number;
+}
+
 export async function evaluateWritingWithGemini(params: {
   targetTitle: string;
   topic?: string;
@@ -860,6 +867,7 @@ export async function evaluateWritingWithGemini(params: {
   imageMimeType?: string;
   lang?: string;
   stepStats?: WritingStepStatsPayload | null;
+  templateStats?: WritingTemplateStatsPayload | null;
 }): Promise<{
   success: boolean;
   statusCode: number;
@@ -867,6 +875,7 @@ export async function evaluateWritingWithGemini(params: {
     score: number;
     aiScore?: number;
     stepScore?: number;
+    templateScore?: number;
     grade: string;
     gradeLocalized: string;
     isMatch: boolean;
@@ -943,12 +952,29 @@ export async function evaluateWritingWithGemini(params: {
 أشر بلطف في النصيحة إذا كان هناك خطأ في نقطة البداية أو النهاية.`
     : '';
 
+  const rawTpl = params.templateStats;
+  const hasTplTracking = Boolean(rawTpl && rawTpl.hasTemplate);
+  const cleanTemplate = hasTplTracking
+    ? {
+        coveragePct: Math.max(0, Math.min(100, Math.round(Number(rawTpl!.coveragePct ?? 0)))),
+        precisionPct: Math.max(0, Math.min(100, Math.round(Number(rawTpl!.precisionPct ?? 0)))),
+        templateScore: Math.max(0, Math.min(100, Math.round(Number(rawTpl!.templateScore ?? 0)))),
+      }
+    : null;
+
+  const templatePromptNote = cleanTemplate
+    ? `\nبيانات مطابقة رسم الطالب لصورة القالب المرجعي للدرس:
+- نسبة تغطية مسار القالب الأصلي: ${cleanTemplate.coveragePct}%
+- نسبة القرب والبقاء على المسار: ${cleanTemplate.precisionPct}%
+- درجة تطابق القالب: ${cleanTemplate.templateScore}%`
+    : '';
+
   const promptText = `أنت معلم خط عربي وإملاء خبير في تعليم رسم الحروف والكلمات العربية على السبورة الرقمية.
 المطلوب من الطالب كتابته: «${targetTitle}»
 ${topic ? `الموضوع: ${topic}` : ''}
 التصنيف: ${category}
 ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
-عدد التكرارات المطلوب رسمها إن وُجد: ${repeatCount}${stepPromptNote}
+عدد التكرارات المطلوب رسمها إن وُجد: ${repeatCount}${stepPromptNote}${templatePromptNote}
 
 انظر بدقة إلى صورة السبورة المرفقة وقيّم كتابة الطالب وفق المعايير التالية:
 1. وضوح الحرف أو الكلمة المطلوبة («${targetTitle}») وصحة شكلها واتجاه رسمها وموضع نقاطها (إن كانت حروفاً منقوطة).
@@ -1006,15 +1032,32 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
     const parsed = JSON.parse(rawJson || '{}');
     const aiScore = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
     let score = aiScore;
-    if (cleanSteps) {
-      const blended = Math.round(aiScore * 0.5 + cleanSteps.stepScore * 0.5);
-      // If steps were incomplete, cap score below passing unless all steps completed
+    if (cleanSteps && cleanTemplate) {
+      const blended = Math.round(
+        cleanSteps.stepScore * 0.4 +
+          cleanTemplate.templateScore * 0.35 +
+          aiScore * 0.25
+      );
       score =
         cleanSteps.completedSteps < cleanSteps.totalSteps
           ? Math.min(55, blended)
           : blended;
+    } else if (cleanSteps) {
+      const blended = Math.round(aiScore * 0.5 + cleanSteps.stepScore * 0.5);
+      score =
+        cleanSteps.completedSteps < cleanSteps.totalSteps
+          ? Math.min(55, blended)
+          : blended;
+    } else if (cleanTemplate) {
+      score = Math.round(cleanTemplate.templateScore * 0.55 + aiScore * 0.45);
     }
-    const isMatch = Boolean(score >= 65 && (parsed.isMatch !== false || (cleanSteps && cleanSteps.completedSteps >= cleanSteps.totalSteps && aiScore >= 50)));
+
+    const isMatch = Boolean(
+      score >= 65 &&
+        (parsed.isMatch !== false ||
+          (cleanSteps && cleanSteps.completedSteps >= cleanSteps.totalSteps && aiScore >= 45) ||
+          (cleanTemplate && cleanTemplate.templateScore >= 75))
+    );
     const feedbackAr =
       String(parsed.feedback || '').trim() ||
       (isMatch ? `كتابة جميلة وواضحة للمطلوب «${targetTitle}»` : `حاول تحسين رسم «${targetTitle}» مع الانتباه لتفاصيل الحرف`);
@@ -1041,6 +1084,7 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
         score,
         aiScore,
         ...(cleanSteps ? { stepScore: cleanSteps.stepScore } : {}),
+        ...(cleanTemplate ? { templateScore: cleanTemplate.templateScore } : {}),
         grade: getGradeLabelAr(score),
         gradeLocalized: getLocalizedGradeLabelServer(score, studentLang),
         isMatch,

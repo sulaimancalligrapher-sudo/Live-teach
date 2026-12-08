@@ -4952,7 +4952,11 @@ function getOrCreateAttendanceSheet() {
     'متوسط الدرجة (%)',
     'التقييم النهائي',
     'تفاصيل الدرجات والإجابات',
-    'حالة إرسال تيليغرام'
+    'حالة إرسال تيليغرام',
+    'الأسئلة المباشرة',
+    'أسئلة الفيديو',
+    'تحدي الكويز',
+    'الناتج النهائي'
   ];
   if (!sheet) {
     sheet = ss.insertSheet('الحضور');
@@ -4976,6 +4980,10 @@ function getOrCreateAttendanceSheet() {
     sheet.setColumnWidth(12, 130);
     sheet.setColumnWidth(13, 340);
     sheet.setColumnWidth(14, 150);
+    sheet.setColumnWidth(15, 190);
+    sheet.setColumnWidth(16, 190);
+    sheet.setColumnWidth(17, 190);
+    sheet.setColumnWidth(18, 200);
   } else {
     var existingCols = Math.max(sheet.getLastColumn(), headers.length);
     var firstRow = sheet.getRange(1, 1, 1, existingCols).getValues()[0];
@@ -5028,7 +5036,7 @@ function initSessionAttendance(payload) {
     var existingPresentMap = {};
     var lastRow = sheet.getLastRow();
     if (lastRow > 1) {
-      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(18, sheet.getLastColumn())).getValues();
       var rowsToDelete = [];
       for (var i = 0; i < vals.length; i++) {
         if (String(vals[i][1] || '').trim() === sessionId) {
@@ -5081,13 +5089,17 @@ function initSessionAttendance(payload) {
         st.averageScore !== null && st.averageScore !== undefined && st.averageScore !== '' ? Number(st.averageScore) : '',
         String(st.finalEvaluation || ''),
         String(st.answersDetails || ''),
-        String(st.telegramStatus || '')
+        String(st.telegramStatus || ''),
+        String(st.directQuestionsSummary || ''),
+        String(st.videoQuestionsSummary || ''),
+        String(st.quizSummary || ''),
+        String(st.finalResultSummary || '')
       ]);
     }
 
     if (newRows.length > 0) {
       var startRow = Math.max(2, sheet.getLastRow() + 1);
-      sheet.getRange(startRow, 1, newRows.length, 14).setValues(newRows);
+      sheet.getRange(startRow, 1, newRows.length, 18).setValues(newRows);
     }
 
     return {
@@ -5115,7 +5127,7 @@ function markStudentAttendancePresent(payload) {
     var lastRow = sheet.getLastRow();
     var matchedRowIndex = -1;
     if (lastRow > 1) {
-      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(18, sheet.getLastColumn())).getValues();
       for (var i = vals.length - 1; i >= 0; i--) {
         if (String(vals[i][1] || '').trim() !== sessionId) continue;
         var rowId = String(vals[i][5] || '').trim();
@@ -5149,6 +5161,10 @@ function markStudentAttendancePresent(payload) {
         '',
         '',
         '',
+        '',
+        '',
+        '',
+        '',
         ''
       ]);
     }
@@ -5177,7 +5193,7 @@ function finalizeSessionAttendance(payload) {
     var rowById = {};
     var rowByName = {};
     if (lastRow > 1) {
-      var vals = sheet.getRange(2, 1, lastRow - 1, 14).getValues();
+      var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(18, sheet.getLastColumn())).getValues();
       for (var i = 0; i < vals.length; i++) {
         if (String(vals[i][1] || '').trim() !== sessionId) continue;
         var rid = String(vals[i][5] || '').trim();
@@ -5201,14 +5217,18 @@ function finalizeSessionAttendance(payload) {
         : '';
 
       if (targetRow > 1) {
-        sheet.getRange(targetRow, 8, 1, 7).setValues([[
+        sheet.getRange(targetRow, 8, 1, 11).setValues([[
           rec.status === 'حاضر' ? 'حاضر' : 'غائب',
           String(rec.joinedTimeStr || sheet.getRange(targetRow, 9).getValue() || ''),
           Number(rec.exercisesSolvedCount || 0),
           avgVal,
           String(rec.finalEvaluation || ''),
           String(rec.answersDetails || ''),
-          String(rec.telegramStatus || '')
+          String(rec.telegramStatus || ''),
+          String(rec.directQuestionsSummary || ''),
+          String(rec.videoQuestionsSummary || ''),
+          String(rec.quizSummary || ''),
+          String(rec.finalResultSummary || '')
         ]]);
         updated++;
       } else {
@@ -5226,7 +5246,11 @@ function finalizeSessionAttendance(payload) {
           avgVal,
           String(rec.finalEvaluation || ''),
           String(rec.answersDetails || ''),
-          String(rec.telegramStatus || '')
+          String(rec.telegramStatus || ''),
+          String(rec.directQuestionsSummary || ''),
+          String(rec.videoQuestionsSummary || ''),
+          String(rec.quizSummary || ''),
+          String(rec.finalResultSummary || '')
         ]);
         updated++;
       }
@@ -5234,7 +5258,7 @@ function finalizeSessionAttendance(payload) {
 
     if (rowsToAppend.length > 0) {
       var startRow = Math.max(2, sheet.getLastRow() + 1);
-      sheet.getRange(startRow, 1, rowsToAppend.length, 14).setValues(rowsToAppend);
+      sheet.getRange(startRow, 1, rowsToAppend.length, 18).setValues(rowsToAppend);
     }
 
     return {
@@ -5253,7 +5277,7 @@ function getSessionAttendanceRecords(sessionId) {
     if (!sheet) return { success: true, data: [], sheetMissing: true };
     var lastRow = sheet.getLastRow();
     if (lastRow <= 1) return { success: true, data: [] };
-    var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(14, sheet.getLastColumn())).getValues();
+    var vals = sheet.getRange(2, 1, lastRow - 1, Math.max(18, sheet.getLastColumn())).getValues();
     var targetSession = String(sessionId || '').trim();
     var list = [];
     for (var i = vals.length - 1; i >= 0; i--) {
@@ -5277,7 +5301,11 @@ function getSessionAttendanceRecords(sessionId) {
         averageScore: rawAvg !== '' && rawAvg !== null && rawAvg !== undefined ? Number(rawAvg) : null,
         finalEvaluation: String(r[11] || ''),
         answersDetails: String(r[12] || ''),
-        telegramStatus: String(r[13] || '')
+        telegramStatus: String(r[13] || ''),
+        directQuestionsSummary: String(r[14] || ''),
+        videoQuestionsSummary: String(r[15] || ''),
+        quizSummary: String(r[16] || ''),
+        finalResultSummary: String(r[17] || '')
       });
     }
     return { success: true, data: list };

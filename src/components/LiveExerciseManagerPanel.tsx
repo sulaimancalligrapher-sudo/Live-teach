@@ -580,10 +580,10 @@ export default function LiveExerciseManagerPanel({
   const activeEx = config.activeExercise;
   const isRoundActive = activeEx?.status === 'active';
   const selectedModeVisibility: ExerciseResultVisibilityMode =
-    config.visibilityModeByType?.[exerciseMode] || 'immediate';
+    config.visibilityModeByType?.[exerciseMode] || 'score_only_until_reveal';
   const activeRoundVisMode: ExerciseResultVisibilityMode =
     activeEx?.resultVisibilityMode ||
-    (activeEx?.showResultsToStudents === false ? 'always_hidden' : 'immediate');
+    (activeEx?.showResultsToStudents === false ? 'always_hidden' : 'score_only_until_reveal');
   const canRevealActiveRound =
     (activeEx?.status === 'active' || activeEx?.status === 'closed') &&
     (activeRoundVisMode === 'hidden_until_reveal' ||

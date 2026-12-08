@@ -402,6 +402,8 @@ export const defaultLiveSessionState: LiveSessionState = {
   allSessionAnswers: {},
   videoAnswers: {},
   directAnswers: {},
+  launchedDirectQuestions: {},
+  videoActivatedLessons: [],
   quizState: null,
 };
 
@@ -533,6 +535,8 @@ function mapFirestoreDocToLiveState(
     allSessionAnswers: data.allSessionAnswers || {},
     videoAnswers: data.videoAnswers || {},
     directAnswers: data.directAnswers || {},
+    launchedDirectQuestions: data.launchedDirectQuestions || {},
+    videoActivatedLessons: Array.isArray(data.videoActivatedLessons) ? data.videoActivatedLessons : [],
     quizState: data.quizState || null,
     streamState: data.streamState ? {
       isActive: Boolean(data.streamState.isActive),
@@ -680,6 +684,8 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
       connectedStudents: [],
       answersForCurrentQuestion: {},
       allSessionAnswers: {},
+      launchedDirectQuestions: {},
+      videoActivatedLessons: [],
       currentQuestion: null,
       currentQuestionIndex: null,
       questionTriggeredAt: null,
@@ -1099,6 +1105,34 @@ export async function triggerLiveQuestion(payload: {
 }): Promise<{ success: boolean; state?: LiveSessionState }> {
   try {
     const targetChannel = payload.channel || (cachedState.mode === 'direct' ? 'direct' : 'video');
+    const nextLaunchedDirect: Record<string, number[]> = {
+      ...(cachedState.launchedDirectQuestions || {}),
+    };
+    const nextVideoActivated: string[] = Array.isArray(cachedState.videoActivatedLessons)
+      ? [...cachedState.videoActivatedLessons]
+      : [];
+
+    if (targetChannel === 'direct') {
+      const dTitle = String(
+        cachedState.directLessonTitle || cachedState.lessonTitle || 'default'
+      ).trim();
+      if (dTitle) {
+        const existingArr = Array.isArray(nextLaunchedDirect[dTitle])
+          ? [...nextLaunchedDirect[dTitle]]
+          : [];
+        if (!existingArr.includes(payload.questionIndex)) {
+          existingArr.push(payload.questionIndex);
+        }
+        nextLaunchedDirect[dTitle] = existingArr;
+      }
+    } else {
+      const vTitle = String(
+        cachedState.videoLessonTitle || cachedState.lessonTitle || ''
+      ).trim();
+      if (vTitle && !nextVideoActivated.includes(vTitle)) {
+        nextVideoActivated.push(vTitle);
+      }
+    }
 
     const update: Partial<LiveSessionState> & { channel?: 'video' | 'direct' } = {
       status: 'question_active',
@@ -1112,6 +1146,8 @@ export async function triggerLiveQuestion(payload: {
       timeLimit: payload.timeLimit ?? cachedState.timeLimit ?? 30,
       showResult: payload.showResult ?? cachedState.showResult ?? 'نعم',
       answersForCurrentQuestion: {}, // Clean slate for new question!
+      launchedDirectQuestions: nextLaunchedDirect,
+      videoActivatedLessons: nextVideoActivated,
     };
 
     await updateDoc(LIVE_DOC_REF, {
@@ -1328,8 +1364,16 @@ export async function clearLiveDirectLessonAnswers(lessonTitle?: string): Promis
       });
     }
 
+    const launchedDirectQuestions = { ...(state.launchedDirectQuestions || {}) };
+    if (targetTitle && launchedDirectQuestions[targetTitle]) {
+      delete launchedDirectQuestions[targetTitle];
+    } else if (!lessonTitle) {
+      Object.keys(launchedDirectQuestions).forEach(k => delete launchedDirectQuestions[k]);
+    }
+
     const update: Partial<LiveSessionState> = {
       directAnswers,
+      launchedDirectQuestions,
       allSessionAnswers,
       answersForCurrentQuestion,
       currentQuestion: null,
@@ -1385,8 +1429,14 @@ export async function clearLiveVideoLessonAnswers(lessonTitle?: string): Promise
       delete allSessionAnswers[studentKey];
     });
 
+    const existingActivated = Array.isArray(state.videoActivatedLessons) ? state.videoActivatedLessons : [];
+    const videoActivatedLessons = !lessonTitle && !targetTitle
+      ? []
+      : existingActivated.filter(t => t !== targetTitle && t !== lessonTitle);
+
     const update: Partial<LiveSessionState> = {
       videoAnswers,
+      videoActivatedLessons,
       allSessionAnswers,
       answersForCurrentQuestion,
       currentQuestion: null,
@@ -1968,6 +2018,18 @@ export async function toggleLiveVideoPlay(playing: boolean): Promise<{ success: 
     };
     if (playing) {
       update.status = 'playing';
+      const activeVideoTitle = String(
+        cachedState.videoLessonTitle ||
+        (cachedState.mode === 'video' ? cachedState.lessonTitle : '') ||
+        ''
+      ).trim();
+      const prevActivated = Array.isArray(cachedState.videoActivatedLessons)
+        ? [...cachedState.videoActivatedLessons]
+        : [];
+      if (activeVideoTitle && !prevActivated.includes(activeVideoTitle)) {
+        prevActivated.push(activeVideoTitle);
+      }
+      update.videoActivatedLessons = prevActivated;
     } else if (cachedState.status === 'playing') {
       update.status = 'waiting';
     }
@@ -3793,17 +3855,17 @@ const sanitizeVisibilityMode = (
   ) {
     return raw;
   }
-  return fallbackShow === false ? 'always_hidden' : 'immediate';
+  return fallbackShow === false ? 'always_hidden' : 'score_only_until_reveal';
 };
 
 export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
   spokeWebhookUrl: SPOKE2_DEFAULT_FIREBASE_WEBHOOK,
   rosterSource: 'spoke_registrants',
   visibilityModeByType: {
-    matching: 'immediate',
-    pronunciation: 'immediate',
-    writing: 'immediate',
-    dictation: 'immediate',
+    matching: 'score_only_until_reveal',
+    pronunciation: 'score_only_until_reveal',
+    writing: 'score_only_until_reveal',
+    dictation: 'score_only_until_reveal',
   },
   activeExercise: {
     roundId: 'ex_initial',
@@ -3824,9 +3886,9 @@ export const defaultLiveExerciseConfigState: LiveExerciseConfigState = {
     lockOnMistake: false,
     showMistakeFeedback: true,
     allowSmartReassign: true,
-    showResultsToStudents: true,
-    resultVisibilityMode: 'immediate',
-    resultsRevealed: true,
+    showResultsToStudents: false,
+    resultVisibilityMode: 'score_only_until_reveal',
+    resultsRevealed: false,
     resultsRevealedAt: null,
     captureSnapshot: true,
     syncToSpoke2: false,
@@ -4814,6 +4876,10 @@ export async function syncSessionAttendanceRosterFirestore(params: {
       finalEvaluation: prev?.finalEvaluation || '',
       answersDetails: prev?.answersDetails || '',
       telegramStatus: prev?.telegramStatus || '',
+      directQuestionsSummary: prev?.directQuestionsSummary || '',
+      videoQuestionsSummary: prev?.videoQuestionsSummary || '',
+      quizSummary: prev?.quizSummary || '',
+      finalResultSummary: prev?.finalResultSummary || '',
       updatedAt: now,
     });
   }
@@ -4909,6 +4975,10 @@ export async function markStudentAttendancePresentFirestore(params: {
       averageScore: prev?.averageScore ?? null,
       finalEvaluation: prev?.finalEvaluation || '',
       answersDetails: prev?.answersDetails || '',
+      directQuestionsSummary: prev?.directQuestionsSummary || '',
+      videoQuestionsSummary: prev?.videoQuestionsSummary || '',
+      quizSummary: prev?.quizSummary || '',
+      finalResultSummary: prev?.finalResultSummary || '',
       updatedAt: Date.now(),
     },
     { merge: true }

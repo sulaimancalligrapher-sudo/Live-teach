@@ -1355,10 +1355,32 @@ export default function LiveAttendanceTelegramPanel({
                         تمارين: {rec.exercisesSolvedCount}
                       </span>
                     )}
-                    {rec.averageScore !== null && rec.averageScore !== undefined && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-black">
-                        {rec.averageScore}% ({rec.finalEvaluation})
+                    {rec.directQuestionsSummary && (
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 font-bold">
+                        مباشرة: {rec.directQuestionsSummary}
                       </span>
+                    )}
+                    {rec.videoQuestionsSummary && (
+                      <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-700 dark:text-violet-300 font-bold">
+                        فيديو: {rec.videoQuestionsSummary}
+                      </span>
+                    )}
+                    {rec.quizSummary && (
+                      <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300 font-bold">
+                        كويز: {rec.quizSummary}
+                      </span>
+                    )}
+                    {rec.finalResultSummary ? (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-black">
+                        {rec.finalResultSummary}
+                      </span>
+                    ) : (
+                      rec.averageScore !== null &&
+                      rec.averageScore !== undefined && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-black">
+                          {rec.averageScore}% ({rec.finalEvaluation})
+                        </span>
+                      )
                     )}
                     {rec.telegramStatus && (
                       <span className="text-sky-600 dark:text-sky-400 font-bold">

@@ -944,10 +944,11 @@ export default function LivePronunciationStudentCard({
                 localStorage.setItem('livePronunciationDismissedClosedRoundId', activeExercise.roundId);
               } catch {}
             }}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+            title={t('ex_close_window_btn', 'إغلاق النافذة')}
+            aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+            className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
           >
-            <X className="w-4 h-4" />
-            <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+            <X className="w-4 h-4 stroke-[2.75]" />
           </button>
         ) : (
           <button
@@ -1257,7 +1258,7 @@ export default function LivePronunciationStudentCard({
                 <div className="flex items-center gap-2 text-emerald-300 text-xs font-black">
                   <CheckCircle2 className="w-5 h-5 shrink-0" />
                   <span>
-                    {t('matching_submitted_hidden', 'تم تسجيل نطقك وإرساله للمعلم بنجاح ✅')}
+                    {t('pron_submitted_hidden', 'تم تسجيل نطقك وإرساله للمعلم بنجاح ✅')}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-400 font-bold">
@@ -1291,7 +1292,7 @@ export default function LivePronunciationStudentCard({
                 </span>
               )}
 
-              <div className="mr-auto flex flex-wrap items-center gap-2">
+              <div className="ms-auto flex flex-wrap items-center gap-2">
                 {canRetry && (
                   <button
                     type="button"
@@ -1314,10 +1315,11 @@ export default function LivePronunciationStudentCard({
                         localStorage.setItem('livePronunciationDismissedClosedRoundId', activeExercise.roundId);
                       } catch {}
                     }}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    title={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                    <X className="w-4 h-4 stroke-[2.75]" />
                   </button>
                 )}
               </div>

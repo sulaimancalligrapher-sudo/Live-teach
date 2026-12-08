@@ -762,10 +762,11 @@ export default function LiveDictationStudentCard({
                   localStorage.setItem('liveDictationDismissedClosedRoundId', activeExercise.roundId);
                 } catch {}
               }}
-              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+              title={t('ex_close_window_btn', 'إغلاق النافذة')}
+              aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+              className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
             >
-              <X className="w-4 h-4" />
-              <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+              <X className="w-4 h-4 stroke-[2.75]" />
             </button>
           ) : (
             <button
@@ -1293,7 +1294,7 @@ export default function LiveDictationStudentCard({
                                 <span
                                   key={idx}
                                   className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/45 text-rose-300"
-                                  title={`المكتوب: ${tok.actualChar} | الصحيح: ${tok.expectedChar}`}
+                                  title={`${t('dict_typed_char_prefix', 'المكتوب:')} ${tok.actualChar} | ${t('dict_expected_char_prefix', 'الصحيح:')} ${tok.expectedChar}`}
                                 >
                                   <span className="text-base sm:text-lg font-black leading-none line-through">
                                     {tok.actualChar === ' ' ? '␣' : tok.actualChar}
@@ -1309,7 +1310,7 @@ export default function LiveDictationStudentCard({
                                 <span
                                   key={idx}
                                   className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-amber-500/15 border border-dashed border-amber-400/60 text-amber-300"
-                                  title={`حرف ناقص: ${tok.expectedChar}`}
+                                  title={`${t('dict_missing_char_prefix', 'حرف ناقص:')} ${tok.expectedChar}`}
                                 >
                                   <span className="text-base sm:text-lg font-black leading-none">
                                     {tok.expectedChar === ' ' ? '␣' : tok.expectedChar}
@@ -1324,7 +1325,7 @@ export default function LiveDictationStudentCard({
                               <span
                                 key={idx}
                                 className="inline-flex flex-col items-center justify-center min-w-[2.1rem] px-1.5 py-1 rounded-lg bg-rose-500/15 border border-rose-500/45 text-rose-300"
-                                title={`حرف زائد: ${tok.actualChar}`}
+                                title={`${t('dict_extra_char_prefix', 'حرف زائد:')} ${tok.actualChar}`}
                               >
                                 <span className="text-base sm:text-lg font-black leading-none line-through">
                                   {tok.actualChar === ' ' ? '␣' : tok.actualChar}
@@ -1413,10 +1414,11 @@ export default function LiveDictationStudentCard({
                         localStorage.setItem('liveDictationDismissedClosedRoundId', activeExercise.roundId);
                       } catch {}
                     }}
-                    className="mr-auto py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    title={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    className="ms-auto p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                    <X className="w-4 h-4 stroke-[2.75]" />
                   </button>
                 )}
               </div>

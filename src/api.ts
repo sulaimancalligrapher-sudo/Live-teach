@@ -15,7 +15,7 @@ import {
 
 // الرابط الافتراضي المعتمد حالياً — عند استخراج رابط جديد، غيّر هذا السطر فقط
 export const DEFAULT_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbz0r_4Ksxh8TQyUMkhlfoO9BjZz8qJxjt6BKdfsvZv6cbUaLytDPPvNq8XFCqeezFU-Lg/exec';
+  'https://script.google.com/macros/s/AKfycbwf4zxiCY0-a0Q4H7rncWS0gsdvwwKLmiQKP62bmTW8dpZVxLXqPw1-9A2yLcr5DULJpA/exec';
 
 // قائمة الروابط القديمة لاستبدالها تلقائياً إذا كانت مخزنة مسبقاً في ذاكرة متصفح المستخدم
 const LEGACY_WEB_APP_URL_IDS = [
@@ -4646,6 +4646,10 @@ export async function initSessionAttendanceSheetApi(payload: {
     finalEvaluation?: string;
     answersDetails?: string;
     telegramStatus?: string;
+    directQuestionsSummary?: string;
+    videoQuestionsSummary?: string;
+    quizSummary?: string;
+    finalResultSummary?: string;
   }>;
 }): Promise<{ success: boolean; count?: number; message?: string }> {
   if (!isApiConfigured()) {
@@ -4709,6 +4713,10 @@ export async function finalizeSessionAttendanceSheetApi(payload: {
     finalEvaluation: string;
     answersDetails: string;
     telegramStatus?: string;
+    directQuestionsSummary?: string;
+    videoQuestionsSummary?: string;
+    quizSummary?: string;
+    finalResultSummary?: string;
   }>;
 }): Promise<{ success: boolean; updated?: number; message?: string }> {
   if (!isApiConfigured()) {

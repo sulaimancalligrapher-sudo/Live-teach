@@ -466,6 +466,8 @@ export interface LiveSessionState {
   allSessionAnswers: Record<string, Record<number, string>>;
   videoAnswers?: Record<string, Record<string, Record<number, string>>>; // [lessonTitle][studentKey][qIdx]
   directAnswers?: Record<string, Record<string, Record<number, string>>>; // [lessonTitle][studentKey][qIdx]
+  launchedDirectQuestions?: Record<string, number[]>; // [directLessonTitle] -> array of question indices actually triggered for students
+  videoActivatedLessons?: string[]; // Interactive video lesson titles actually played or triggered during the session
   videoChannel?: LiveSessionChannelState; // Dedicated isolated room channel for Interactive Video
   directChannel?: LiveSessionChannelState; // Dedicated isolated room channel for Live Direct Lesson
   roomPin?: string; // Room security entry PIN for live direct classroom
@@ -757,6 +759,13 @@ export function evaluateLiveAnswer(
       return { isCorrect: null };
     }
   }
+}
+
+export function isLiveQuestionGraded(
+  question: LiveQuestionItem | LiveDirectQuestionItem | null | undefined
+): boolean {
+  if (!question) return false;
+  return String(question.correctAnswer || '').trim() !== '';
 }
 
 export function formatSecondsToTime(sec: number): string {
@@ -1134,7 +1143,7 @@ export function resolveExerciseStudentVisibility(ex?: LiveExerciseActiveState | 
       ? rawMode
       : ex?.showResultsToStudents === false
       ? 'always_hidden'
-      : 'immediate';
+      : 'score_only_until_reveal';
 
   const isClosed = ex?.status === 'closed';
   const isRevealed =
@@ -1247,6 +1256,18 @@ export interface LiveExerciseSheetRecord {
   dailyScoresJson?: string;
 }
 
+export interface LiveAttendanceActivityLine {
+  kind: 'exercise' | 'direct' | 'video' | 'quiz';
+  exerciseType?: LiveExerciseType | string;
+  title: string;
+  scorePercent?: number | null;
+  grade?: string;
+  correctCount?: number;
+  totalCount?: number;
+  wrongCount?: number;
+  answeredCount?: number;
+}
+
 export interface LiveAttendanceRecord {
   id: string;
   sessionId: string;
@@ -1268,6 +1289,11 @@ export interface LiveAttendanceRecord {
   finalEvaluation: string;
   answersDetails: string;
   telegramStatus?: string;
+  directQuestionsSummary?: string; // Column 15: الأسئلة المباشرة
+  videoQuestionsSummary?: string;  // Column 16: أسئلة الفيديو
+  quizSummary?: string;            // Column 17: تحدي الكويز
+  finalResultSummary?: string;     // Column 18: الناتج النهائي
+  activityLines?: LiveAttendanceActivityLine[];
   updatedAt: number;
 }
 

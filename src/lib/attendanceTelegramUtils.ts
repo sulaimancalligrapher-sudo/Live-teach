@@ -1,9 +1,12 @@
 import {
+  LiveAttendanceActivityLine,
   LiveAttendanceConfig,
   LiveAttendanceRecord,
   LiveAttendanceTelegramSettings,
   LiveConnectedStudent,
   LiveDailyStudentScoreRecord,
+  LiveDirectLessonRow,
+  LiveLessonRow,
   LiveSessionState,
   SpokeRegistrant,
   SpokeScheduleData,
@@ -11,10 +14,13 @@ import {
   TelegramLocalizedText,
   TelegramMessageLang,
   TelegramSendLanguageMode,
+  isLiveQuestionGraded,
   normalizeArabicText,
 } from '../types';
 import {
   SPOKE2_DEFAULT_WEBHOOK_URL,
+  fetchLiveQuestionsDirect,
+  fetchLiveQuestionsT,
   fetchSettingsStudentsFromSheet,
   fetchSpokeRegistrantsApi,
   fetchSpokeScheduleApi,
@@ -1088,6 +1094,72 @@ export async function recordStudentAttendanceOnJoin(params: {
   ]);
 }
 
+function getLocalizedActivityTypeLabel(
+  kind: LiveAttendanceActivityLine['kind'],
+  exerciseType: string | undefined,
+  lang: TelegramMessageLang
+): string {
+  if (kind === 'direct') {
+    return lang === 'th' ? 'คำถามสด' : lang === 'en' ? 'Live Questions' : 'الأسئلة المباشرة';
+  }
+  if (kind === 'video') {
+    return lang === 'th' ? 'คำถามวิดีโอ' : lang === 'en' ? 'Video Questions' : 'أسئلة الفيديو';
+  }
+  if (kind === 'quiz') {
+    return lang === 'th' ? 'ควิซแข่งขัน' : lang === 'en' ? 'Quiz Challenge' : 'تحدي الكويز';
+  }
+  switch (exerciseType) {
+    case 'matching':
+      return lang === 'th' ? 'จับคู่คำ' : lang === 'en' ? 'Matching' : 'الوصل';
+    case 'pronunciation':
+      return lang === 'th' ? 'ฝึกออกเสียง' : lang === 'en' ? 'Pronunciation' : 'النطق';
+    case 'writing':
+      return lang === 'th' ? 'วาดตามลำดับ' : lang === 'en' ? 'Step Drawing' : 'الرسم بالخطوات';
+    case 'dictation':
+      return lang === 'th' ? 'เขียนตามคำบอก' : lang === 'en' ? 'Dictation' : 'الإملاء';
+    default:
+      return lang === 'th' ? 'แบบฝึกหัด' : lang === 'en' ? 'Exercise' : 'تمرين';
+  }
+}
+
+function cleanExerciseLineTitle(rawTitle: string): string {
+  return String(rawTitle || '')
+    .replace(/^(نطق|كتابة|إملاء|وصل)\s*:\s*/i, '')
+    .trim();
+}
+
+function formatLocalizedActivityLine(
+  line: LiveAttendanceActivityLine,
+  lang: TelegramMessageLang
+): string {
+  const typeLabel = getLocalizedActivityTypeLabel(line.kind, line.exerciseType, lang);
+  const cleanTitle = cleanExerciseLineTitle(line.title);
+  const header = cleanTitle ? `${typeLabel} (${cleanTitle})` : typeLabel;
+
+  if (line.kind === 'exercise') {
+    const pctText =
+      typeof line.scorePercent === 'number' && Number.isFinite(line.scorePercent)
+        ? `${line.scorePercent}%`
+        : '---';
+    const gradeLoc = line.grade ? getLocalizedEvaluationGrade(line.grade, lang) : '';
+    return gradeLoc ? `${header}: ${pctText} — ${gradeLoc}` : `${header}: ${pctText}`;
+  }
+
+  if (
+    typeof line.totalCount === 'number' &&
+    line.totalCount > 0 &&
+    typeof line.scorePercent === 'number' &&
+    Number.isFinite(line.scorePercent)
+  ) {
+    return `${header}: ${line.correctCount ?? 0}/${line.totalCount} (${line.scorePercent}%)`;
+  }
+
+  const ansCount = Number(line.answeredCount || 0);
+  if (lang === 'th') return `${header}: ตอบแล้ว ${ansCount} ข้อ`;
+  if (lang === 'en') return `${header}: ${ansCount} response(s)`;
+  return `${header}: ${ansCount} إجابة`;
+}
+
 function buildLocalizedStudentEndResultsBlock(
   rec: LiveAttendanceRecord,
   lang: TelegramMessageLang
@@ -1102,21 +1174,31 @@ function buildLocalizedStudentEndResultsBlock(
     ? 'Attended'
     : 'مشارك';
 
+  const detailLines: string[] =
+    Array.isArray(rec.activityLines) && rec.activityLines.length > 0
+      ? rec.activityLines.map((ln) => formatLocalizedActivityLine(ln, lang))
+      : rec.answersDetails
+      ? rec.answersDetails
+          .split(' | ')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
   if (lang === 'th') {
     const lines = [
       '📊 สรุปการเข้าเรียนและผลการเรียนวันนี้:',
       `• สถานะ: ${isPresent ? 'เข้าเรียน' : 'ขาดเรียน'}${rec.joinedTimeStr ? ` (เวลา ${rec.joinedTimeStr})` : ''}`,
     ];
-    if (rec.exercisesSolvedCount > 0 || hasScore) {
-      lines.push(`• จำนวนแบบฝึกหัด/คำถามที่ทำ: ${rec.exercisesSolvedCount}`);
-      if (hasScore) {
-        lines.push(`• คะแนนเฉลี่ย: ${rec.averageScore}% — ระดับ: ${evalLocalized}`);
-      }
-      if (rec.answersDetails) {
-        lines.push(`• รายละเอียด: ${rec.answersDetails}`);
-      }
+    if (detailLines.length > 0) {
+      lines.push('');
+      lines.push('📝 รายละเอียดแบบฝึกหัดและกิจกรรม:');
+      lines.push(...detailLines);
     } else {
-      lines.push('• แบบฝึกหัดในคาบ: ไม่มีการบันทึกแบบฝึกหัดเพิ่มเติม');
+      lines.push('• กิจกรรมในคาบ: ไม่มีการบันทึกแบบฝึกหัดเพิ่มเติม');
+    }
+    if (hasScore) {
+      lines.push('');
+      lines.push(`⭐ คะแนนเฉลี่ยรวม: ${rec.averageScore}% — ระดับ: ${evalLocalized}`);
     }
     return lines.join('\n');
   }
@@ -1126,16 +1208,16 @@ function buildLocalizedStudentEndResultsBlock(
       '📊 Attendance & Session Results Summary:',
       `• Status: ${isPresent ? 'Present' : 'Absent'}${rec.joinedTimeStr ? ` (at ${rec.joinedTimeStr})` : ''}`,
     ];
-    if (rec.exercisesSolvedCount > 0 || hasScore) {
-      lines.push(`• Solved Exercises/Questions: ${rec.exercisesSolvedCount}`);
-      if (hasScore) {
-        lines.push(`• Average Score: ${rec.averageScore}% — Grade: ${evalLocalized}`);
-      }
-      if (rec.answersDetails) {
-        lines.push(`• Details: ${rec.answersDetails}`);
-      }
+    if (detailLines.length > 0) {
+      lines.push('');
+      lines.push('📝 Exercises & Activities Breakdown:');
+      lines.push(...detailLines);
     } else {
-      lines.push('• Exercises: No graded exercises recorded');
+      lines.push('• Exercises: No additional graded exercises recorded');
+    }
+    if (hasScore) {
+      lines.push('');
+      lines.push(`⭐ Overall Average: ${rec.averageScore}% — Final Grade: ${evalLocalized}`);
     }
     return lines.join('\n');
   }
@@ -1144,16 +1226,16 @@ function buildLocalizedStudentEndResultsBlock(
     '📊 ملخص الحضور والنتائج النهائية:',
     `• حالة الحضور: ${rec.status}${rec.joinedTimeStr ? ` (الساعة ${rec.joinedTimeStr})` : ''}`,
   ];
-  if (rec.exercisesSolvedCount > 0 || hasScore) {
-    lines.push(`• عدد التمارين/الأسئلة المحلولة: ${rec.exercisesSolvedCount}`);
-    if (hasScore) {
-      lines.push(`• المتوسط العام: ${rec.averageScore}% — التقييم النهائي: ${evalLocalized}`);
-    }
-    if (rec.answersDetails) {
-      lines.push(`• التفاصيل: ${rec.answersDetails}`);
-    }
+  if (detailLines.length > 0) {
+    lines.push('');
+    lines.push('📝 تفاصيل التمارين والأنشطة:');
+    lines.push(...detailLines);
   } else {
     lines.push('• التمارين: لم تُسجل تمارين إضافية في هذه الحصة');
+  }
+  if (hasScore) {
+    lines.push('');
+    lines.push(`⭐ المتوسط العام: ${rec.averageScore}% — التقييم النهائي: ${evalLocalized}`);
   }
   return lines.join('\n');
 }
@@ -1191,7 +1273,7 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
   const dateStr = getTodayDateStr();
   const activeConnected = connectedStudentsSnapshot || stateSnapshot.connectedStudents || [];
 
-  const [schedRes, regRes, tgRes, setRes, dailyScores, existingAttendanceDocs] = await Promise.all([
+  const [schedRes, regRes, tgRes, setRes, dailyScores, existingAttendanceDocs, directLessons, videoLessons] = await Promise.all([
     fetchSpokeScheduleApi(webhook).catch(() => ({ success: false, schedule: null as SpokeScheduleData | null })),
     effectiveSource === 'spoke_registrants'
       ? fetchSpokeRegistrantsApi(webhook).catch(() => ({ success: false, registrants: [] as SpokeRegistrant[] }))
@@ -1202,6 +1284,8 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
       : Promise.resolve({ success: true, students: [] as Array<{ name: string; sheet: string }> }),
     getSessionDailyScoresOnce(sessionId),
     getSessionAttendanceRecordsOnce(sessionId),
+    fetchLiveQuestionsDirect().catch(() => [] as LiveDirectLessonRow[]),
+    fetchLiveQuestionsT().catch(() => [] as LiveLessonRow[]),
   ]);
 
   const { programLabel, classroomLabel } = getProgramAndClassroomLabels(attCfg, schedRes.schedule);
@@ -1219,96 +1303,7 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
         })
       : [];
 
-  // Aggregate per-student score items from all sources in this session
-  interface StudentScoreBucket {
-    items: Array<{ label: string; scorePercent: number | null; detailText: string }>;
-  }
-  const scoreBuckets = new Map<string, StudentScoreBucket>();
-
-  const findOrCreateBucket = (sid?: string, sname?: string): StudentScoreBucket => {
-    const cleanId = String(sid || '').trim();
-    const normName = normalizeArabicText(String(sname || ''));
-    for (const [bKey, bucket] of scoreBuckets.entries()) {
-      const [bId, bName] = bKey.split('||');
-      if (cleanId && bId && cleanId === bId) return bucket;
-      if (normName && bName && normName === bName) return bucket;
-    }
-    const newKey = `${cleanId}||${normName}`;
-    const bucket: StudentScoreBucket = { items: [] };
-    scoreBuckets.set(newKey, bucket);
-    return bucket;
-  };
-
-  // 1) Interactive live exercises (matching, pronunciation, writing)
-  for (const ds of dailyScores) {
-    const bucket = findOrCreateBucket(ds.studentId, ds.studentName);
-    const label = ds.exerciseTitle || ds.subjectName || ds.exerciseType;
-    bucket.items.push({
-      label,
-      scorePercent: Number.isFinite(Number(ds.percentage)) ? Number(ds.percentage) : null,
-      detailText: `${label}: ${Number(ds.percentage || 0)}%${ds.grade ? ` (${ds.grade})` : ''}`,
-    });
-  }
-
-  // 2) Live direct questions
-  if (stateSnapshot.directAnswers) {
-    Object.entries(stateSnapshot.directAnswers).forEach(([lessonTitle, studentsMap]) => {
-      if (!studentsMap || typeof studentsMap !== 'object') return;
-      Object.entries(studentsMap).forEach(([rawKey, qMap]) => {
-        const { name, sheetId } = parseSessionIdentityFromKey(rawKey);
-        const answeredCount = qMap
-          ? Object.values(qMap).filter((v) => String(v || '').trim() !== '').length
-          : 0;
-        if (answeredCount <= 0) return;
-        const bucket = findOrCreateBucket(sheetId, name);
-        bucket.items.push({
-          label: `أسئلة مباشرة (${lessonTitle})`,
-          scorePercent: null,
-          detailText: `مباشر «${lessonTitle}»: ${answeredCount} إجابة`,
-        });
-      });
-    });
-  }
-
-  // 3) Interactive video questions
-  if (stateSnapshot.videoAnswers) {
-    Object.entries(stateSnapshot.videoAnswers).forEach(([lessonTitle, studentsMap]) => {
-      if (!studentsMap || typeof studentsMap !== 'object') return;
-      Object.entries(studentsMap).forEach(([rawKey, qMap]) => {
-        const { name, sheetId } = parseSessionIdentityFromKey(rawKey);
-        const answeredCount = qMap
-          ? Object.values(qMap).filter((v) => String(v || '').trim() !== '').length
-          : 0;
-        if (answeredCount <= 0) return;
-        const bucket = findOrCreateBucket(sheetId, name);
-        bucket.items.push({
-          label: `أسئلة الفيديو (${lessonTitle})`,
-          scorePercent: null,
-          detailText: `فيديو «${lessonTitle}»: ${answeredCount} إجابة`,
-        });
-      });
-    });
-  }
-
-  // 4) Quiz challenge participants
-  const quizParticipants = stateSnapshot.quizState?.participants;
-  if (quizParticipants && typeof quizParticipants === 'object') {
-    Object.values(quizParticipants).forEach((p: any) => {
-      if (!p) return;
-      const totalQ = Number(p.totalQuestions || stateSnapshot.quizState?.questions?.length || 0);
-      const correctQ = Number(p.correctCount || 0);
-      if (totalQ <= 0 && !p.finishedAt) return;
-      const pct = totalQ > 0 ? Math.round((correctQ / totalQ) * 100) : 0;
-      const bucket = findOrCreateBucket(p.sheetNumber, p.username);
-      bucket.items.push({
-        label: stateSnapshot.quizState?.quizTitle || 'تحدي الكويز',
-        scorePercent: pct,
-        detailText: `كويز (${correctQ}/${totalQ} = ${pct}%)`,
-      });
-    });
-  }
-
-  // Merge all known identities into unified LiveAttendanceRecord[]
+  // Merge all known identities into unified LiveAttendanceRecord[] first so we know exact present vs absent status
   const recordByIdentity = new Map<string, LiveAttendanceRecord>();
 
   const findExistingRecordKey = (sid?: string, sname?: string): string | undefined => {
@@ -1364,6 +1359,10 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
       finalEvaluation: prev?.finalEvaluation || '',
       answersDetails: prev?.answersDetails || '',
       telegramStatus: prev?.telegramStatus || '',
+      directQuestionsSummary: prev?.directQuestionsSummary || '',
+      videoQuestionsSummary: prev?.videoQuestionsSummary || '',
+      quizSummary: prev?.quizSummary || '',
+      finalResultSummary: prev?.finalResultSummary || '',
       updatedAt: Date.now(),
     });
   };
@@ -1402,22 +1401,347 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
     });
   }
 
-  // Attach aggregated exercise/question scores to each attendance record
+  // Ensure any student who submitted answers during this session is also registered as present
+  for (const ds of dailyScores) {
+    if (!findExistingRecordKey(ds.studentId, ds.studentName)) {
+      upsertIdentity({ studentId: ds.studentId, studentName: ds.studentName, status: 'حاضر' });
+    }
+  }
+  Object.values(stateSnapshot.directAnswers || {}).forEach((studentsMap) => {
+    if (!studentsMap || typeof studentsMap !== 'object') return;
+    Object.keys(studentsMap).forEach((rawKey) => {
+      const { name, sheetId } = parseSessionIdentityFromKey(rawKey);
+      if (!findExistingRecordKey(sheetId, name)) {
+        upsertIdentity({ studentId: sheetId, studentName: name, status: 'حاضر' });
+      }
+    });
+  });
+  Object.values(stateSnapshot.videoAnswers || {}).forEach((studentsMap) => {
+    if (!studentsMap || typeof studentsMap !== 'object') return;
+    Object.keys(studentsMap).forEach((rawKey) => {
+      const { name, sheetId } = parseSessionIdentityFromKey(rawKey);
+      if (!findExistingRecordKey(sheetId, name)) {
+        upsertIdentity({ studentId: sheetId, studentName: name, status: 'حاضر' });
+      }
+    });
+  });
+  Object.values(stateSnapshot.quizState?.participants || {}).forEach((p: any) => {
+    if (!p) return;
+    if (!findExistingRecordKey(p.sheetNumber, p.username || p.studentName)) {
+      upsertIdentity({
+        studentId: p.sheetNumber,
+        studentName: p.username || p.studentName || '',
+        status: 'حاضر',
+      });
+    }
+  });
+
+  // Helper to match a student record against keyed answer maps ([rawKey] => qMap)
+  const findStudentAnswersMap = (
+    studentsMap: Record<string, Record<number, string>> | undefined,
+    rec: LiveAttendanceRecord
+  ): Record<number, string> | undefined => {
+    if (!studentsMap || typeof studentsMap !== 'object') return undefined;
+    const cleanId = String(rec.studentId || '').trim();
+    const normRecName = normalizeArabicText(rec.studentName || '');
+    const merged: Record<number, string> = {};
+    let matched = false;
+    Object.entries(studentsMap).forEach(([rawKey, qMap]) => {
+      if (!qMap || typeof qMap !== 'object') return;
+      const { name, sheetId } = parseSessionIdentityFromKey(rawKey);
+      const normKeyName = normalizeArabicText(name);
+      if (
+        (cleanId && sheetId && cleanId === sheetId) ||
+        (normRecName && normKeyName && normRecName === normKeyName)
+      ) {
+        matched = true;
+        Object.entries(qMap).forEach(([qIdxStr, val]) => {
+          const qIdx = Number(qIdxStr);
+          if (Number.isFinite(qIdx) && String(val || '').trim() !== '') {
+            merged[qIdx] = String(val).trim();
+          }
+        });
+      }
+    });
+    return matched ? merged : undefined;
+  };
+
+  // Precompute active Direct Lessons (Questions-Live) & launched indices
+  const directTitleSet = new Set<string>();
+  Object.entries(stateSnapshot.launchedDirectQuestions || {}).forEach(([t, arr]) => {
+    if (Array.isArray(arr) && arr.length > 0) directTitleSet.add(t);
+  });
+  Object.entries(stateSnapshot.directAnswers || {}).forEach(([t, sMap]) => {
+    if (
+      sMap &&
+      Object.values(sMap).some(
+        (qm) => qm && Object.values(qm).some((v) => String(v || '').trim() !== '')
+      )
+    ) {
+      directTitleSet.add(t);
+    }
+  });
+
+  const activeDirectConfigs = Array.from(directTitleSet).map((lessonTitle) => {
+    const normTitle = normalizeArabicText(lessonTitle);
+    const matchedLesson = directLessons.find((l) => normalizeArabicText(l.title) === normTitle);
+    const studentsMap = stateSnapshot.directAnswers?.[lessonTitle] || {};
+
+    const launchedSet = new Set<number>();
+    const trackedArr = stateSnapshot.launchedDirectQuestions?.[lessonTitle];
+    if (Array.isArray(trackedArr)) {
+      trackedArr.forEach((n) => {
+        if (Number.isFinite(Number(n))) launchedSet.add(Number(n));
+      });
+    }
+    const gradedAnswersSeen = new Set<number>();
+    Object.values(studentsMap).forEach((qMap) => {
+      if (!qMap) return;
+      Object.entries(qMap).forEach(([qStr, val]) => {
+        const qNum = Number(qStr);
+        if (!Number.isFinite(qNum)) return;
+        const cleanV = String(val || '').trim();
+        if (cleanV) {
+          launchedSet.add(qNum);
+          if (cleanV === 'صح' || cleanV === 'خطأ') {
+            gradedAnswersSeen.add(qNum);
+          }
+        }
+      });
+    });
+
+    const sortedLaunched = Array.from(launchedSet).sort((a, b) => a - b);
+    const gradedIndices = sortedLaunched.filter((qIdx) => {
+      if (matchedLesson) {
+        const qItem =
+          matchedLesson.questions.find((q, idx) => (q.index ?? idx) === qIdx) ||
+          matchedLesson.questions[qIdx];
+        if (qItem) return isLiveQuestionGraded(qItem) || gradedAnswersSeen.has(qIdx);
+      }
+      return gradedAnswersSeen.has(qIdx);
+    });
+    const openIndices = sortedLaunched.filter((qIdx) => !gradedIndices.includes(qIdx));
+
+    return { lessonTitle, studentsMap, gradedIndices, openIndices };
+  });
+
+  // Precompute active Video Lessons (Questions-T): all graded questions in lesson count when activated
+  const videoTitleSet = new Set<string>();
+  (stateSnapshot.videoActivatedLessons || []).forEach((t) => {
+    if (String(t || '').trim()) videoTitleSet.add(String(t).trim());
+  });
+  Object.entries(stateSnapshot.videoAnswers || {}).forEach(([t, sMap]) => {
+    if (
+      sMap &&
+      Object.values(sMap).some(
+        (qm) => qm && Object.values(qm).some((v) => String(v || '').trim() !== '')
+      )
+    ) {
+      videoTitleSet.add(t);
+    }
+  });
+
+  const activeVideoConfigs = Array.from(videoTitleSet)
+    .map((lessonTitle) => {
+      const normTitle = normalizeArabicText(lessonTitle);
+      const matchedLesson = videoLessons.find((l) => normalizeArabicText(l.title) === normTitle);
+      const studentsMap = stateSnapshot.videoAnswers?.[lessonTitle] || {};
+
+      const gradedAnswersSeen = new Set<number>();
+      const allAnswerIndicesSeen = new Set<number>();
+      Object.values(studentsMap).forEach((qMap) => {
+        if (!qMap) return;
+        Object.entries(qMap).forEach(([qStr, val]) => {
+          const qNum = Number(qStr);
+          if (!Number.isFinite(qNum)) return;
+          const cleanV = String(val || '').trim();
+          if (cleanV) {
+            allAnswerIndicesSeen.add(qNum);
+            if (cleanV === 'صح' || cleanV === 'خطأ') {
+              gradedAnswersSeen.add(qNum);
+            }
+          }
+        });
+      });
+
+      let gradedIndices: number[] = [];
+      let openIndices: number[] = [];
+      if (matchedLesson && Array.isArray(matchedLesson.questions) && matchedLesson.questions.length > 0) {
+        matchedLesson.questions.forEach((q, idx) => {
+          const qIdx = q.index ?? idx;
+          if (isLiveQuestionGraded(q) || gradedAnswersSeen.has(qIdx)) {
+            gradedIndices.push(qIdx);
+          } else {
+            openIndices.push(qIdx);
+          }
+        });
+      } else {
+        gradedIndices = Array.from(gradedAnswersSeen).sort((a, b) => a - b);
+        openIndices = Array.from(allAnswerIndicesSeen)
+          .filter((idx) => !gradedAnswersSeen.has(idx))
+          .sort((a, b) => a - b);
+      }
+
+      return { lessonTitle, studentsMap, gradedIndices, openIndices };
+    })
+    .filter((cfg) => cfg.gradedIndices.length > 0 || Object.keys(cfg.studentsMap).length > 0);
+
+  // Build final attendance + score summaries per student
+  const quizParticipantsList = Object.values(stateSnapshot.quizState?.participants || {}).filter(Boolean) as any[];
   const finalizedRecords: LiveAttendanceRecord[] = [];
+
   for (const rec of recordByIdentity.values()) {
     const cleanId = String(rec.studentId || '').trim();
-    const normName = normalizeArabicText(rec.studentName);
-    let bucket: StudentScoreBucket | undefined;
-    for (const [bKey, bVal] of scoreBuckets.entries()) {
-      const [bId, bName] = bKey.split('||');
-      if ((cleanId && bId && cleanId === bId) || (normName && bName && normName === bName)) {
-        bucket = bVal;
-        break;
+    const normRecName = normalizeArabicText(rec.studentName || '');
+    const isPresent = rec.status === 'حاضر';
+    const activityLines: LiveAttendanceActivityLine[] = [];
+    const detailItemsForSheet: string[] = [];
+
+    // 1) Interactive live exercises (matching, pronunciation, writing, dictation)
+    for (const ds of dailyScores) {
+      const dsId = String(ds.studentId || '').trim();
+      const dsName = normalizeArabicText(ds.studentName || '');
+      const matchesStudent =
+        (cleanId && dsId && cleanId === dsId) ||
+        (normRecName && dsName && normRecName === dsName);
+      if (!matchesStudent) continue;
+
+      const label = ds.exerciseTitle || ds.subjectName || ds.exerciseType;
+      const pct = Number.isFinite(Number(ds.percentage)) ? Number(ds.percentage) : null;
+      const line: LiveAttendanceActivityLine = {
+        kind: 'exercise',
+        exerciseType: ds.exerciseType,
+        title: label,
+        scorePercent: pct,
+        grade: ds.grade || '',
+      };
+      activityLines.push(line);
+      detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+    }
+
+    // 2) Live direct questions (Questions-Live): count launched graded questions; unanswered = wrong
+    const directColumnParts: string[] = [];
+    for (const dCfg of activeDirectConfigs) {
+      const ansMap = findStudentAnswersMap(dCfg.studentsMap, rec);
+      if (!isPresent && !ansMap) continue;
+
+      if (dCfg.gradedIndices.length > 0) {
+        let correct = 0;
+        for (const qIdx of dCfg.gradedIndices) {
+          if (ansMap?.[qIdx] === 'صح') correct++;
+        }
+        const total = dCfg.gradedIndices.length;
+        const wrong = total - correct;
+        const pct = Math.round((correct / total) * 100);
+        const line: LiveAttendanceActivityLine = {
+          kind: 'direct',
+          title: dCfg.lessonTitle,
+          scorePercent: pct,
+          correctCount: correct,
+          wrongCount: wrong,
+          totalCount: total,
+        };
+        activityLines.push(line);
+        detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+        directColumnParts.push(
+          activeDirectConfigs.length > 1
+            ? `${dCfg.lessonTitle}: ${correct}/${total} (${pct}%)`
+            : `${correct}/${total} (${pct}%)`
+        );
+      } else if (ansMap) {
+        const answeredOpen = dCfg.openIndices.filter((qIdx) => String(ansMap[qIdx] || '').trim() !== '').length;
+        if (answeredOpen > 0) {
+          const line: LiveAttendanceActivityLine = {
+            kind: 'direct',
+            title: dCfg.lessonTitle,
+            scorePercent: null,
+            answeredCount: answeredOpen,
+          };
+          activityLines.push(line);
+          detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+          directColumnParts.push(`${answeredOpen} إجابة`);
+        }
       }
     }
 
-    const items = bucket?.items || [];
-    const gradedPercents = items
+    // 3) Interactive video questions (Questions-T): all graded questions in activated lesson count; unanswered = wrong
+    const videoColumnParts: string[] = [];
+    for (const vCfg of activeVideoConfigs) {
+      const ansMap = findStudentAnswersMap(vCfg.studentsMap, rec);
+      if (!isPresent && !ansMap) continue;
+
+      if (vCfg.gradedIndices.length > 0) {
+        let correct = 0;
+        for (const qIdx of vCfg.gradedIndices) {
+          if (ansMap?.[qIdx] === 'صح') correct++;
+        }
+        const total = vCfg.gradedIndices.length;
+        const wrong = total - correct;
+        const pct = Math.round((correct / total) * 100);
+        const line: LiveAttendanceActivityLine = {
+          kind: 'video',
+          title: vCfg.lessonTitle,
+          scorePercent: pct,
+          correctCount: correct,
+          wrongCount: wrong,
+          totalCount: total,
+        };
+        activityLines.push(line);
+        detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+        videoColumnParts.push(
+          activeVideoConfigs.length > 1
+            ? `${vCfg.lessonTitle}: ${correct}/${total} (${pct}%)`
+            : `${correct}/${total} (${pct}%)`
+        );
+      } else if (ansMap) {
+        const answeredOpen = vCfg.openIndices.filter((qIdx) => String(ansMap[qIdx] || '').trim() !== '').length;
+        if (answeredOpen > 0) {
+          const line: LiveAttendanceActivityLine = {
+            kind: 'video',
+            title: vCfg.lessonTitle,
+            scorePercent: null,
+            answeredCount: answeredOpen,
+          };
+          activityLines.push(line);
+          detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+          videoColumnParts.push(`${answeredOpen} إجابة`);
+        }
+      }
+    }
+
+    // 4) Quiz challenge participants (Questions-Qui)
+    const quizColumnParts: string[] = [];
+    const matchedQuizParticipant = quizParticipantsList.find((p) => {
+      const pId = String(p.sheetNumber || '').trim();
+      const pName = normalizeArabicText(p.username || p.studentName || '');
+      return (
+        (cleanId && pId && cleanId === pId) ||
+        (normRecName && pName && normRecName === pName)
+      );
+    });
+    if (matchedQuizParticipant) {
+      const totalQ = Number(
+        matchedQuizParticipant.totalQuestions || stateSnapshot.quizState?.questions?.length || 0
+      );
+      const correctQ = Number(matchedQuizParticipant.correctCount || 0);
+      if (totalQ > 0 || matchedQuizParticipant.finishedAt || matchedQuizParticipant.isFinished) {
+        const pct = totalQ > 0 ? Math.round((correctQ / totalQ) * 100) : 0;
+        const quizTitle = stateSnapshot.quizState?.quizTitle || stateSnapshot.quizLessonTitle || 'تحدي الكويز';
+        const line: LiveAttendanceActivityLine = {
+          kind: 'quiz',
+          title: quizTitle,
+          scorePercent: pct,
+          correctCount: correctQ,
+          wrongCount: Math.max(0, totalQ - correctQ),
+          totalCount: totalQ,
+        };
+        activityLines.push(line);
+        detailItemsForSheet.push(formatLocalizedActivityLine(line, 'ar'));
+        quizColumnParts.push(totalQ > 0 ? `${correctQ}/${totalQ} (${pct}%)` : `${pct}%`);
+      }
+    }
+
+    const gradedPercents = activityLines
       .map((it) => it.scorePercent)
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
 
@@ -1426,21 +1750,32 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
         ? Math.round(gradedPercents.reduce((s, n) => s + n, 0) / gradedPercents.length)
         : null;
     const finalEval =
-      rec.status === 'غائب'
+      !isPresent
         ? 'غائب'
         : avgScore !== null
         ? getPronunciationGradeLabel(avgScore)
-        : items.length > 0
+        : activityLines.length > 0
         ? 'مشارك متفاعل'
         : 'حاضر';
-    const answersDetails = items.map((it) => it.detailText).join(' | ');
+    const finalResultSummary =
+      !isPresent
+        ? 'غائب'
+        : avgScore !== null
+        ? `${avgScore}% — ${finalEval}`
+        : finalEval;
+    const answersDetails = detailItemsForSheet.join(' | ');
 
     finalizedRecords.push({
       ...rec,
-      exercisesSolvedCount: items.length,
+      exercisesSolvedCount: activityLines.length,
       averageScore: avgScore,
       finalEvaluation: finalEval,
       answersDetails,
+      directQuestionsSummary: directColumnParts.join(' | '),
+      videoQuestionsSummary: videoColumnParts.join(' | '),
+      quizSummary: quizColumnParts.join(' | '),
+      finalResultSummary,
+      activityLines,
       updatedAt: Date.now(),
     });
   }
@@ -1466,6 +1801,10 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
         finalEvaluation: r.finalEvaluation,
         answersDetails: r.answersDetails,
         telegramStatus: r.telegramStatus || '',
+        directQuestionsSummary: r.directQuestionsSummary || '',
+        videoQuestionsSummary: r.videoQuestionsSummary || '',
+        quizSummary: r.quizSummary || '',
+        finalResultSummary: r.finalResultSummary || '',
       })),
     }).catch(() => {}),
   ]);
@@ -1621,6 +1960,10 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
               finalEvaluation: r.finalEvaluation,
               answersDetails: r.answersDetails,
               telegramStatus: r.telegramStatus || '',
+              directQuestionsSummary: r.directQuestionsSummary || '',
+              videoQuestionsSummary: r.videoQuestionsSummary || '',
+              quizSummary: r.quizSummary || '',
+              finalResultSummary: r.finalResultSummary || '',
             })),
           }).catch(() => {}),
         ]);

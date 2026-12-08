@@ -1024,14 +1024,9 @@ export default function LiveWritingStudentCard({
       const startTolerancePx = Math.max(28, Math.min(stageW, stageH) * 0.15);
       if (startDistPx > startTolerancePx) {
         setStartViolations((n) => n + 1);
-        const msg =
-          language === 'th'
-            ? `กรุณาเริ่มลากจากจุดสีเขียวของขั้นตอนที่ ${activeStep.stepNumber}`
-            : language === 'en'
-            ? `Please start inside the green dot for Step ${activeStep.stepNumber}`
-            : `ابدأ الرسم من النقطة الخضراء للخطوة رقم ${activeStep.stepNumber}${
-                activeStep.title ? ` (${activeStep.title})` : ''
-              }`;
+        const msg = `${t('writing_start_dot_hint', 'ابدأ الرسم من النقطة الخضراء للخطوة رقم')} ${activeStep.stepNumber}${
+          activeStep.title ? ` (${activeStep.title})` : ''
+        }`;
         triggerStepFeedback('start', msg);
         return;
       }
@@ -1100,12 +1095,7 @@ export default function LiveWritingStudentCard({
 
         if (minEndDistPx > endTolerancePx || insufficientSpan) {
           setEndViolations((n) => n + 1);
-          const msg =
-            language === 'th'
-              ? `กรุณาลากเส้นให้ถึงจุดสีแดงเพื่อจบขั้นตอนที่ ${targetStep.stepNumber}`
-              : language === 'en'
-              ? `Complete your stroke inside the red dot for Step ${targetStep.stepNumber}`
-              : `أكمل المسار حتى النقطة الحمراء لإنهاء الخطوة رقم ${targetStep.stepNumber}`;
+          const msg = `${t('writing_end_dot_hint', 'أكمل المسار حتى النقطة الحمراء لإنهاء الخطوة رقم')} ${targetStep.stepNumber}`;
           triggerStepFeedback('end', msg);
           redrawCanvas(strokes, null);
           return;
@@ -1135,7 +1125,7 @@ export default function LiveWritingStudentCard({
   const handleSubmitWriting = async () => {
     if (isEvaluating) return;
     if (strokes.length === 0) {
-      setEvalError('يرجى الكتابة على السبورة بالقلم أولاً قبل الإرسال.');
+      setEvalError(t('writing_empty_board_err', 'يرجى الكتابة على السبورة بالقلم أولاً قبل الإرسال.'));
       return;
     }
 
@@ -1278,7 +1268,7 @@ export default function LiveWritingStudentCard({
         );
       }
     } catch (err: any) {
-      setEvalError(err?.message || 'حدث خطأ أثناء تقييم الكتابة');
+      setEvalError(err?.message || t('writing_eval_error', 'حدث خطأ أثناء تقييم الكتابة'));
     } finally {
       setIsEvaluating(false);
     }
@@ -1370,10 +1360,11 @@ export default function LiveWritingStudentCard({
                 localStorage.setItem('liveWritingDismissedClosedRoundId', activeExercise.roundId);
               } catch {}
             }}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+            title={t('ex_close_window_btn', 'إغلاق النافذة')}
+            aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+            className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
           >
-            <X className="w-4 h-4" />
-            <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+            <X className="w-4 h-4 stroke-[2.75]" />
           </button>
         ) : (
           <button
@@ -1634,20 +1625,13 @@ export default function LiveWritingStudentCard({
                     <Compass className="w-3.5 h-3.5 shrink-0" />
                     {activeStep ? (
                       <span>
-                        {language === 'th'
-                          ? `ขั้นตอนปัจจุบัน: ${activeStep.stepNumber} จาก ${stepsList.length}`
-                          : language === 'en'
-                          ? `Current Step: ${activeStep.stepNumber} of ${stepsList.length}`
-                          : `الخطوة المطلوبة: ${activeStep.stepNumber} من ${stepsList.length}`}
+                        {t('writing_step_current_label', 'الخطوة المطلوبة:')} {activeStep.stepNumber}{' '}
+                        {t('writing_step_of_label', 'من')} {stepsList.length}
                         {activeStep.title ? ` — ${activeStep.title}` : ''}
                       </span>
                     ) : (
                       <span>
-                        {language === 'th'
-                          ? `ทำครบทุกขั้นตอนแล้ว (${stepsList.length}/${stepsList.length}) ✅`
-                          : language === 'en'
-                          ? `All steps completed (${stepsList.length}/${stepsList.length}) ✅`
-                          : `اكتمل تتبع جميع الخطوات (${stepsList.length}/${stepsList.length}) — يمكنك المتابعة أو الإرسال ✅`}
+                        {t('writing_steps_all_done', 'اكتمل تتبع جميع الخطوات — يمكنك المتابعة أو الإرسال ✅')} ({stepsList.length}/{stepsList.length})
                       </span>
                     )}
                   </div>
@@ -1658,7 +1642,7 @@ export default function LiveWritingStudentCard({
                     </span>
                     {startViolations + endViolations > 0 && (
                       <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                        أخطاء المسار: {startViolations + endViolations}
+                        {t('writing_path_errors_label', 'أخطاء المسار:')} {startViolations + endViolations}
                       </span>
                     )}
                   </div>
@@ -1920,29 +1904,17 @@ export default function LiveWritingStudentCard({
                     <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold">
                       {typeof activeStepScore === 'number' && (
                         <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono tabular-nums">
-                          {language === 'th'
-                            ? `ขั้นตอน: ${activeStepScore}%`
-                            : language === 'en'
-                            ? `Steps: ${activeStepScore}%`
-                            : `الخطوات: ${activeStepScore}%`}
+                          {t('writing_step_score_label', 'الخطوات:')} {activeStepScore}%
                         </span>
                       )}
                       {typeof activeTemplateScore === 'number' && (
                         <span className="px-2.5 py-1 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono tabular-nums">
-                          {language === 'th'
-                            ? `ตรงแบบ: ${activeTemplateScore}%`
-                            : language === 'en'
-                            ? `Template: ${activeTemplateScore}%`
-                            : `تطابق القالب: ${activeTemplateScore}%`}
+                          {t('writing_template_score_label', 'تطابق القالب:')} {activeTemplateScore}%
                         </span>
                       )}
                       {typeof activeAiScore === 'number' && (
                         <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono tabular-nums">
-                          {language === 'th'
-                            ? `ลายมือ AI: ${activeAiScore}%`
-                            : language === 'en'
-                            ? `Shape AI: ${activeAiScore}%`
-                            : `تقييم الشكل AI: ${activeAiScore}%`}
+                          {t('writing_ai_score_label', 'تقييم الشكل AI:')} {activeAiScore}%
                         </span>
                       )}
                     </div>
@@ -2044,7 +2016,7 @@ export default function LiveWritingStudentCard({
                 </span>
               )}
 
-              <div className="mr-auto flex flex-wrap items-center gap-2">
+              <div className="ms-auto flex flex-wrap items-center gap-2">
                 {canRetry && (
                   <button
                     type="button"
@@ -2067,10 +2039,11 @@ export default function LiveWritingStudentCard({
                         localStorage.setItem('liveWritingDismissedClosedRoundId', activeExercise.roundId);
                       } catch {}
                     }}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    title={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    aria-label={t('ex_close_window_btn', 'إغلاق النافذة')}
+                    className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 border border-rose-400/50 text-white shadow-md shadow-rose-600/25 flex items-center justify-center cursor-pointer shrink-0 transition active:scale-95"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    <span>{t('ex_close_window_btn', 'إغلاق النافذة')}</span>
+                    <X className="w-4 h-4 stroke-[2.75]" />
                   </button>
                 )}
               </div>

@@ -2320,9 +2320,16 @@ export default function LiveExerciseManagerPanel({
                             </div>
                           ) : isWriting ? (
                             <div className="text-[11px] text-slate-300 space-y-0.5">
-                              <div>
-                                <span className="text-slate-400">الدرس: </span>
-                                <strong className="text-white">{sub.targetWord || sub.subjectName}</strong>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>
+                                  <span className="text-slate-400">الدرس: </span>
+                                  <strong className="text-white">{sub.targetWord || sub.subjectName}</strong>
+                                </span>
+                                {typeof sub.stepScore === 'number' && typeof sub.aiScore === 'number' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono tabular-nums text-emerald-300">
+                                    خطوات {sub.stepScore}% • شكل {sub.aiScore}%
+                                  </span>
+                                )}
                               </div>
                               {sub.feedback && (
                                 <div className="text-[10px] text-slate-400">{sub.feedback}</div>

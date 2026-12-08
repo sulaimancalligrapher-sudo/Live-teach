@@ -1174,12 +1174,13 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
   stateSnapshot: LiveSessionState;
   connectedStudentsSnapshot?: LiveConnectedStudent[];
   onNotice?: (text: string, type?: 'success' | 'error') => void;
+  skipStudentTelegram?: boolean;
 }): Promise<{
   totalRecords: number;
   presentCount: number;
   absentCount: number;
 }> {
-  const { stateSnapshot, connectedStudentsSnapshot, onNotice } = params;
+  const { stateSnapshot, connectedStudentsSnapshot, onNotice, skipStudentTelegram } = params;
   const attCfg = stateSnapshot.attendanceConfig || defaultLiveAttendanceConfig;
   const tg = attCfg.telegram;
   const accessMode = stateSnapshot.accessMode || 'restricted';
@@ -1473,7 +1474,7 @@ export async function finalizeAttendanceAndSendEndTelegram(params: {
   const absentRecords = finalizedRecords.filter((r) => r.status === 'غائب');
 
   // Automated Telegram End Notifications (guarded by session lock)
-  if (tg?.enabled && (tg.sendThankYouOnEnd || tg.sendAbsentSummaryOnEnd)) {
+  if (!skipStudentTelegram && tg?.enabled && (tg.sendThankYouOnEnd || tg.sendAbsentSummaryOnEnd)) {
     const claimed = await claimAutomatedTelegramEvent({ sessionId, kind: 'end' });
     if (claimed && tgRes.success && tgRes.users.length > 0) {
       const linkWithPin =

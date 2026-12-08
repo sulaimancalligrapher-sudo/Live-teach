@@ -395,11 +395,24 @@ export interface SpokeTelegramUser {
   notificationsEnabled: boolean;
 }
 
+export interface AutoCloseConfig {
+  enabled: boolean;
+  idleMinutes: number;
+  warningMinutes: number;
+  sendStudentTelegramOnAutoEnd: boolean;
+  notifyAdminTelegramOnAutoEnd: boolean;
+}
+
 export interface LiveSessionState {
   sessionId: string;
   sessionPin?: string;
   isProgramActive?: boolean;
   programStartedAt?: number | null;
+  lastAdminActivityAt?: number;
+  adminHeartbeatAt?: number;
+  autoCloseConfig?: AutoCloseConfig;
+  autoCloseReason?: string;
+  autoClosedAt?: number;
   streamState?: LiveStreamConfig; // Live Camera & WebRTC Audio/Video Stream (VDO.Ninja integration)
   subtitleState?: LiveSubtitleState; // Independent Script-Followed Multilingual Subtitles (PDF-linked + TTS)
   accessMode?: 'restricted' | 'open'; // 'restricted' (default) = verifies student against chosen roster, 'open' = unrestricted guest entry
@@ -1133,6 +1146,8 @@ export interface LiveExerciseSubmissionRecord {
   strokeAdviceLocalized?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
+  stepScore?: number;
+  aiScore?: number;
   engineUsed?: string;
   snapshotUrl?: string;
   snapshotPreview?: string;
@@ -1204,5 +1219,74 @@ export interface LiveAttendanceRecord {
   telegramStatus?: string;
   updatedAt: number;
 }
+
+// ==========================================
+// --- GEMINI API USAGE & QUOTA MONITOR ---
+// ==========================================
+
+export type GeminiFeatureKey = 'pronunciation' | 'writing' | 'translation' | 'tts' | 'other';
+
+export interface GeminiModelUsageStats {
+  model: string;
+  requests: number;
+  successCount: number;
+  error429Count: number;
+  errorOtherCount: number;
+  promptTokens: number;
+  candidatesTokens: number;
+  totalTokens: number;
+  lastUsedAt?: number;
+  last429At?: number;
+  lastErrorMessage?: string;
+}
+
+export interface GeminiFeatureUsageStats {
+  feature: GeminiFeatureKey;
+  requests: number;
+  successCount: number;
+  error429Count: number;
+  totalTokens: number;
+  cacheHits: number;
+}
+
+export interface GeminiRecentErrorItem {
+  timestamp: number;
+  model: string;
+  feature: GeminiFeatureKey;
+  statusCode: number;
+  message: string;
+}
+
+export interface GeminiDailyUsageSnapshot {
+  dateKey: string;
+  updatedAt: number;
+  totalRequests: number;
+  totalSuccess: number;
+  total429Errors: number;
+  totalOtherErrors: number;
+  totalPromptTokens: number;
+  totalCandidatesTokens: number;
+  totalTokens: number;
+  totalCacheSaved: number;
+  models: Record<string, GeminiModelUsageStats>;
+  features: Record<string, GeminiFeatureUsageStats>;
+  recentErrors: GeminiRecentErrorItem[];
+}
+
+export interface GeminiUsageLimitsConfig {
+  planTier: 'free' | 'paid';
+  dailyLimits: Record<string, number>;
+  updatedAt: number;
+}
+
+export interface GeminiUsageReportResponse {
+  success: boolean;
+  daily?: GeminiDailyUsageSnapshot;
+  config?: GeminiUsageLimitsConfig;
+  msUntilReset?: number;
+  hasApiKeyConfigured?: boolean;
+  error?: string;
+}
+
 
 

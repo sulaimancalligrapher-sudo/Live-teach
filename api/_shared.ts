@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GeminiFeatureKey, recordGeminiApiCall } from './_geminiUsage.ts';
 
 export const DEFAULT_SPOKE2_WEBHOOK_URL =
   'https://script.google.com/macros/s/AKfycbwQ15Ic3QPpITK1GlWOMYY8PQBBhmWxuYuFa5nbHIPqS3A9_z9p9r-4Nd0VfWn6yKpO3g/exec';
@@ -374,6 +375,14 @@ export async function synthesizeSpeechWithGeminiAndFallback(params: {
         },
       });
       const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      recordGeminiApiCall({
+        model: 'gemini-3.8-flash-lite-tts',
+        feature: 'tts',
+        success: Boolean(inlineData?.data),
+        statusCode: inlineData?.data ? 200 : 500,
+        errorMessage: inlineData?.data ? undefined : 'No audio inlineData returned',
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
       if (inlineData?.data) {
         const rawMime = String(inlineData.mimeType || 'audio/wav').toLowerCase();
         const needsWavWrap =
@@ -389,6 +398,13 @@ export async function synthesizeSpeechWithGeminiAndFallback(params: {
         };
       }
     } catch (err: any) {
+      recordGeminiApiCall({
+        model: 'gemini-3.8-flash-lite-tts',
+        feature: 'tts',
+        success: false,
+        statusCode: extractGeminiHttpStatus(err),
+        errorMessage: String(err?.message || err || ''),
+      });
       console.warn('Gemini TTS error (falling back cleanly):', err?.message || err);
     }
   }
@@ -574,13 +590,14 @@ async function generateWithModelCascade(
   requestBase: {
     contents: any;
     responseSchema: Record<string, any>;
+    feature: GeminiFeatureKey;
   }
 ) {
   let lastErr: any = null;
   for (let i = 0; i < EVAL_MODEL_CASCADE.length; i += 1) {
     const candidate = EVAL_MODEL_CASCADE[i];
     try {
-      return await ai.models.generateContent({
+      const response = await ai.models.generateContent({
         model: candidate.model,
         contents: requestBase.contents,
         config: {
@@ -589,12 +606,28 @@ async function generateWithModelCascade(
           responseSchema: requestBase.responseSchema,
         },
       });
+      recordGeminiApiCall({
+        model: candidate.model,
+        feature: requestBase.feature,
+        success: true,
+        statusCode: 200,
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
+      return response;
     } catch (err: any) {
+      const status = extractGeminiHttpStatus(err);
+      recordGeminiApiCall({
+        model: candidate.model,
+        feature: requestBase.feature,
+        success: false,
+        statusCode: status,
+        errorMessage: String(err?.message || err || ''),
+      });
       lastErr = err;
       const hasNext = i < EVAL_MODEL_CASCADE.length - 1;
       if (hasNext && isRetryableGeminiCascadeError(err)) {
         console.warn(
-          `Gemini evaluation model ${candidate.model} failed (${extractGeminiHttpStatus(err)}), failing over to next model...`
+          `Gemini evaluation model ${candidate.model} failed (${status}), failing over to next model...`
         );
         continue;
       }
@@ -730,6 +763,7 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
     }
 
     const response = await generateWithModelCascade(ai, {
+      feature: 'pronunciation',
       contents: { parts },
       responseSchema: {
         type: Type.OBJECT,
@@ -807,6 +841,15 @@ const ALLOWED_WRITING_MIME = new Set([
   'image/webp',
 ]);
 
+export interface WritingStepStatsPayload {
+  hasSteps: boolean;
+  totalSteps: number;
+  completedSteps: number;
+  startViolations: number;
+  endViolations: number;
+  stepScore: number;
+}
+
 export async function evaluateWritingWithGemini(params: {
   targetTitle: string;
   topic?: string;
@@ -816,11 +859,14 @@ export async function evaluateWritingWithGemini(params: {
   imageBase64?: string;
   imageMimeType?: string;
   lang?: string;
+  stepStats?: WritingStepStatsPayload | null;
 }): Promise<{
   success: boolean;
   statusCode: number;
   evaluation?: {
     score: number;
+    aiScore?: number;
+    stepScore?: number;
     grade: string;
     gradeLocalized: string;
     isMatch: boolean;
@@ -876,12 +922,33 @@ export async function evaluateWritingWithGemini(params: {
   const difficulty = String(params.difficulty || '').trim();
   const repeatCount = Math.max(1, Number(params.repeatCount || 1));
 
+  const rawSteps = params.stepStats;
+  const hasStepTracking = Boolean(rawSteps && rawSteps.hasSteps && Number(rawSteps.totalSteps) > 0);
+  const cleanSteps = hasStepTracking
+    ? {
+        totalSteps: Math.max(1, Number(rawSteps!.totalSteps || 1)),
+        completedSteps: Math.max(0, Math.min(Number(rawSteps!.totalSteps || 1), Number(rawSteps!.completedSteps || 0))),
+        startViolations: Math.max(0, Number(rawSteps!.startViolations || 0)),
+        endViolations: Math.max(0, Number(rawSteps!.endViolations || 0)),
+        stepScore: Math.max(0, Math.min(100, Math.round(Number(rawSteps!.stepScore ?? 0)))),
+      }
+    : null;
+
+  const stepPromptNote = cleanSteps
+    ? `\nبيانات تتبع خطوات الرسم (نقطة البداية الخضراء والنهاية الحمراء):
+- الخطوات المنجزة: ${cleanSteps.completedSteps} من ${cleanSteps.totalSteps}
+- أخطاء نقطة البداية الخضراء: ${cleanSteps.startViolations}
+- أخطاء نقطة النهاية الحمراء: ${cleanSteps.endViolations}
+- درجة التزام الخطوات والاتجاه: ${cleanSteps.stepScore}%
+أشر بلطف في النصيحة إذا كان هناك خطأ في نقطة البداية أو النهاية.`
+    : '';
+
   const promptText = `أنت معلم خط عربي وإملاء خبير في تعليم رسم الحروف والكلمات العربية على السبورة الرقمية.
 المطلوب من الطالب كتابته: «${targetTitle}»
 ${topic ? `الموضوع: ${topic}` : ''}
 التصنيف: ${category}
 ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
-عدد التكرارات المطلوب رسمها إن وُجد: ${repeatCount}
+عدد التكرارات المطلوب رسمها إن وُجد: ${repeatCount}${stepPromptNote}
 
 انظر بدقة إلى صورة السبورة المرفقة وقيّم كتابة الطالب وفق المعايير التالية:
 1. وضوح الحرف أو الكلمة المطلوبة («${targetTitle}») وصحة شكلها واتجاه رسمها وموضع نقاطها (إن كانت حروفاً منقوطة).
@@ -916,6 +983,7 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
     }
 
     const response = await generateWithModelCascade(ai, {
+      feature: 'writing',
       contents: {
         parts: [
           {
@@ -936,8 +1004,17 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
 
     const rawJson = cleanJsonText(response.text || '{}');
     const parsed = JSON.parse(rawJson || '{}');
-    const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
-    const isMatch = Boolean(parsed.isMatch ?? score >= 65);
+    const aiScore = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
+    let score = aiScore;
+    if (cleanSteps) {
+      const blended = Math.round(aiScore * 0.5 + cleanSteps.stepScore * 0.5);
+      // If steps were incomplete, cap score below passing unless all steps completed
+      score =
+        cleanSteps.completedSteps < cleanSteps.totalSteps
+          ? Math.min(55, blended)
+          : blended;
+    }
+    const isMatch = Boolean(score >= 65 && (parsed.isMatch !== false || (cleanSteps && cleanSteps.completedSteps >= cleanSteps.totalSteps && aiScore >= 50)));
     const feedbackAr =
       String(parsed.feedback || '').trim() ||
       (isMatch ? `كتابة جميلة وواضحة للمطلوب «${targetTitle}»` : `حاول تحسين رسم «${targetTitle}» مع الانتباه لتفاصيل الحرف`);
@@ -962,6 +1039,8 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
       statusCode: 200,
       evaluation: {
         score,
+        aiScore,
+        ...(cleanSteps ? { stepScore: cleanSteps.stepScore } : {}),
         grade: getGradeLabelAr(score),
         gradeLocalized: getLocalizedGradeLabelServer(score, studentLang),
         isMatch,

@@ -9,7 +9,7 @@ import {
   X, CheckCircle2, Check,
   BookOpen, Video, Captions, MessageSquare, ExternalLink,
   LogOut, KeyRound, Eye, EyeOff, Loader2, User, Hash, AlertCircle,
-  Facebook, Instagram, Youtube, Vote, Link2
+  Facebook, Instagram, Youtube, Vote, Link2, Clock
 } from 'lucide-react';
 import { HeaderConfig, LiveLessonRow, LiveSessionState, AdminSheetUser, AdminAccessConfig, VotingConfigState, LiveExerciseConfigState } from './types';
 import { 
@@ -34,6 +34,7 @@ import {
   fetchAdminUsersFromSheet,
   subscribeToVotingConfig,
   SPOKE2_DEFAULT_WEBHOOK_URL,
+  testTelegramAdminApi,
 } from './api';
 import { showAppConfirm } from './components/AppDialog';
 import AdminPanel from './components/AdminPanel';
@@ -57,9 +58,12 @@ import LiveExerciseManagerPanel from './components/LiveExerciseManagerPanel';
 import LiveAttendanceTelegramPanel from './components/LiveAttendanceTelegramPanel';
 import {
   claimAutomatedTelegramEvent,
+  defaultAutoCloseConfig,
   defaultLiveAttendanceConfig,
   releaseAutomatedTelegramWarningClaim,
+  sendAdminHeartbeat,
   subscribeToLiveExerciseConfig,
+  touchAdminActivity,
   updateLiveAttendanceConfig,
 } from './lib/firebaseLiveService';
 import {
@@ -176,10 +180,18 @@ export default function App() {
   const openPanelsRef = useRef<QuickPanelId[]>([]);
   openPanelsRef.current = openPanels;
 
+  const [autoCloseWarningRemainingSec, setAutoCloseWarningRemainingSec] = useState<number | null>(null);
+  const autoCloseBusyRef = useRef(false);
+  const autoCloseChimeKeyRef = useRef<string>('');
+  const lastMediaTouchRef = useRef<number>(0);
+
   const toggleQuickPanel = (id: QuickPanelId) => {
     setOpenPanels((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
+    if (liveSessionRef.current?.isProgramActive && ['control', 'admin', 'live-teacher'].includes(pageMode)) {
+      void touchAdminActivity(true);
+    }
   };
 
   const closeQuickPanel = (id: QuickPanelId) => {
@@ -393,6 +405,236 @@ export default function App() {
     liveSession?.attendanceConfig?.telegram?.absenceWarningEnabled,
     liveSession?.attendanceConfig?.telegram?.absenceIntervalMinutes,
     liveSession?.attendanceConfig?.telegram?.absenceMaxWarnings,
+  ]);
+
+  // Admin/Control/Display Live Heartbeat (strictly isolated from student presence/ping)
+  useEffect(() => {
+    const isAdminOrDisplayMode = [
+      'control',
+      'admin',
+      'live-teacher',
+      'display',
+      'live-direct-display',
+      'quiz-arena',
+      'script-prompter',
+      'vote-teacher',
+    ].includes(pageMode);
+    if (!isAdminOrDisplayMode || !liveSession?.isProgramActive) return;
+
+    const pulse = () => {
+      const snap = liveSessionRef.current;
+      if (!snap?.isProgramActive) return;
+      void sendAdminHeartbeat();
+      // Keep lastAdminActivityAt fresh ONLY while video or live stream is actively playing on an attended screen
+      if (snap.videoPlaying || snap.streamState?.isActive) {
+        const now = Date.now();
+        if (now - lastMediaTouchRef.current >= 120_000) {
+          lastMediaTouchRef.current = now;
+          void touchAdminActivity(true);
+        }
+      }
+    };
+
+    pulse();
+    const hbInterval = setInterval(pulse, 60_000);
+    return () => clearInterval(hbInterval);
+  }, [pageMode, liveSession?.isProgramActive, liveSession?.videoPlaying, liveSession?.streamState?.isActive]);
+
+  const playAutoCloseWarningChime = () => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [660, 520, 660].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.22);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.22);
+        gain.gain.exponentialRampToValueAtTime(0.14, now + idx * 0.22 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.22 + 0.19);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.22);
+        osc.stop(now + idx * 0.22 + 0.2);
+      });
+      setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 900);
+    } catch {}
+  };
+
+  const executeAutoCloseSession = async (reason: 'idle_timeout_client' | 'idle_timeout_outage') => {
+    if (autoCloseBusyRef.current) return;
+    const snap = liveSessionRef.current;
+    if (!snap?.isProgramActive) return;
+    autoCloseBusyRef.current = true;
+    try {
+      const connectedBeforeEnd = [...(snap.connectedStudents || [])];
+      const autoCfg = snap.autoCloseConfig || defaultAutoCloseConfig;
+      const closedTs = Date.now();
+      try {
+        localStorage.setItem('lastHandledAutoCloseAt', String(closedTs));
+      } catch {}
+
+      await endLiveProgram(reason);
+      setAutoCloseWarningRemainingSec(null);
+      showProgramNotice(
+        'تم تقفيل البرنامج تلقائياً بسبب انتهاء مهلة الخمول أو انقطاع الاتصال ✅'
+      );
+
+      void finalizeAttendanceAndSendEndTelegram({
+        stateSnapshot: snap,
+        connectedStudentsSnapshot: connectedBeforeEnd,
+        skipStudentTelegram: !autoCfg.sendStudentTelegramOnAutoEnd,
+        onNotice: showProgramNotice,
+      }).catch(() => {});
+
+      if (autoCfg.notifyAdminTelegramOnAutoEnd !== false) {
+        void testTelegramAdminApi({
+          webhookUrl: snap.attendanceConfig?.spokeWebhookUrl,
+          adminChatId: snap.attendanceConfig?.telegram?.adminChatId,
+          botUsername: snap.attendanceConfig?.telegram?.botUsername,
+          message:
+            reason === 'idle_timeout_outage'
+              ? '⏰ تنبيه التقفيل التلقائي\nتم إغلاق البرنامج المباشر تلقائياً عند استعادة الاتصال بعد انقطاع طويل أو توقف الإدارة.'
+              : '⏰ تنبيه التقفيل التلقائي\nتم إنهاء البرنامج المباشر وإغلاق دخول الطلاب تلقائياً بعد انتهاء مهلة الخمول والعدّاد التحذيري.',
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('Auto-close execution failed:', err);
+    } finally {
+      autoCloseBusyRef.current = false;
+    }
+  };
+
+  // Session Auto-Close Idle Watchdog + Server-Outage Finalization Catch-up (Admin / Control only)
+  useEffect(() => {
+    if (pageMode !== 'control' && pageMode !== 'admin' && pageMode !== 'live-teacher') {
+      setAutoCloseWarningRemainingSec(null);
+      return;
+    }
+
+    const snap = liveSessionRef.current;
+    if (
+      snap &&
+      !snap.isProgramActive &&
+      snap.autoCloseReason === 'idle_timeout_server' &&
+      (snap.autoClosedAt || 0) > 0
+    ) {
+      let alreadyHandled = false;
+      try {
+        alreadyHandled =
+          localStorage.getItem('lastHandledAutoCloseAt') === String(snap.autoClosedAt);
+        if (!alreadyHandled) {
+          localStorage.setItem('lastHandledAutoCloseAt', String(snap.autoClosedAt));
+        }
+      } catch {}
+
+      if (!alreadyHandled) {
+        showProgramNotice(
+          'تم تقفيل البرنامج تلقائياً في الخادم بسبب انتهاء مهلة الخمول أو انقطاع الكهرباء ✅'
+        );
+        void finalizeAttendanceAndSendEndTelegram({
+          stateSnapshot: snap,
+          skipStudentTelegram: !snap.autoCloseConfig?.sendStudentTelegramOnAutoEnd,
+          onNotice: showProgramNotice,
+        }).catch(() => {});
+      }
+      setAutoCloseWarningRemainingSec(null);
+      return;
+    }
+
+    if (!snap?.isProgramActive) {
+      setAutoCloseWarningRemainingSec(null);
+      return;
+    }
+
+    const evaluateIdleState = () => {
+      const curr = liveSessionRef.current;
+      if (!curr?.isProgramActive) {
+        setAutoCloseWarningRemainingSec(null);
+        return;
+      }
+      const autoCfg = curr.autoCloseConfig || defaultAutoCloseConfig;
+      if (autoCfg.enabled === false) {
+        setAutoCloseWarningRemainingSec(null);
+        return;
+      }
+
+      const now = Date.now();
+      const heartbeatFresh =
+        Boolean(curr.adminHeartbeatAt) && now - Number(curr.adminHeartbeatAt || 0) < 5 * 60_000;
+
+      // Active video or live broadcast pauses idle countdown while admin/display screen is alive
+      if ((curr.videoPlaying || curr.streamState?.isActive) && heartbeatFresh) {
+        setAutoCloseWarningRemainingSec(null);
+        return;
+      }
+
+      const sidMatch = /^live-(\d{10,})$/.exec(curr.sessionId || '');
+      const parsedSidTs = sidMatch ? Number(sidMatch[1]) : 0;
+      const baselineAt = Math.max(
+        Number(curr.lastAdminActivityAt || 0),
+        Number(curr.programStartedAt || 0),
+        parsedSidTs
+      );
+      if (!baselineAt) return;
+
+      const idleLimitMs = Math.max(5, Number(autoCfg.idleMinutes || 60)) * 60_000;
+      const warningWindowMs = Math.max(1, Number(autoCfg.warningMinutes || 5)) * 60_000;
+      const idleElapsedMs = now - baselineAt;
+
+      // Power-outage / closed-tab catch-up: exceeded full grace without fresh heartbeat
+      if (
+        idleElapsedMs >= idleLimitMs + warningWindowMs &&
+        (!curr.adminHeartbeatAt || now - Number(curr.adminHeartbeatAt || 0) >= idleLimitMs)
+      ) {
+        void executeAutoCloseSession('idle_timeout_outage');
+        return;
+      }
+
+      if (idleElapsedMs >= idleLimitMs) {
+        const remainingSec = Math.max(
+          0,
+          Math.ceil((idleLimitMs + warningWindowMs - idleElapsedMs) / 1000)
+        );
+        if (remainingSec <= 0) {
+          void executeAutoCloseSession('idle_timeout_client');
+          return;
+        }
+        setAutoCloseWarningRemainingSec(remainingSec);
+        const chimeKey = `${curr.sessionId || ''}_${baselineAt}`;
+        if (autoCloseChimeKeyRef.current !== chimeKey) {
+          autoCloseChimeKeyRef.current = chimeKey;
+          playAutoCloseWarningChime();
+        }
+      } else {
+        setAutoCloseWarningRemainingSec(null);
+        autoCloseChimeKeyRef.current = '';
+      }
+    };
+
+    evaluateIdleState();
+    const tickMs = autoCloseWarningRemainingSec !== null ? 1_000 : 5_000;
+    const timer = setInterval(evaluateIdleState, tickMs);
+    return () => clearInterval(timer);
+  }, [
+    pageMode,
+    liveSession?.isProgramActive,
+    liveSession?.sessionId,
+    liveSession?.programStartedAt,
+    liveSession?.lastAdminActivityAt,
+    liveSession?.adminHeartbeatAt,
+    liveSession?.videoPlaying,
+    liveSession?.streamState?.isActive,
+    liveSession?.autoCloseReason,
+    liveSession?.autoClosedAt,
+    liveSession?.autoCloseConfig?.enabled,
+    liveSession?.autoCloseConfig?.idleMinutes,
+    liveSession?.autoCloseConfig?.warningMinutes,
+    autoCloseWarningRemainingSec !== null,
   ]);
 
   // Auto-revalidate cached Home/Admin sessions when ورقة أدمن user list updates
@@ -1731,6 +1973,7 @@ export default function App() {
                             const nextMode = liveSession?.accessMode === 'open' ? 'restricted' : 'open';
                             setLiveSession((prev) => (prev ? { ...prev, accessMode: nextMode } : prev));
                             await toggleLiveAccessMode(nextMode);
+                            void touchAdminActivity(true);
                           }}
                           className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm transition cursor-pointer active:scale-[0.98] border ${
                             liveSession?.accessMode === 'open'
@@ -2405,6 +2648,69 @@ export default function App() {
               setIsAdminPanelOpen(false);
             }}
           />
+        )}
+      </AnimatePresence>
+
+      {/* ----------------- SESSION AUTO-CLOSE WARNING COUNTDOWN MODAL ----------------- */}
+      <AnimatePresence>
+        {autoCloseWarningRemainingSec !== null && liveSession?.isProgramActive && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border-2 border-amber-500/70 shadow-2xl p-6 text-center space-y-4"
+            >
+              <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-500">
+                <Clock className="w-7 h-7" />
+              </div>
+
+              <div className="space-y-1.5">
+                <h3 className="text-lg font-black text-slate-900 dark:text-white">
+                  تنبيه التقفيل التلقائي للجلسة
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  لم يتم رصد أي نشاط من الإدارة أو تشغيل فيديو أو بث مباشر خلال مهلة الخمول. سيتم إنهاء البرنامج وإغلاق دخول الطلاب وحفظ الحضور تلقائياً عند انتهاء العداد:
+                </p>
+              </div>
+
+              <div className="py-3 px-6 rounded-2xl bg-amber-500/10 border border-amber-500/30 inline-flex items-center gap-2 text-3xl font-black text-amber-600 dark:text-amber-300 tabular-nums tracking-wider">
+                <span>
+                  {String(Math.floor(autoCloseWarningRemainingSec / 60)).padStart(2, '0')}:
+                  {String(autoCloseWarningRemainingSec % 60).padStart(2, '0')}
+                </span>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    autoCloseChimeKeyRef.current = '';
+                    setAutoCloseWarningRemainingSec(null);
+                    setLiveSession((prev) =>
+                      prev ? { ...prev, lastAdminActivityAt: Date.now() } : prev
+                    );
+                    await touchAdminActivity(true);
+                    showProgramNotice('تم إلغاء الإنهاء التلقائي واستئناف عمل البرنامج ✅');
+                  }}
+                  className="flex-1 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs shadow-lg shadow-emerald-600/20 transition cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>إلغاء الإنهاء ومتابعة العمل</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void executeAutoCloseSession('idle_timeout_client');
+                  }}
+                  className="py-3 px-4 rounded-xl bg-rose-600/15 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-500/40 font-black text-xs transition cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <Power className="w-4 h-4" />
+                  <span>إنهاء البرنامج الآن</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
         )}
       </AnimatePresence>
 

@@ -56,10 +56,13 @@ interface WritingStroke {
   color: string;
   width: number; // relative to reference 800px board width
   points: WritingPoint[];
+  stepNumber?: number;
 }
 
 interface WritingEvaluationResult {
   score: number;
+  aiScore?: number;
+  stepScore?: number;
   grade: string;
   gradeLocalized?: string;
   isMatch: boolean;
@@ -237,6 +240,15 @@ export default function LiveWritingStudentCard({
     [lesson?.difficulty]
   );
 
+  const stepsList: SpokeWritingStep[] = useMemo(
+    () =>
+      Array.isArray(lesson?.stepsData)
+        ? [...lesson.stepsData].sort((a, b) => a.stepNumber - b.stepNumber)
+        : [],
+    [lesson?.stepsData]
+  );
+  const hasActiveSteps = Boolean(stepsList.length > 0 && !parsedDiff.hideDots);
+
   const [strokes, setStrokes] = useState<WritingStroke[]>([]);
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0].hex);
   const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS[1].value);
@@ -250,6 +262,11 @@ export default function LiveWritingStudentCard({
     width: 640,
     height: 320,
   });
+
+  const [startViolations, setStartViolations] = useState<number>(0);
+  const [endViolations, setEndViolations] = useState<number>(0);
+  const [stepGuidanceAlert, setStepGuidanceAlert] = useState<string | null>(null);
+  const [pulseErrorKind, setPulseErrorKind] = useState<'start' | 'end' | null>(null);
 
   const [isPlayingAudio, setIsPlayingAudio] = useState<boolean>(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState<boolean>(false);
@@ -310,6 +327,10 @@ export default function LiveWritingStudentCard({
     setOpenWidthMenu(false);
     setShowSteps(!parsedDiff.hideDots && Boolean(lesson?.stepsData?.length));
     setShowTrace(!parsedDiff.hideImage);
+    setStartViolations(0);
+    setEndViolations(0);
+    setStepGuidanceAlert(null);
+    setPulseErrorKind(null);
     setIsEvaluating(false);
     setEvalError(null);
     setSyncWarning(null);
@@ -415,10 +436,51 @@ export default function LiveWritingStudentCard({
     return () => ro.disconnect();
   }, [strokes, redrawCanvas, isMinimized, localEval, existingSubmission, isRewriting]);
 
+  // Derive sequential step completion directly from valid step strokes (Undo restores previous step!)
+  const completedStepCount = useMemo(() => {
+    if (!hasActiveSteps) return 0;
+    let count = 0;
+    for (const st of stepsList) {
+      if (strokes.some((s) => s.stepNumber === st.stepNumber)) {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }, [hasActiveSteps, stepsList, strokes]);
+
+  const activeStep =
+    hasActiveSteps && completedStepCount < stepsList.length
+      ? stepsList[completedStepCount]
+      : null;
+
+  const computedStepScore = useMemo(() => {
+    if (!hasActiveSteps || stepsList.length === 0) return 100;
+    const ratio = completedStepCount / stepsList.length;
+    const penalty = Math.min(45, startViolations * 7 + endViolations * 9);
+    return Math.max(0, Math.min(100, Math.round(ratio * 100 - penalty)));
+  }, [hasActiveSteps, stepsList.length, completedStepCount, startViolations, endViolations]);
+
+  // Exact 1:1 matching container box for both reference image and SVG directional guides
+  const stageRatio = Math.max(0.25, Math.min(4, imageAspect || 1));
+  const availW = Math.max(150, boardSize.width * 0.94);
+  const availH = Math.max(150, boardSize.height * 0.94);
+  const stageH = Math.min(availH, availW / stageRatio);
+  const stageW = stageH * stageRatio;
+  const stageLeft = (boardSize.width - stageW) / 2;
+  const stageTop = (boardSize.height - stageH) / 2;
+
   // Auto-submit 0% if teacher closes round before student writes anything
   const activeScore =
     localEval?.score ??
     (existingSubmission ? Number(existingSubmission.percentage ?? 0) : null);
+  const activeAiScore =
+    localEval?.aiScore ??
+    (typeof existingSubmission?.aiScore === 'number' ? existingSubmission.aiScore : undefined);
+  const activeStepScore =
+    localEval?.stepScore ??
+    (typeof existingSubmission?.stepScore === 'number' ? existingSubmission.stepScore : undefined);
   const activeGrade = localEval?.grade ?? existingSubmission?.grade ?? '';
   const activeFeedback = localEval?.feedback ?? existingSubmission?.feedback ?? '';
   const activeStrokeAdvice =
@@ -657,20 +719,59 @@ export default function LiveWritingStudentCard({
     };
   };
 
+  const distPxToStageDot = (pt: WritingPoint, dotNormX: number, dotNormY: number): number => {
+    const ptPxX = pt.x * boardSize.width;
+    const ptPxY = pt.y * boardSize.height;
+    const dotPxX = stageLeft + dotNormX * stageW;
+    const dotPxY = stageTop + dotNormY * stageH;
+    return Math.hypot(ptPxX - dotPxX, ptPxY - dotPxY);
+  };
+
+  const triggerStepFeedback = (kind: 'start' | 'end', msg: string) => {
+    setStepGuidanceAlert(msg);
+    setPulseErrorKind(kind);
+    setTimeout(() => {
+      setPulseErrorKind((curr) => (curr === kind ? null : curr));
+    }, 1000);
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (isEvaluating || (!isRewriting && hasSavedResult)) return;
     e.preventDefault();
     if (openColorMenu) setOpenColorMenu(false);
     if (openWidthMenu) setOpenWidthMenu(false);
+
+    const pt = getNormalizedPoint(e);
+
+    if (hasActiveSteps && activeStep) {
+      if (!showSteps) setShowSteps(true);
+      const startDistPx = distPxToStageDot(pt, activeStep.startX, activeStep.startY);
+      const startTolerancePx = Math.max(28, Math.min(stageW, stageH) * 0.15);
+      if (startDistPx > startTolerancePx) {
+        setStartViolations((n) => n + 1);
+        const msg =
+          language === 'th'
+            ? `กรุณาเริ่มลากจากจุดสีเขียวของขั้นตอนที่ ${activeStep.stepNumber}`
+            : language === 'en'
+            ? `Please start inside the green dot for Step ${activeStep.stepNumber}`
+            : `ابدأ الرسم من النقطة الخضراء للخطوة رقم ${activeStep.stepNumber}${
+                activeStep.title ? ` (${activeStep.title})` : ''
+              }`;
+        triggerStepFeedback('start', msg);
+        return;
+      }
+      setStepGuidanceAlert(null);
+    }
+
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {}
     isDrawingRef.current = true;
-    const pt = getNormalizedPoint(e);
     const newStroke: WritingStroke = {
       color: penColor,
       width: penWidth,
       points: [pt],
+      stepNumber: activeStep ? activeStep.stepNumber : undefined,
     };
     activeStrokeRef.current = newStroke;
     redrawCanvas(strokes, newStroke);
@@ -694,19 +795,66 @@ export default function LiveWritingStudentCard({
     isDrawingRef.current = false;
     const finished = activeStrokeRef.current;
     activeStrokeRef.current = null;
-    if (finished && finished.points.length > 0) {
-      setStrokes((prev) => [...prev, finished]);
+    if (!finished || finished.points.length === 0) return;
+
+    if (hasActiveSteps && finished.stepNumber !== undefined) {
+      const targetStep = stepsList.find((s) => s.stepNumber === finished.stepNumber);
+      if (targetStep) {
+        const tailPoints = finished.points.slice(-4);
+        let minEndDistPx = Infinity;
+        for (const tp of tailPoints) {
+          const d = distPxToStageDot(tp, targetStep.endX, targetStep.endY);
+          if (d < minEndDistPx) minEndDistPx = d;
+        }
+
+        const endTolerancePx = Math.max(30, Math.min(stageW, stageH) * 0.16);
+        const dotSeparationPx = Math.hypot(
+          (targetStep.endX - targetStep.startX) * stageW,
+          (targetStep.endY - targetStep.startY) * stageH
+        );
+        const firstPt = finished.points[0];
+        let maxSpanPx = 0;
+        for (const p of finished.points) {
+          const span = Math.hypot(
+            (p.x - firstPt.x) * boardSize.width,
+            (p.y - firstPt.y) * boardSize.height
+          );
+          if (span > maxSpanPx) maxSpanPx = span;
+        }
+        const insufficientSpan = dotSeparationPx > 14 && maxSpanPx < Math.min(14, dotSeparationPx * 0.4);
+
+        if (minEndDistPx > endTolerancePx || insufficientSpan) {
+          setEndViolations((n) => n + 1);
+          const msg =
+            language === 'th'
+              ? `กรุณาลากเส้นให้ถึงจุดสีแดงเพื่อจบขั้นตอนที่ ${targetStep.stepNumber}`
+              : language === 'en'
+              ? `Complete your stroke inside the red dot for Step ${targetStep.stepNumber}`
+              : `أكمل المسار حتى النقطة الحمراء لإنهاء الخطوة رقم ${targetStep.stepNumber}`;
+          triggerStepFeedback('end', msg);
+          redrawCanvas(strokes, null);
+          return;
+        }
+      }
+      setStepGuidanceAlert(null);
     }
+
+    setStrokes((prev) => [...prev, finished]);
   };
 
   const handleUndo = () => {
     if (isEvaluating || (!isRewriting && hasSavedResult)) return;
+    setStepGuidanceAlert(null);
     setStrokes((prev) => prev.slice(0, -1));
   };
 
   const handleClearBoard = () => {
     if (isEvaluating || (!isRewriting && hasSavedResult)) return;
     setStrokes([]);
+    setStartViolations(0);
+    setEndViolations(0);
+    setStepGuidanceAlert(null);
+    setPulseErrorKind(null);
   };
 
   const handleSubmitWriting = async () => {
@@ -723,6 +871,17 @@ export default function LiveWritingStudentCard({
     try {
       const { fullPngBase64, compactThumbnailDataUrl } = buildCompositeBoardImages(strokes);
 
+      const stepStatsPayload = hasActiveSteps
+        ? {
+            hasSteps: true,
+            totalSteps: stepsList.length,
+            completedSteps: completedStepCount,
+            startViolations,
+            endViolations,
+            stepScore: computedStepScore,
+          }
+        : null;
+
       const aiRes = await evaluateWritingDrawingApi({
         targetTitle: lesson.title,
         topic: lesson.topic,
@@ -732,6 +891,7 @@ export default function LiveWritingStudentCard({
         imageBase64: fullPngBase64,
         imageMimeType: 'image/png',
         lang: language,
+        stepStats: stepStatsPayload,
       });
 
       if (!aiRes.success || !aiRes.evaluation) {
@@ -809,6 +969,8 @@ export default function LiveWritingStudentCard({
           strokeAdviceLocalized:
             finalResult.strokeAdviceLocalized || finalResult.strokeAdvice,
           engineUsed: 'ai',
+          stepScore: finalResult.stepScore,
+          aiScore: finalResult.aiScore,
           snapshotPreview: compactThumbnailDataUrl,
           spokeSynced,
         });
@@ -838,18 +1000,14 @@ export default function LiveWritingStudentCard({
     setLocalPreviewUrl(null);
     setEvalError(null);
     setStrokes([]);
+    setStartViolations(0);
+    setEndViolations(0);
+    setStepGuidanceAlert(null);
+    setPulseErrorKind(null);
     setIsRewriting(true);
   };
 
   const glyphFallback = extractArabicGlyphFallback(lesson.title);
-  const stepsList: SpokeWritingStep[] = Array.isArray(lesson.stepsData) ? lesson.stepsData : [];
-
-  // Exact 1:1 matching container box for both reference image and SVG directional guides
-  const stageRatio = Math.max(0.25, Math.min(4, imageAspect || 1));
-  const availW = Math.max(150, boardSize.width * 0.94);
-  const availH = Math.max(150, boardSize.height * 0.94);
-  const stageH = Math.min(availH, availW / stageRatio);
-  const stageW = stageH * stageRatio;
 
   if (isMinimized) {
     return (
@@ -1158,6 +1316,59 @@ export default function LiveWritingStudentCard({
               </div>
             </div>
 
+            {/* Interactive Step Progress Strip & Guided Enforcement Alert */}
+            {hasActiveSteps && (
+              <div className="space-y-2">
+                <div className="px-3 py-2 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+                  <div className="flex items-center gap-2 text-emerald-300">
+                    <Compass className="w-3.5 h-3.5 shrink-0" />
+                    {activeStep ? (
+                      <span>
+                        {language === 'th'
+                          ? `ขั้นตอนปัจจุบัน: ${activeStep.stepNumber} จาก ${stepsList.length}`
+                          : language === 'en'
+                          ? `Current Step: ${activeStep.stepNumber} of ${stepsList.length}`
+                          : `الخطوة المطلوبة: ${activeStep.stepNumber} من ${stepsList.length}`}
+                        {activeStep.title ? ` — ${activeStep.title}` : ''}
+                      </span>
+                    ) : (
+                      <span>
+                        {language === 'th'
+                          ? `ทำครบทุกขั้นตอนแล้ว (${stepsList.length}/${stepsList.length}) ✅`
+                          : language === 'en'
+                          ? `All steps completed (${stepsList.length}/${stepsList.length}) ✅`
+                          : `اكتمل تتبع جميع الخطوات (${stepsList.length}/${stepsList.length}) — يمكنك المتابعة أو الإرسال ✅`}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 font-mono tabular-nums">
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      {completedStepCount}/{stepsList.length}
+                    </span>
+                    {startViolations + endViolations > 0 && (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        أخطاء المسار: {startViolations + endViolations}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {stepGuidanceAlert && (
+                  <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-500/45 text-amber-200 text-xs font-black flex items-center justify-between gap-2">
+                    <span>⚠️ {stepGuidanceAlert}</span>
+                    <button
+                      type="button"
+                      onClick={() => setStepGuidanceAlert(null)}
+                      className="text-amber-300 hover:text-white cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Pure White 2D Whiteboard with 1:1 Image + Step-Guide Stage Alignment */}
             <div
               ref={boardBoxRef}
@@ -1205,32 +1416,59 @@ export default function LiveWritingStudentCard({
                     )
                   )}
 
-                  {showSteps && stepsList.length > 0 && !parsedDiff.hideDots && (
+                  {showSteps && hasActiveSteps && (
                     <svg
                       viewBox="0 0 100 100"
                       preserveAspectRatio="none"
                       className="absolute inset-0 w-full h-full pointer-events-none z-20"
                     >
-                      {stepsList.map((st) => {
+                      {stepsList.map((st, idx) => {
                         const sx = st.startX * 100;
                         const sy = st.startY * 100;
                         const ex = st.endX * 100;
                         const ey = st.endY * 100;
+                        const isDone = idx < completedStepCount;
+                        const isActive = idx === completedStepCount;
+                        const opacityVal = isDone ? 0.35 : isActive ? 1 : 0.4;
+
                         return (
-                          <g key={st.id || st.stepNumber}>
+                          <g key={st.id || st.stepNumber} opacity={opacityVal}>
+                            {/* Target Red End Dot */}
+                            {isActive && pulseErrorKind === 'end' && (
+                              <circle
+                                cx={ex}
+                                cy={ey}
+                                r="3.8"
+                                fill="none"
+                                stroke="#e11d48"
+                                strokeWidth="0.6"
+                              />
+                            )}
                             <circle
                               cx={ex}
                               cy={ey}
-                              r="1.4"
-                              fill="#e11d48"
+                              r={isActive ? 2.1 : 1.3}
+                              fill={isDone ? '#10b981' : '#e11d48'}
                               stroke="#ffffff"
-                              strokeWidth="0.4"
+                              strokeWidth="0.45"
                             />
+
+                            {/* Start Green Dot (with active highlight ring & number) */}
+                            {isActive && (
+                              <circle
+                                cx={sx}
+                                cy={sy}
+                                r={pulseErrorKind === 'start' ? '4.8' : '3.8'}
+                                fill="none"
+                                stroke={pulseErrorKind === 'start' ? '#f59e0b' : '#10b981'}
+                                strokeWidth="0.65"
+                              />
+                            )}
                             <circle
                               cx={sx}
                               cy={sy}
-                              r="2.4"
-                              fill="#059669"
+                              r={isActive ? 2.9 : 2.1}
+                              fill={isDone ? '#059669' : '#059669'}
                               stroke="#ffffff"
                               strokeWidth="0.5"
                             />
@@ -1238,11 +1476,11 @@ export default function LiveWritingStudentCard({
                               x={sx}
                               y={sy + 0.9}
                               textAnchor="middle"
-                              fontSize="2.5"
+                              fontSize={isActive ? '2.7' : '2.2'}
                               fontWeight="bold"
                               fill="#ffffff"
                             >
-                              {st.stepNumber}
+                              {isDone ? '✓' : st.stepNumber}
                             </text>
                           </g>
                         );
@@ -1354,6 +1592,25 @@ export default function LiveWritingStudentCard({
                       }}
                     />
                   </div>
+
+                  {typeof activeStepScore === 'number' && typeof activeAiScore === 'number' && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold">
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono tabular-nums">
+                        {language === 'th'
+                          ? `คะแนนขั้นตอน: ${activeStepScore}%`
+                          : language === 'en'
+                          ? `Steps Score: ${activeStepScore}%`
+                          : `درجة الالتزام بالخطوات: ${activeStepScore}%`}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono tabular-nums">
+                        {language === 'th'
+                          ? `คะแนนลายมือ AI: ${activeAiScore}%`
+                          : language === 'en'
+                          ? `Shape (AI): ${activeAiScore}%`
+                          : `تقييم الشكل AI: ${activeAiScore}%`}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {activeFeedbackDisplay && (

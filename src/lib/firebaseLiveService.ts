@@ -54,7 +54,8 @@ import {
   SpokePronunciationItem,
   SpokeWritingLesson,
   SpokeWritingStep,
-  SpokeDictationExercise
+  SpokeDictationExercise,
+  AutoCloseConfig
 } from '../types';
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
@@ -246,6 +247,25 @@ function sanitizeLocalizedBlock(raw: any): { ar: string; th: string; en: string 
   };
 }
 
+export const defaultAutoCloseConfig: AutoCloseConfig = {
+  enabled: true,
+  idleMinutes: 60,
+  warningMinutes: 5,
+  sendStudentTelegramOnAutoEnd: false,
+  notifyAdminTelegramOnAutoEnd: true,
+};
+
+function sanitizeAutoCloseConfig(raw: any): AutoCloseConfig {
+  const cfg = raw || {};
+  return {
+    enabled: cfg.enabled !== false,
+    idleMinutes: Math.max(5, Math.min(360, Number(cfg.idleMinutes || 60))),
+    warningMinutes: Math.max(1, Math.min(30, Number(cfg.warningMinutes || 5))),
+    sendStudentTelegramOnAutoEnd: Boolean(cfg.sendStudentTelegramOnAutoEnd),
+    notifyAdminTelegramOnAutoEnd: cfg.notifyAdminTelegramOnAutoEnd !== false,
+  };
+}
+
 function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
   const tg = raw?.telegram || {};
   const wt = raw?.warningTracker || {};
@@ -334,6 +354,11 @@ export const defaultLiveSessionState: LiveSessionState = {
   sessionPin: '1234',
   isProgramActive: false,
   programStartedAt: null,
+  lastAdminActivityAt: 0,
+  adminHeartbeatAt: 0,
+  autoCloseConfig: defaultAutoCloseConfig,
+  autoCloseReason: '',
+  autoClosedAt: 0,
   streamState: defaultLiveStreamConfig,
   subtitleState: defaultSubtitleState,
   accessMode: 'restricted',
@@ -390,6 +415,54 @@ export function getCachedLiveState(): LiveSessionState {
   return cachedState;
 }
 
+let lastTouchAdminMs = 0;
+
+export async function touchAdminActivity(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastTouchAdminMs < 12_000) return;
+  lastTouchAdminMs = now;
+  cachedState = { ...cachedState, lastAdminActivityAt: now };
+  try {
+    await updateDoc(LIVE_DOC_REF, {
+      lastAdminActivityAt: now,
+    });
+  } catch {}
+}
+
+export async function sendAdminHeartbeat(): Promise<void> {
+  const now = Date.now();
+  cachedState = { ...cachedState, adminHeartbeatAt: now };
+  try {
+    await updateDoc(LIVE_DOC_REF, {
+      adminHeartbeatAt: now,
+    });
+  } catch {}
+}
+
+export async function updateLiveAutoCloseConfig(
+  partial: Partial<AutoCloseConfig>
+): Promise<{ success: boolean; config?: AutoCloseConfig }> {
+  try {
+    const current = sanitizeAutoCloseConfig(cachedState.autoCloseConfig);
+    const merged = sanitizeAutoCloseConfig({ ...current, ...partial });
+    const now = Date.now();
+    await setDoc(
+      LIVE_DOC_REF,
+      {
+        autoCloseConfig: merged,
+        lastAdminActivityAt: now,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    cachedState = { ...cachedState, autoCloseConfig: merged, lastAdminActivityAt: now };
+    return { success: true, config: merged };
+  } catch (err) {
+    console.warn('Failed to update autoCloseConfig:', err);
+    return { success: false };
+  }
+}
+
 function mapFirestoreDocToLiveState(
   data: any,
   presenceDocs: PresenceDocRecord[]
@@ -409,6 +482,11 @@ function mapFirestoreDocToLiveState(
     sessionPin: data.sessionPin || '1234',
     isProgramActive: Boolean(data.isProgramActive),
     programStartedAt: typeof data.programStartedAt === 'number' ? data.programStartedAt : null,
+    lastAdminActivityAt: Number(data.lastAdminActivityAt || 0),
+    adminHeartbeatAt: Number(data.adminHeartbeatAt || 0),
+    autoCloseConfig: sanitizeAutoCloseConfig(data.autoCloseConfig),
+    autoCloseReason: String(data.autoCloseReason || ''),
+    autoClosedAt: Number(data.autoClosedAt || 0),
     accessMode: (data.accessMode as 'restricted' | 'open') || 'restricted',
     attendanceConfig: sanitizeAttendanceConfig(data.attendanceConfig),
     showLessonsListInRoom: Boolean(data.showLessonsListInRoom),
@@ -593,6 +671,10 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
       sessionPin: pin,
       isProgramActive: true,
       programStartedAt: now,
+      lastAdminActivityAt: now,
+      adminHeartbeatAt: now,
+      autoCloseReason: '',
+      autoClosedAt: 0,
       status: 'idle',
       connectedStudents: [],
       answersForCurrentQuestion: {},
@@ -618,11 +700,15 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
 }
 
 // Teacher ends program session (Kicks out students, marks program_ended, and resets active live exercise)
-export async function endLiveProgram(): Promise<{ success: boolean; state?: LiveSessionState }> {
+export async function endLiveProgram(reason = ''): Promise<{ success: boolean; state?: LiveSessionState }> {
   try {
+    const now = Date.now();
     const updatedState: Partial<LiveSessionState> = {
       isProgramActive: false,
       programStartedAt: null,
+      lastAdminActivityAt: now,
+      autoCloseReason: reason,
+      autoClosedAt: reason ? now : 0,
       status: 'program_ended',
       videoPlaying: false,
       connectedStudents: [],
@@ -944,6 +1030,7 @@ export async function initLiveSession(payload: {
 
     await updateDoc(LIVE_DOC_REF, {
       ...update,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -990,6 +1077,7 @@ export async function returnToLiveExplanation(payload?: {
     };
     await updateDoc(LIVE_DOC_REF, {
       ...update,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
     cachedState = { ...cachedState, ...update };
@@ -1027,6 +1115,7 @@ export async function triggerLiveQuestion(payload: {
 
     await updateDoc(LIVE_DOC_REF, {
       ...update,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -1334,6 +1423,7 @@ export async function revealLiveAnswer(): Promise<{ success: boolean; state?: Li
     await updateDoc(LIVE_DOC_REF, {
       status: 'revealed',
       videoPlaying: false,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
     cachedState = { ...cachedState, status: 'revealed', videoPlaying: false };
@@ -1358,6 +1448,7 @@ export async function resumeLiveVideo(): Promise<{ success: boolean; state?: Liv
 
     await updateDoc(LIVE_DOC_REF, {
       ...update,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -1871,6 +1962,7 @@ export async function toggleLiveVideoPlay(playing: boolean): Promise<{ success: 
     const update: any = {
       videoPlaying: playing,
       mode: 'video',
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     };
     if (playing) {
@@ -2079,6 +2171,7 @@ export async function updateLivePdfState({
 }): Promise<{ success: boolean; state?: LiveSessionState }> {
   try {
     const updatePayload: Record<string, any> = {
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     };
     if (showPdfInRoom !== undefined) updatePayload.showPdfInRoom = showPdfInRoom;
@@ -2182,6 +2275,7 @@ export async function openLiveQuizLobby(config: {
 
     await updateDoc(LIVE_DOC_REF, {
       quizState,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -2205,6 +2299,7 @@ export async function launchLiveQuizQuestions(): Promise<{ success: boolean }> {
 
     await updateDoc(LIVE_DOC_REF, {
       quizState: currentQuiz,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -2248,6 +2343,7 @@ export async function startLiveQuiz(config: {
 
     await updateDoc(LIVE_DOC_REF, {
       quizState,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -2278,6 +2374,7 @@ export async function launchActiveQuiz(): Promise<{ success: boolean }> {
 
     await updateDoc(LIVE_DOC_REF, {
       quizState: updatedQuiz,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -2690,6 +2787,7 @@ export async function updateLiveStreamState(
 
     await updateDoc(LIVE_DOC_REF, {
       streamState: merged,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
 
@@ -2747,6 +2845,7 @@ export async function updateLiveSubtitleState(
     };
     await updateDoc(LIVE_DOC_REF, {
       subtitleState: merged,
+      lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
     cachedState = { ...cachedState, subtitleState: merged };
@@ -3436,6 +3535,7 @@ export async function startOrUpdatePoll(params: {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
 
   return { success: true, roundId };
 }
@@ -3452,6 +3552,7 @@ export async function closeActivePoll(): Promise<{ success: boolean }> {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
   return { success: true };
 }
 
@@ -4034,6 +4135,7 @@ export async function startLiveMatchingExercise(params: {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
 
   return { success: true, roundId };
 }
@@ -4093,6 +4195,7 @@ export async function startLivePronunciationExercise(params: {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
 
   return { success: true, roundId };
 }
@@ -4152,6 +4255,7 @@ export async function startLiveWritingExercise(params: {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
 
   return { success: true, roundId };
 }
@@ -4213,6 +4317,7 @@ export async function startLiveDictationExercise(params: {
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
 
   return { success: true, roundId };
 }
@@ -4229,6 +4334,7 @@ export async function closeLiveMatchingExercise(): Promise<{ success: boolean }>
     updatedAt: Date.now(),
     serverUpdatedAt: serverTimestamp(),
   });
+  void touchAdminActivity(true);
   return { success: true };
 }
 
@@ -4278,6 +4384,8 @@ export async function submitLiveMatchingStudentResult(payload: {
   strokeAdviceLocalized?: string;
   repetitionsDetected?: number;
   requiredRepetitions?: number;
+  stepScore?: number;
+  aiScore?: number;
   engineUsed?: string;
   snapshotUrl?: string;
   snapshotPreview?: string;
@@ -4340,6 +4448,12 @@ export async function submitLiveMatchingStudentResult(payload: {
   }
   if (typeof payload.requiredRepetitions === 'number') {
     recordToSave.requiredRepetitions = payload.requiredRepetitions;
+  }
+  if (typeof payload.stepScore === 'number') {
+    recordToSave.stepScore = payload.stepScore;
+  }
+  if (typeof payload.aiScore === 'number') {
+    recordToSave.aiScore = payload.aiScore;
   }
   if (payload.engineUsed) recordToSave.engineUsed = String(payload.engineUsed);
   if (payload.snapshotUrl) recordToSave.snapshotUrl = payload.snapshotUrl;

@@ -22,6 +22,7 @@ export default async function handler(req: any, res: any) {
       imageBase64: body.imageBase64,
       imageMimeType: body.imageMimeType,
       lang: body.lang,
+      stepStats: body.stepStats || null,
     });
 
     if (!result.success) {

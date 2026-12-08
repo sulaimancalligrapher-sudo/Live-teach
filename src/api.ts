@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeDictationExercise, SpokeDictationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeDictationExercise, SpokeDictationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, GeminiUsageReportResponse, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -4414,10 +4414,20 @@ export async function evaluateWritingDrawingApi(payload: {
   imageBase64: string;
   imageMimeType?: string;
   lang?: 'ar' | 'th' | 'en';
+  stepStats?: {
+    hasSteps: boolean;
+    totalSteps: number;
+    completedSteps: number;
+    startViolations: number;
+    endViolations: number;
+    stepScore: number;
+  } | null;
 }): Promise<{
   success: boolean;
   evaluation?: {
     score: number;
+    aiScore?: number;
+    stepScore?: number;
     grade: string;
     gradeLocalized?: string;
     isMatch: boolean;
@@ -4728,6 +4738,53 @@ export async function fetchSessionAttendanceSheetApi(sessionId?: string): Promis
     return { success: false, data: [], message: err?.message || 'تعذر قراءة ورقة الحضور' };
   }
 }
+
+export async function fetchGeminiUsageReportApi(): Promise<GeminiUsageReportResponse> {
+  try {
+    const resp = await fetch('/api/gemini-usage', { method: 'GET' });
+    const json = await resp.json().catch(() => null);
+    if (!resp.ok || !json?.success) {
+      return {
+        success: false,
+        error: json?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return json as GeminiUsageReportResponse;
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر الاتصال بخادم مراقبة استهلاك Gemini',
+    };
+  }
+}
+
+export async function updateGeminiUsageSettingsApi(payload: {
+  planTier?: 'free' | 'paid';
+  dailyLimits?: Record<string, number>;
+  resetToday?: boolean;
+}): Promise<GeminiUsageReportResponse> {
+  try {
+    const resp = await fetch('/api/gemini-usage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = await resp.json().catch(() => null);
+    if (!resp.ok || !json?.success) {
+      return {
+        success: false,
+        error: json?.error || `HTTP ${resp.status}`,
+      };
+    }
+    return json as GeminiUsageReportResponse;
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'تعذر تحديث إعدادات حد الاستهلاك اليومي',
+    };
+  }
+}
+
 
 
 

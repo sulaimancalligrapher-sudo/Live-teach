@@ -15,6 +15,12 @@ import {
   evaluateWritingWithGemini,
   synthesizeSpeechWithGeminiAndFallback,
 } from "./api/_shared.ts";
+import {
+  recordGeminiApiCall,
+  recordGeminiCacheHit,
+  getGeminiUsageReport,
+  updateGeminiUsageSettings,
+} from "./api/_geminiUsage.ts";
 
 async function startServer() {
   const app = express();
@@ -1349,10 +1355,25 @@ async function startServer() {
             contents: `Translate the following educational text from Arabic to natural, idiomatic ${langName}. Return ONLY the direct translation text with no markdown, quotes, or conversational explanations:\n\n${text}`
           });
           const translated = (response.text || "").trim().replace(/^["']|["']$/g, '');
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: true,
+            statusCode: 200,
+            usageMetadata: (response as any)?.usageMetadata || null,
+          });
           if (translated && translated !== text) {
             return res.json({ success: true, translated, engine: 'gemini' });
           }
         } catch (apiErr: any) {
+          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: false,
+            statusCode: stCode,
+            errorMessage: String(apiErr?.message || apiErr || ''),
+          });
           console.warn("Gemini translate error, using fallback:", apiErr.message);
         }
       }
@@ -1393,6 +1414,13 @@ async function startServer() {
               responseMimeType: "application/json"
             }
           });
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: true,
+            statusCode: 200,
+            usageMetadata: (response as any)?.usageMetadata || null,
+          });
           const parsed = JSON.parse(cleanJsonText(response.text || "{}"));
           if (parsed.th || parsed.en) {
             return res.json({
@@ -1402,6 +1430,14 @@ async function startServer() {
             });
           }
         } catch (apiErr: any) {
+          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: false,
+            statusCode: stCode,
+            errorMessage: String(apiErr?.message || apiErr || ''),
+          });
           console.warn("Gemini live caption translation error:", apiErr.message);
         }
       }
@@ -1446,11 +1482,26 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
             contents: prompt,
             config: { responseMimeType: "application/json" }
           });
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: true,
+            statusCode: 200,
+            usageMetadata: (response as any)?.usageMetadata || null,
+          });
           const parsed = JSON.parse(cleanJsonText(response.text || "{}"));
           if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
             return res.json({ success: true, translations: parsed, engine: 'gemini' });
           }
         } catch (apiErr: any) {
+          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
+          recordGeminiApiCall({
+            model: "gemini-3.1-flash-lite",
+            feature: "translation",
+            success: false,
+            statusCode: stCode,
+            errorMessage: String(apiErr?.message || apiErr || ''),
+          });
           console.warn("Gemini batch translation error:", apiErr.message);
         }
       }
@@ -1505,8 +1556,9 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
 
       const cached = ttsCache.get(cacheKey);
       if (cached) {
-        // Refresh LRU order
+        // Refresh LRU order & count saved Gemini TTS request
         setTtsCache(cacheKey, cached);
+        recordGeminiCacheHit('tts');
         return res.json({ success: true, audioDataUrl: cached.audioDataUrl, source: cached.source, cached: true });
       }
 
@@ -1579,6 +1631,7 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
         imageBase64: body.imageBase64,
         imageMimeType: body.imageMimeType,
         lang: body.lang,
+        stepStats: body.stepStats || null,
       });
 
       if (!result.success) {
@@ -1601,6 +1654,241 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
       });
     }
   });
+
+  // Gemini API Usage & Quota Monitor Endpoints
+  app.get('/api/gemini-usage', async (_req, res) => {
+    try {
+      const report = await getGeminiUsageReport();
+      return res.json(report);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to load Gemini usage report',
+      });
+    }
+  });
+
+  app.post('/api/gemini-usage', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const updated = await updateGeminiUsageSettings({
+        planTier: body.planTier,
+        dailyLimits: body.dailyLimits,
+        resetToday: Boolean(body.resetToday),
+      });
+      return res.json(updated);
+    } catch (err: any) {
+      return res.status(500).json({
+        success: false,
+        error: err?.message || 'Failed to update Gemini usage settings',
+      });
+    }
+  });
+
+  // ==========================================
+  // --- SERVER-SIDE AUTO-CLOSE IDLE WATCHDOG ---
+  // ==========================================
+  function readServerFirebaseConfig(): { projectId: string; apiKey: string; databaseId: string } | null {
+    try {
+      const cfgPath = path.join(process.cwd(), 'firebase-applet-config.json');
+      if (!fs.existsSync(cfgPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      if (!parsed?.projectId || !parsed?.apiKey) return null;
+      return {
+        projectId: String(parsed.projectId),
+        apiKey: String(parsed.apiKey),
+        databaseId: String(parsed.firestoreDatabaseId || '(default)'),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function decodeFirestoreValue(val: any): any {
+    if (!val || typeof val !== 'object') return undefined;
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('stringValue' in val) return String(val.stringValue);
+    if ('nullValue' in val) return null;
+    if ('mapValue' in val) {
+      const out: Record<string, any> = {};
+      const fields = val.mapValue?.fields || {};
+      for (const [k, v] of Object.entries(fields)) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    }
+    if ('arrayValue' in val) {
+      const arr = val.arrayValue?.values || [];
+      return arr.map(decodeFirestoreValue);
+    }
+    return undefined;
+  }
+
+  let autoCloseCheckBusy = false;
+  const checkFirestoreProgramAutoClose = async () => {
+    if (autoCloseCheckBusy) return;
+    const fb = readServerFirebaseConfig();
+    if (!fb) return;
+    autoCloseCheckBusy = true;
+    try {
+      const baseDoc = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        fb.projectId
+      )}/databases/${encodeURIComponent(fb.databaseId)}/documents/live_sessions`;
+
+      const mainRes = await fetch(`${baseDoc}/main?key=${encodeURIComponent(fb.apiKey)}`);
+      if (!mainRes.ok) return;
+      const mainJson: any = await mainRes.json().catch(() => null);
+      const fields = mainJson?.fields;
+      if (!fields) return;
+
+      const isProgramActive = Boolean(decodeFirestoreValue(fields.isProgramActive));
+      if (!isProgramActive) return;
+
+      const autoCfg = decodeFirestoreValue(fields.autoCloseConfig) || {};
+      if (autoCfg.enabled === false) return;
+
+      const idleMinutes = Math.max(5, Number(autoCfg.idleMinutes || 60));
+      const warningMinutes = Math.max(1, Number(autoCfg.warningMinutes || 5));
+      const totalGraceMs = (idleMinutes + warningMinutes) * 60_000;
+
+      const now = Date.now();
+      const sessionId = String(decodeFirestoreValue(fields.sessionId) || '');
+      const sidMatch = /^live-(\d{10,})$/.exec(sessionId);
+      const parsedSidTs = sidMatch ? Number(sidMatch[1]) : 0;
+
+      const programStartedAt = Number(decodeFirestoreValue(fields.programStartedAt) || 0) || parsedSidTs;
+      const lastAdminActivityAt = Number(decodeFirestoreValue(fields.lastAdminActivityAt) || 0);
+      const adminHeartbeatAt = Number(decodeFirestoreValue(fields.adminHeartbeatAt) || 0);
+      const videoPlaying = Boolean(decodeFirestoreValue(fields.videoPlaying));
+      const streamState = decodeFirestoreValue(fields.streamState) || {};
+      const streamIsActive = Boolean(streamState.isActive);
+
+      // If video or live stream is running AND admin/display tab is still sending live heartbeats (< 5 min old), stay open
+      if ((videoPlaying || streamIsActive) && adminHeartbeatAt > 0 && now - adminHeartbeatAt <= 5 * 60_000) {
+        return;
+      }
+
+      const effectiveAliveAt = Math.max(lastAdminActivityAt, adminHeartbeatAt, programStartedAt);
+      if (!effectiveAliveAt || now - effectiveAliveAt < totalGraceMs) {
+        return;
+      }
+
+      // Idle threshold exceeded & admin screen closed/unreachable -> auto-close internally in Firestore
+      const maskParams = [
+        'isProgramActive',
+        'programStartedAt',
+        'status',
+        'videoPlaying',
+        'connectedStudents',
+        'answersForCurrentQuestion',
+        'currentQuestion',
+        'currentQuestionIndex',
+        'questionTriggeredAt',
+        'streamState.isActive',
+        'streamState.startedAt',
+        'autoCloseReason',
+        'autoClosedAt',
+        'presenceResetAt',
+      ]
+        .map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`)
+        .join('&');
+
+      const patchRes = await fetch(
+        `${baseDoc}/main?${maskParams}&key=${encodeURIComponent(fb.apiKey)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: {
+              isProgramActive: { booleanValue: false },
+              programStartedAt: { nullValue: null },
+              status: { stringValue: 'program_ended' },
+              videoPlaying: { booleanValue: false },
+              connectedStudents: { arrayValue: { values: [] } },
+              answersForCurrentQuestion: { mapValue: { fields: {} } },
+              currentQuestion: { nullValue: null },
+              currentQuestionIndex: { nullValue: null },
+              questionTriggeredAt: { nullValue: null },
+              streamState: {
+                mapValue: {
+                  fields: {
+                    isActive: { booleanValue: false },
+                    startedAt: { integerValue: '0' },
+                  },
+                },
+              },
+              autoCloseReason: { stringValue: 'idle_timeout_server' },
+              autoClosedAt: { integerValue: String(now) },
+              presenceResetAt: { integerValue: String(now) },
+            },
+          }),
+        }
+      );
+
+      if (patchRes.ok) {
+        console.log(`[AutoClose] Closed idle live program session (${sessionId}) after ${idleMinutes}+${warningMinutes}m inactivity.`);
+        // Also reset live_exercise to idle
+        await fetch(
+          `${baseDoc}/live_exercise?updateMask.fieldPaths=activeExercise.status&updateMask.fieldPaths=updatedAt&key=${encodeURIComponent(
+            fb.apiKey
+          )}`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fields: {
+                activeExercise: {
+                  mapValue: {
+                    fields: {
+                      status: { stringValue: 'idle' },
+                    },
+                  },
+                },
+                updatedAt: { integerValue: String(now) },
+              },
+            }),
+          }
+        ).catch(() => {});
+
+        // Sync in-memory server session & SSE clients
+        currentLiveSession.isProgramActive = false;
+        currentLiveSession.status = 'program_ended';
+        currentLiveSession.connectedStudents = [];
+        currentLiveSession.sessionPin = '';
+        saveBackup();
+        broadcastLiveState();
+
+        // Notify Admin on Telegram if configured
+        const notifyAdmin = autoCfg.notifyAdminTelegramOnAutoEnd !== false;
+        if (notifyAdmin) {
+          const attCfg = decodeFirestoreValue(fields.attendanceConfig) || {};
+          const webhookUrl = String(attCfg.spokeWebhookUrl || '').trim() || undefined;
+          const tgCfg = await resolveServerTelegramConfig(webhookUrl);
+          const targetAdmin = String(attCfg?.telegram?.adminChatId || tgCfg.adminChatId || '').trim();
+          if (tgCfg.botToken && targetAdmin) {
+            await sendDirectTelegramApi({
+              botToken: tgCfg.botToken,
+              chatId: targetAdmin,
+              message: `⏰ <b>تنبيه التقفيل التلقائي</b>\nتم إنهاء البرنامج المباشر وإغلاق دخول الطلاب تلقائياً لعدم وجود نشاط إداري لمدة ${idleMinutes} دقيقة (أو انقطاع الاتصال).`,
+            }).catch(() => {});
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('AutoClose server check warning:', err);
+    } finally {
+      autoCloseCheckBusy = false;
+    }
+  };
+
+  setTimeout(() => {
+    void checkFirestoreProgramAutoClose();
+  }, 15_000);
+  setInterval(() => {
+    void checkFirestoreProgramAutoClose();
+  }, 90_000);
 
 
   // Vite development middleware vs production static server

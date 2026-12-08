@@ -25,6 +25,8 @@ import {
   Plus,
   Languages,
   FileSpreadsheet,
+  Power,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   LiveAttendanceConfig,
@@ -50,9 +52,11 @@ import {
   testTelegramAdminApi,
 } from '../api';
 import {
+  defaultAutoCloseConfig,
   defaultLiveAttendanceConfig,
   subscribeToSessionAttendanceRecords,
   updateLiveAttendanceConfig,
+  updateLiveAutoCloseConfig,
 } from '../lib/firebaseLiveService';
 import {
   AttendanceRosterEntry,
@@ -119,6 +123,13 @@ export default function LiveAttendanceTelegramPanel({
   );
   const [draftMaxWarn, setDraftMaxWarn] = useState<string>(
     String(telegram.absenceMaxWarnings || 2)
+  );
+  const autoCloseCfg = sessionState?.autoCloseConfig || defaultAutoCloseConfig;
+  const [draftIdleMinutes, setDraftIdleMinutes] = useState<string>(
+    String(autoCloseCfg.idleMinutes ?? defaultAutoCloseConfig.idleMinutes)
+  );
+  const [draftWarningMinutes, setDraftWarningMinutes] = useState<string>(
+    String(autoCloseCfg.warningMinutes ?? defaultAutoCloseConfig.warningMinutes)
   );
   const buildInitialLocalizedDrafts = (): Record<
     TelegramTemplateKey,
@@ -193,6 +204,22 @@ export default function LiveAttendanceTelegramPanel({
     telegram.customEndAbsentTemplate,
     telegram.localizedTemplates,
   ]);
+
+  useEffect(() => {
+    setDraftIdleMinutes(String(autoCloseCfg.idleMinutes ?? defaultAutoCloseConfig.idleMinutes));
+    setDraftWarningMinutes(
+      String(autoCloseCfg.warningMinutes ?? defaultAutoCloseConfig.warningMinutes)
+    );
+  }, [autoCloseCfg.idleMinutes, autoCloseCfg.warningMinutes]);
+
+  const saveAutoClosePatch = async (patch: Partial<typeof defaultAutoCloseConfig>) => {
+    setIsSavingConfig(true);
+    try {
+      await updateLiveAutoCloseConfig(patch);
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -1657,6 +1684,120 @@ export default function LiveAttendanceTelegramPanel({
               className="w-4 h-4 accent-rose-500"
             />
           </label>
+
+          {/* 6) نظام التقفيل التلقائي عند الخمول أو انقطاع الكهرباء */}
+          <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-500/30 space-y-2.5 sm:col-span-2">
+            <label className="flex items-center justify-between gap-2 cursor-pointer">
+              <div>
+                <div className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Power className="w-3.5 h-3.5 text-indigo-500" />
+                  <span>6) التقفيل التلقائي للجلسة (عند الخمول أو انقطاع الكهرباء)</span>
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  يعتمد فقط على نشاط الإدارة والبث والفيديو (دخول الطلاب أو خروجهم لا يُبقي الجلسة مفتوحة). يظهر تنبيه عدّاد قبل الإنهاء، وإذا أُغلقت الشاشة أو انقطعت الكهرباء يُقفل داخلياً من الخادم.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={autoCloseCfg.enabled !== false}
+                onChange={(e) => saveAutoClosePatch({ enabled: e.target.checked })}
+                className="w-4 h-4 accent-indigo-600"
+              />
+            </label>
+
+            {autoCloseCfg.enabled !== false && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                  <span>مهلة الخمول قبل التنبيه:</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={480}
+                    value={draftIdleMinutes}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDraftIdleMinutes(val);
+                      const num = Number(val);
+                      if (Number.isFinite(num) && num >= 5) {
+                        if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+                        saveDebounceRef.current = setTimeout(() => {
+                          saveAutoClosePatch({ idleMinutes: Math.round(num) });
+                        }, 500);
+                      }
+                    }}
+                    onBlur={() => {
+                      const num = Math.max(5, Math.min(480, Math.round(Number(draftIdleMinutes) || 60)));
+                      setDraftIdleMinutes(String(num));
+                      if (num !== autoCloseCfg.idleMinutes) {
+                        saveAutoClosePatch({ idleMinutes: num });
+                      }
+                    }}
+                    className="w-16 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-center tabular-nums"
+                  />
+                  <span className="text-slate-500">دقيقة</span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                  <span>مهلة نافذة التحذير:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={draftWarningMinutes}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDraftWarningMinutes(val);
+                      const num = Number(val);
+                      if (Number.isFinite(num) && num >= 1) {
+                        if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+                        saveDebounceRef.current = setTimeout(() => {
+                          saveAutoClosePatch({ warningMinutes: Math.round(num) });
+                        }, 500);
+                      }
+                    }}
+                    onBlur={() => {
+                      const num = Math.max(1, Math.min(60, Math.round(Number(draftWarningMinutes) || 5)));
+                      setDraftWarningMinutes(String(num));
+                      if (num !== autoCloseCfg.warningMinutes) {
+                        saveAutoClosePatch({ warningMinutes: num });
+                      }
+                    }}
+                    className="w-16 px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-bold text-center tabular-nums"
+                  />
+                  <span className="text-slate-500">دقيقة</span>
+                </div>
+
+                <label className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <span>تنبيه المشرف في تيليغرام عند التقفيل التلقائي</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={autoCloseCfg.notifyAdminTelegramOnAutoEnd !== false}
+                    onChange={(e) =>
+                      saveAutoClosePatch({ notifyAdminTelegramOnAutoEnd: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-indigo-600"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                    إرسال رسائل الشكر والغياب للطلاب تلقائياً عند التقفيل
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(autoCloseCfg.sendStudentTelegramOnAutoEnd)}
+                    onChange={(e) =>
+                      saveAutoClosePatch({ sendStudentTelegramOnAutoEnd: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-indigo-600"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Manual Quick Actions & Custom Templates Toggle */}

@@ -14,13 +14,9 @@ export class LiveSocketClient {
   private reconnectTimeout: any = null;
   private isExplicitlyClosed = false;
   private pingInterval: any = null;
-  private hasFailedOnce = false;
 
   public connect(): Promise<boolean> {
     this.isExplicitlyClosed = false;
-    if (this.hasFailedOnce) {
-      return Promise.resolve(false);
-    }
 
     return new Promise((resolve) => {
       try {
@@ -31,7 +27,7 @@ export class LiveSocketClient {
         this.ws = new WebSocket(wsUrl);
 
         this.ws.onopen = () => {
-          this.hasFailedOnce = false;
+          console.log('Connected to Live WebSocket server');
           // Clear any pending reconnect
           if (this.reconnectTimeout) {
             clearTimeout(this.reconnectTimeout);
@@ -51,21 +47,28 @@ export class LiveSocketClient {
           try {
             const data: LiveMessage = JSON.parse(event.data);
             this.handlers.forEach((handler) => handler(data));
-          } catch {}
+          } catch (e) {
+            console.error('Error parsing live WS message:', e);
+          }
         };
 
         this.ws.onclose = () => {
           if (this.pingInterval) clearInterval(this.pingInterval);
+          if (!this.isExplicitlyClosed) {
+            console.log('WS disconnected, attempting reconnect in 2s...');
+            this.reconnectTimeout = setTimeout(() => {
+              this.connect();
+            }, 2000);
+          }
           resolve(false);
         };
 
-        this.ws.onerror = () => {
-          this.hasFailedOnce = true;
-          this.isExplicitlyClosed = true;
+        this.ws.onerror = (err) => {
+          console.error('Live WS error:', err);
           resolve(false);
         };
-      } catch {
-        this.hasFailedOnce = true;
+      } catch (err) {
+        console.error('Failed to initiate WS connection:', err);
         resolve(false);
       }
     });
@@ -74,6 +77,13 @@ export class LiveSocketClient {
   public send(type: string, payload?: any) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type, payload }));
+    } else {
+      console.warn('Cannot send message, WS not open. Trying to reconnect...');
+      this.connect().then(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type, payload }));
+        }
+      });
     }
   }
 

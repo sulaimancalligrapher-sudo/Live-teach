@@ -55,9 +55,6 @@ export async function uploadPdfToServer(id: string, name: string, buffer: ArrayB
       if (res.ok) {
         return true;
       }
-      if (res.status === 404 || res.status === 405) {
-        return false;
-      }
     } catch (directErr) {
       console.warn('Direct binary PDF upload attempt failed, trying base64 fallback:', directErr);
     }

@@ -1043,6 +1043,23 @@ export async function initLiveSession(payload: {
       updatedAt: serverTimestamp(),
     });
 
+    // Also inform server of lesson init
+    try {
+      await fetch('/api/live/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lessonTitle: payload.lessonTitle,
+          videoUrl: payload.videoUrl,
+          mode: targetMode,
+          explanationText: payload.explanationText,
+          timeLimit: payload.timeLimit,
+          showResult: payload.showResult,
+          sessionPin: pin,
+        })
+      });
+    } catch {}
+
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
   } catch (error: any) {
@@ -1140,6 +1157,21 @@ export async function triggerLiveQuestion(payload: {
       lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
+
+    // Notify server as well
+    try {
+      await fetch('/api/live/trigger-question', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          questionIndex: payload.questionIndex,
+          question: payload.question,
+          timeLimit: payload.timeLimit,
+          showResult: payload.showResult,
+          channel: targetChannel,
+        })
+      });
+    } catch {}
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1280,6 +1312,22 @@ export async function submitLiveAnswer(payload: {
       updatedAt: serverTimestamp(),
     });
 
+    // Also forward to server
+    try {
+      await fetch('/api/live/submit-answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: cleanUser,
+          sheetNumber: cleanSheet,
+          answer: payload.answer,
+          questionIndex: payload.questionIndex,
+          isCorrect: payload.isCorrect,
+          channel: targetChannel,
+        })
+      });
+    } catch {}
+
     cachedState = { 
       ...state, 
       answersForCurrentQuestion: currentAnswers, 
@@ -1340,6 +1388,17 @@ export async function clearLiveDirectLessonAnswers(lessonTitle?: string): Promis
       updatedAt: serverTimestamp(),
     });
 
+    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
+    try {
+      await fetch('/api/live/reset-channel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'direct', lessonTitle: targetTitle })
+      });
+    } catch (apiErr) {
+      console.warn('Failed to call server reset-channel:', apiErr);
+    }
+
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
   } catch (error: any) {
@@ -1391,6 +1450,17 @@ export async function clearLiveVideoLessonAnswers(lessonTitle?: string): Promise
       ...update,
       updatedAt: serverTimestamp(),
     });
+
+    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
+    try {
+      await fetch('/api/live/reset-channel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'video', lessonTitle: targetTitle })
+      });
+    } catch (apiErr) {
+      console.warn('Failed to call server reset-channel for video:', apiErr);
+    }
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1482,6 +1552,15 @@ export async function resetLiveSession(): Promise<{ success: boolean; state?: Li
       ...freshState,
       updatedAt: serverTimestamp(),
     });
+
+    // ⚡ Clear server RAM and wipe backup file completely
+    try {
+      await fetch('/api/live/reset-channel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: 'all' })
+      });
+    } catch {}
 
     cachedState = freshState;
     return { success: true, state: cachedState };

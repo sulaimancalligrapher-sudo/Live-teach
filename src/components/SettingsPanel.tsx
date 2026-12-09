@@ -12,6 +12,8 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
   const [url, setUrl] = useState(getWebAppUrl());
   const [corrSheetId, setCorrSheetId] = useState(() => localStorage.getItem('correctionSheetId') || '14x9TWKZ3LUjyhHiw9tWVua7r3mbt1WGsM-vQ0a06EL4');
   const [copied, setCopied] = useState(false);
+  const [copiedSpoke2, setCopiedSpoke2] = useState(false);
+  const [showSpoke2Code, setShowSpoke2Code] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
@@ -57,6 +59,74 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
     navigator.clipboard.writeText(code);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const spoke2ArchiveCode = `// أضف هذا الشرط داخل doPost(e) في مشروع spoke-2:
+// if (action === 'archive_live_attendance') {
+//   return ContentService.createTextOutput(JSON.stringify(receiveLiveAttendanceArchive(payload)))
+//     .setMimeType(ContentService.MimeType.JSON);
+// }
+
+function receiveLiveAttendanceArchive(payload) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var targetName = String((payload && payload.sheetName) || 'سجل_الحضور_المباشر').trim();
+    var sheet = ss.getSheetByName(targetName);
+    var headers = [
+      'تاريخ الترحيل', 'اسم الدورة', 'التاريخ', 'معرف الجلسة', 'المصدر',
+      'البرنامج', 'الفصل', 'رقم الطالب', 'اسم الطالب', 'حالة الحضور',
+      'وقت الحضور', 'عدد التمارين المحلولة', 'متوسط الدرجة (%)', 'التقييم النهائي',
+      'تفاصيل الدرجات والإجابات', 'حالة إرسال تيليغرام',
+      'الأسئلة المباشرة', 'أسئلة الفيديو', 'تحدي الكويز', 'الناتج النهائي'
+    ];
+    if (!sheet) {
+      sheet = ss.insertSheet(targetName);
+      sheet.setRightToLeft(true);
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold').setBackground('#e0f2fe');
+      sheet.setFrozenRows(1);
+    }
+    var records = (payload && Array.isArray(payload.records)) ? payload.records : [];
+    var archivedAt = String((payload && payload.archivedAt) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd HH:mm:ss'));
+    var courseLabel = String((payload && payload.courseLabel) || '');
+    if (records.length === 0) {
+      return { success: true, count: 0, sheetName: targetName, message: 'لا توجد صفوف للترحيل' };
+    }
+    var rows = records.map(function(r) {
+      return [
+        archivedAt,
+        courseLabel,
+        String(r.dateStr || ''),
+        String(r.sessionId || ''),
+        String(r.rosterSource || ''),
+        String(r.programName || ''),
+        String(r.classroomName || ''),
+        String(r.studentId || ''),
+        String(r.studentName || ''),
+        String(r.status || 'غائب'),
+        String(r.joinedTimeStr || ''),
+        Number(r.exercisesSolvedCount || 0),
+        (r.averageScore !== null && r.averageScore !== undefined && r.averageScore !== '') ? Number(r.averageScore) : '',
+        String(r.finalEvaluation || ''),
+        String(r.answersDetails || ''),
+        String(r.telegramStatus || ''),
+        String(r.directQuestionsSummary || ''),
+        String(r.videoQuestionsSummary || ''),
+        String(r.quizSummary || ''),
+        String(r.finalResultSummary || '')
+      ];
+    });
+    var startRow = Math.max(2, sheet.getLastRow() + 1);
+    sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
+    return { success: true, count: rows.length, sheetName: targetName, message: 'تم ترحيل ' + rows.length + ' سجل إلى ' + targetName };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}`;
+
+  const copySpoke2Code = () => {
+    navigator.clipboard.writeText(spoke2ArchiveCode);
+    setCopiedSpoke2(true);
+    setTimeout(() => setCopiedSpoke2(false), 2000);
   };
 
   return (
@@ -207,7 +277,7 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
               </div>
               <div className="text-right">
                 <h4 className="text-xs font-bold text-slate-200">كود Apps Script المطور بالكامل</h4>
-                <p className="text-[10px] text-slate-500 mt-0.5">جاهز للنسخ المباشر ويدعم الـ React API بالكامل</p>
+                <p className="text-[10px] text-slate-500 mt-0.5">جاهز للنسخ المباشر ويدعم الأرشفة والتنظيف والـ React API</p>
               </div>
             </div>
             <button
@@ -230,6 +300,49 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
                 </>
               )}
             </button>
+          </div>
+
+          {/* Spoke-2 Receiver Snippet Card */}
+          <div className="mt-3 bg-slate-950 border border-sky-500/30 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="text-right">
+                <h4 className="text-xs font-bold text-sky-300">
+                  كود استقبال الترحيل في مشروع spoke-2 (ورقة: سجل_الحضور_المباشر)
+                </h4>
+                <p className="text-[10px] text-slate-400 mt-0.5">
+                  أضفه داخل ملف Apps Script في مشروع spoke-2 لإنشاء ورقة سجل_الحضور_المباشر واستقبال الصفوف تلقائياً.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setShowSpoke2Code((v) => !v)}
+                  className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold cursor-pointer"
+                >
+                  {showSpoke2Code ? 'إخفاء الكود' : 'عرض الكود'}
+                </button>
+                <button
+                  type="button"
+                  onClick={copySpoke2Code}
+                  className={`flex-1 sm:flex-none px-4 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                    copiedSpoke2
+                      ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-400'
+                      : 'bg-sky-500 text-slate-950 hover:bg-sky-400 active:scale-95'
+                  }`}
+                >
+                  {copiedSpoke2 ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedSpoke2 ? 'تم نسخ كود spoke-2!' : 'نسخ كود spoke-2'}</span>
+                </button>
+              </div>
+            </div>
+            {showSpoke2Code && (
+              <pre
+                dir="ltr"
+                className="text-[11px] font-mono bg-slate-900/90 border border-slate-800 rounded-xl p-3 text-slate-200 overflow-x-auto max-h-56 leading-relaxed"
+              >
+                {spoke2ArchiveCode}
+              </pre>
+            )}
           </div>
         </div>
       </motion.div>
@@ -421,6 +534,10 @@ function doGet(e) {
       response = setupAttendanceSheet();
     } else if (action === 'getSessionAttendanceRecords') {
       response = getSessionAttendanceRecords(e.parameter.sessionId || '');
+    } else if (action === 'prepareAttendanceForArchive') {
+      response = prepareAttendanceForArchive();
+    } else if (action === 'getAttendanceArchiveRecords') {
+      response = getAttendanceArchiveRecords();
     } else if (action === 'simulateTelegramWebhook') {
       var sheetNum = (e.parameter && e.parameter.sheetNumber) ? e.parameter.sheetNumber : '222';
       var simUpdate = {
@@ -611,6 +728,14 @@ function doPost(e) {
       response = finalizeSessionAttendance(payload);
     } else if (action === 'getSessionAttendanceRecords') {
       response = getSessionAttendanceRecords(payload.sessionId || '');
+    } else if (action === 'prepareAttendanceForArchive') {
+      response = prepareAttendanceForArchive(payload);
+    } else if (action === 'archiveAttendanceToSheet') {
+      response = archiveAttendanceToSheet(payload);
+    } else if (action === 'clearCourseSheetsAfterArchive') {
+      response = clearCourseSheetsAfterArchive(payload);
+    } else if (action === 'getAttendanceArchiveRecords') {
+      response = getAttendanceArchiveRecords(payload);
     } else if (action === 'translateBatch') {
       response = translateBatchGas(payload.items || []);
     } else if (action === 'translateLiveCaption') {
@@ -5311,6 +5436,404 @@ function getSessionAttendanceRecords(sessionId) {
     return { success: true, data: list };
   } catch (err) {
     return { success: false, message: err.message };
+  }
+}
+
+// ==========================================
+// 11. أرشفة الحضور وتفريغ أوراق الدورة الجديدة
+// ==========================================
+
+function getOrCreateArchiveAttendanceSheet() {
+  var ss = getSpreadsheet();
+  var sheet = ss.getSheetByName('أرشيف_الحضور');
+  var headers = [
+    'تاريخ الأرشفة',
+    'اسم الدورة / الأرشيف',
+    'التاريخ',
+    'معرف الجلسة',
+    'المصدر',
+    'البرنامج',
+    'الفصل',
+    'رقم الطالب',
+    'اسم الطالب',
+    'حالة الحضور',
+    'وقت الحضور',
+    'عدد التمارين المحلولة',
+    'متوسط الدرجة (%)',
+    'التقييم النهائي',
+    'تفاصيل الدرجات والإجابات',
+    'حالة إرسال تيليغرام',
+    'الأسئلة المباشرة',
+    'أسئلة الفيديو',
+    'تحدي الكويز',
+    'الناتج النهائي'
+  ];
+  if (!sheet) {
+    sheet = ss.insertSheet('أرشيف_الحضور');
+    sheet.setRightToLeft(true);
+    sheet.getRange(1, 1, 1, headers.length)
+      .setValues([headers])
+      .setFontWeight('bold')
+      .setBackground('#fef3c7');
+    sheet.setFrozenRows(1);
+    sheet.setColumnWidth(1, 155);
+    sheet.setColumnWidth(2, 185);
+    sheet.setColumnWidth(8, 100);
+    sheet.setColumnWidth(9, 200);
+    sheet.setColumnWidth(15, 340);
+    sheet.setColumnWidth(17, 220);
+    sheet.setColumnWidth(18, 220);
+    sheet.setColumnWidth(19, 220);
+    sheet.setColumnWidth(20, 210);
+  }
+  return sheet;
+}
+
+function buildSheetAnswersSummaryMap_(sheetNames) {
+  var ss = getSpreadsheet();
+  var byId = {};
+  var byName = {};
+  var sheet = null;
+  for (var s = 0; s < sheetNames.length; s++) {
+    sheet = ss.getSheetByName(sheetNames[s]);
+    if (sheet) break;
+  }
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return { byId: byId, byName: byName };
+  }
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastCol < 5) return { byId: byId, byName: byName };
+
+  var headerRow = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var rows = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+
+  for (var r = 0; r < rows.length; r++) {
+    var row = rows[r];
+    var stId = String(row[1] || '').trim();
+    var stName = String(row[2] || '').trim();
+    var lesson = String(row[3] || '').trim() || 'درس';
+    if (!stId && !stName) continue;
+
+    var correctCount = 0;
+    var gradedCount = 0;
+    var ansParts = [];
+    for (var c = 4; c < lastCol; c++) {
+      var val = String(row[c] === null || row[c] === undefined ? '' : row[c]).trim();
+      if (!val) continue;
+      var qLabel = String(headerRow[c] || ('س' + (c - 3))).trim();
+      if (val === 'صح') {
+        correctCount++;
+        gradedCount++;
+      } else if (val === 'خطأ') {
+        gradedCount++;
+      }
+      ansParts.push(qLabel + ': ' + val);
+    }
+    if (ansParts.length === 0) continue;
+
+    var line = lesson + ' — ';
+    if (gradedCount > 0) {
+      var pct = Math.round((correctCount / gradedCount) * 100);
+      line += correctCount + '/' + gradedCount + ' (' + pct + '%) | ';
+    }
+    line += ansParts.join('، ');
+
+    if (stId) {
+      if (!byId[stId]) byId[stId] = [];
+      byId[stId].push(line);
+    }
+    var nName = normalizeAttendanceTextGas(stName);
+    if (nName) {
+      if (!byName[nName]) byName[nName] = [];
+      byName[nName].push(line);
+    }
+  }
+
+  return { byId: byId, byName: byName };
+}
+
+function prepareAttendanceForArchive(payload) {
+  try {
+    var sheet = findAttendanceSheet();
+    if (!sheet || sheet.getLastRow() <= 1) {
+      return {
+        success: true,
+        count: 0,
+        records: [],
+        message: 'ورقة الحضور فارغة حالياً ولا توجد صفوف للترحيل.'
+      };
+    }
+
+    var directMap = buildSheetAnswersSummaryMap_(['Answers-Live', 'Answers_Live']);
+    var videoMap = buildSheetAnswersSummaryMap_(['Answers-T', 'Answers_T']);
+    var quizMap = buildSheetAnswersSummaryMap_(['Answers-Qui', 'Answers_Qui', 'AnswersQui']);
+
+    var lastRow = sheet.getLastRow();
+    var numCols = Math.max(18, sheet.getLastColumn());
+    var vals = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    var records = [];
+    var updatedSheetAny = false;
+
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      var stId = String(r[5] || '').trim();
+      var stName = String(r[6] || '').trim();
+      if (!stId && !stName) continue;
+
+      var normName = normalizeAttendanceTextGas(stName);
+      var directText = String(r[14] || '').trim();
+      var videoText = String(r[15] || '').trim();
+      var quizText = String(r[16] || '').trim();
+      var finalText = String(r[17] || '').trim();
+
+      var directFromSheet = ((stId && directMap.byId[stId]) || (normName && directMap.byName[normName]) || []).join(' || ');
+      var videoFromSheet = ((stId && videoMap.byId[stId]) || (normName && videoMap.byName[normName]) || []).join(' || ');
+      var quizFromSheet = ((stId && quizMap.byId[stId]) || (normName && quizMap.byName[normName]) || []).join(' || ');
+
+      if (directFromSheet && (!directText || directFromSheet.length > directText.length)) {
+        directText = directText ? (directText + ' || ' + directFromSheet) : directFromSheet;
+        if (directText.indexOf(directFromSheet) !== -1 && String(r[14] || '').trim() === directFromSheet) {
+          directText = directFromSheet;
+        }
+        r[14] = directText;
+        updatedSheetAny = true;
+      }
+      if (videoFromSheet && (!videoText || videoFromSheet.length > videoText.length)) {
+        videoText = videoText ? (videoText + ' || ' + videoFromSheet) : videoFromSheet;
+        if (String(r[15] || '').trim() === videoFromSheet) {
+          videoText = videoFromSheet;
+        }
+        r[15] = videoText;
+        updatedSheetAny = true;
+      }
+      if (quizFromSheet && (!quizText || quizFromSheet.length > quizText.length)) {
+        quizText = quizText ? (quizText + ' || ' + quizFromSheet) : quizFromSheet;
+        if (String(r[16] || '').trim() === quizFromSheet) {
+          quizText = quizFromSheet;
+        }
+        r[16] = quizText;
+        updatedSheetAny = true;
+      }
+
+      if (!finalText) {
+        var stStatus = String(r[7] || 'غائب').trim();
+        var rawAvgScore = r[10];
+        var evalTxt = String(r[11] || '').trim();
+        if (stStatus !== 'حاضر') {
+          finalText = 'غائب';
+        } else if (rawAvgScore !== '' && rawAvgScore !== null && rawAvgScore !== undefined) {
+          finalText = rawAvgScore + '%' + (evalTxt ? ' — ' + evalTxt : '');
+        } else {
+          finalText = evalTxt || 'حاضر';
+        }
+        r[17] = finalText;
+        updatedSheetAny = true;
+      }
+
+      var rawAvg = r[10];
+      records.push({
+        dateStr: String(r[0] || ''),
+        sessionId: String(r[1] || ''),
+        rosterSource: String(r[2] || ''),
+        programName: String(r[3] || ''),
+        classroomName: String(r[4] || ''),
+        studentId: stId,
+        studentName: stName,
+        status: String(r[7] || 'غائب') === 'حاضر' ? 'حاضر' : 'غائب',
+        joinedTimeStr: String(r[8] || ''),
+        exercisesSolvedCount: Number(r[9] || 0),
+        averageScore: rawAvg !== '' && rawAvg !== null && rawAvg !== undefined ? Number(rawAvg) : null,
+        finalEvaluation: String(r[11] || ''),
+        answersDetails: String(r[12] || ''),
+        telegramStatus: String(r[13] || ''),
+        directQuestionsSummary: directText,
+        videoQuestionsSummary: videoText,
+        quizSummary: quizText,
+        finalResultSummary: finalText
+      });
+    }
+
+    if (updatedSheetAny && (!payload || payload.writeBackSummaries !== false)) {
+      var sliceCols = [];
+      for (var k = 0; k < vals.length; k++) {
+        sliceCols.push([vals[k][14] || '', vals[k][15] || '', vals[k][16] || '', vals[k][17] || '']);
+      }
+      sheet.getRange(2, 15, sliceCols.length, 4).setValues(sliceCols);
+    }
+
+    return {
+      success: true,
+      count: records.length,
+      records: records,
+      message: 'تم تجهيز ' + records.length + ' سجل مع خلاصة الأوراق الثلاث.'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function archiveAttendanceToSheet(payload) {
+  try {
+    var sourceSheet = findAttendanceSheet();
+    var archiveSheet = getOrCreateArchiveAttendanceSheet();
+    var archivedAt = String((payload && payload.archivedAt) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd HH:mm:ss'));
+    var courseLabel = String((payload && payload.courseLabel) || ('دورة ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd'))).trim();
+
+    if (!sourceSheet || sourceSheet.getLastRow() <= 1) {
+      return { success: true, archivedCount: 0, message: 'ورقة الحضور فارغة ولا توجد صفوف للأرشفة.' };
+    }
+
+    var lastRow = sourceSheet.getLastRow();
+    var vals = sourceSheet.getRange(2, 1, lastRow - 1, Math.max(18, sourceSheet.getLastColumn())).getValues();
+    var archiveRows = [];
+    for (var i = 0; i < vals.length; i++) {
+      var r = vals[i];
+      if (!String(r[5] || '').trim() && !String(r[6] || '').trim()) continue;
+      archiveRows.push([
+        archivedAt,
+        courseLabel,
+        r[0] || '',
+        r[1] || '',
+        r[2] || '',
+        r[3] || '',
+        r[4] || '',
+        r[5] || '',
+        r[6] || '',
+        r[7] || '',
+        r[8] || '',
+        r[9] !== '' && r[9] !== null && r[9] !== undefined ? Number(r[9]) : 0,
+        r[10] !== '' && r[10] !== null && r[10] !== undefined ? Number(r[10]) : '',
+        r[11] || '',
+        r[12] || '',
+        r[13] || '',
+        r[14] || '',
+        r[15] || '',
+        r[16] || '',
+        r[17] || ''
+      ]);
+    }
+
+    if (archiveRows.length > 0) {
+      var startRow = Math.max(2, archiveSheet.getLastRow() + 1);
+      archiveSheet.getRange(startRow, 1, archiveRows.length, 20).setValues(archiveRows);
+    }
+
+    return {
+      success: true,
+      archivedCount: archiveRows.length,
+      courseLabel: courseLabel,
+      archivedAt: archivedAt,
+      message: 'تمت أرشفة ' + archiveRows.length + ' سجل في ورقة (أرشيف_الحضور) بنجاح.'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function clearCourseSheetsAfterArchive(payload) {
+  try {
+    if (!payload || payload.confirmClear !== true) {
+      return { success: false, message: 'يلزم تأكيد المسح قبل تنفيذ التفريغ.' };
+    }
+    var ss = getSpreadsheet();
+    var targetGroups = [
+      ['الحضور', 'Live-Attendance'],
+      ['Live-Exercises-Results', 'Live_Exercises_Results'],
+      ['Votes-Results', 'Votes_Results', 'Votes'],
+      ['Answers-T', 'Answers_T'],
+      ['Answers-Live', 'Answers_Live'],
+      ['Answers-Qui', 'Answers_Qui', 'AnswersQui']
+    ];
+
+    var clearedSummary = [];
+    for (var g = 0; g < targetGroups.length; g++) {
+      var candidates = targetGroups[g];
+      var targetSheet = null;
+      for (var c = 0; c < candidates.length; c++) {
+        targetSheet = ss.getSheetByName(candidates[c]);
+        if (targetSheet) break;
+      }
+      if (!targetSheet) continue;
+      var lastRow = targetSheet.getLastRow();
+      var lastCol = Math.max(1, targetSheet.getLastColumn());
+      if (lastRow > 1) {
+        targetSheet.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+        clearedSummary.push(targetSheet.getName() + ' (' + (lastRow - 1) + ' صف)');
+      } else {
+        clearedSummary.push(targetSheet.getName() + ' (فارغة)');
+      }
+    }
+
+    return {
+      success: true,
+      clearedSheets: clearedSummary,
+      message: 'تم مسح بيانات الدورة من الأوراق الست مع الحفاظ على العناوين بنجاح.'
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+function getAttendanceArchiveRecords(payload) {
+  try {
+    var ss = getSpreadsheet();
+    var sheet = ss.getSheetByName('أرشيف_الحضور');
+    if (!sheet) {
+      return { success: true, data: [], courses: [], sheetMissing: true };
+    }
+    var lastRow = sheet.getLastRow();
+    if (lastRow <= 1) {
+      return { success: true, data: [], courses: [] };
+    }
+    var numCols = Math.max(20, sheet.getLastColumn());
+    var vals = sheet.getRange(2, 1, lastRow - 1, numCols).getValues();
+    var filterCourse = String((payload && payload.courseLabel) || '').trim();
+    var list = [];
+    var courseSet = {};
+
+    for (var i = vals.length - 1; i >= 0; i--) {
+      var r = vals[i];
+      var courseLabel = String(r[1] || '').trim() || 'دورة غير مسماة';
+      courseSet[courseLabel] = true;
+      if (filterCourse && filterCourse !== 'ALL' && courseLabel !== filterCourse) continue;
+      var stId = String(r[7] || '').trim();
+      var stName = String(r[8] || '').trim();
+      if (!stId && !stName) continue;
+      var rawAvg = r[12];
+      list.push({
+        archiveId: 'arch_' + (i + 2) + '_' + stId,
+        rowIndex: i + 2,
+        archivedAt: String(r[0] || ''),
+        courseLabel: courseLabel,
+        dateStr: String(r[2] || ''),
+        sessionId: String(r[3] || ''),
+        rosterSource: String(r[4] || ''),
+        programName: String(r[5] || ''),
+        classroomName: String(r[6] || ''),
+        studentId: stId,
+        studentName: stName,
+        status: String(r[9] || 'غائب') === 'حاضر' ? 'حاضر' : 'غائب',
+        joinedTimeStr: String(r[10] || ''),
+        exercisesSolvedCount: Number(r[11] || 0),
+        averageScore: rawAvg !== '' && rawAvg !== null && rawAvg !== undefined ? Number(rawAvg) : null,
+        finalEvaluation: String(r[13] || ''),
+        answersDetails: String(r[14] || ''),
+        telegramStatus: String(r[15] || ''),
+        directQuestionsSummary: String(r[16] || ''),
+        videoQuestionsSummary: String(r[17] || ''),
+        quizSummary: String(r[18] || ''),
+        finalResultSummary: String(r[19] || '')
+      });
+    }
+
+    return {
+      success: true,
+      data: list,
+      courses: Object.keys(courseSet)
+    };
+  } catch (err) {
+    return { success: false, data: [], courses: [], message: err.message };
   }
 }
 `;

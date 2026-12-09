@@ -1367,5 +1367,59 @@ export interface GeminiUsageReportResponse {
   error?: string;
 }
 
+// ==========================================
+// --- COURSE ARCHIVE & CLEAN RESET ---
+// ==========================================
+
+export interface AttendanceArchiveRecord {
+  archiveId: string;
+  rowIndex?: number;
+  archivedAt: string;       // Col 1 in أرشيف_الحضور
+  courseLabel: string;      // Col 2 in أرشيف_الحضور
+  dateStr: string;          // Col 3
+  sessionId: string;        // Col 4
+  rosterSource: string;     // Col 5
+  programName: string;      // Col 6
+  classroomName: string;    // Col 7
+  studentId: string;        // Col 8
+  studentName: string;      // Col 9
+  status: 'حاضر' | 'غائب' | string; // Col 10
+  joinedTimeStr: string;    // Col 11
+  exercisesSolvedCount: number; // Col 12
+  averageScore: number | null;  // Col 13
+  finalEvaluation: string;  // Col 14
+  answersDetails: string;   // Col 15
+  telegramStatus: string;   // Col 16
+  directQuestionsSummary: string; // Col 17 (الأسئلة المباشرة - Answers-Live)
+  videoQuestionsSummary: string;  // Col 18 (أسئلة الفيديو - Answers-T)
+  quizSummary: string;            // Col 19 (تحدي الكويز - Answers-Qui)
+  finalResultSummary: string;     // Col 20 (الناتج النهائي)
+}
+
+export type ArchiveCourseStepKey =
+  | 'prepare_summaries'
+  | 'sync_spoke2'
+  | 'archive_sheet'
+  | 'clear_sheets'
+  | 'cleanup_firestore';
+
+export type ArchiveCourseStepState = 'pending' | 'running' | 'done' | 'skipped' | 'error';
+
+export interface ArchiveCourseStepProgress {
+  key: ArchiveCourseStepKey;
+  label: string;
+  status: ArchiveCourseStepState;
+  detail?: string;
+}
+
+export interface ArchiveCourseOptions {
+  courseLabel: string;
+  enableSpoke2Sync: boolean;
+  enableSheetArchive: boolean;
+  enableSheetClear: boolean;
+  enableFirestoreCleanup: boolean;
+  startFromStep?: ArchiveCourseStepKey;
+}
+
 
 

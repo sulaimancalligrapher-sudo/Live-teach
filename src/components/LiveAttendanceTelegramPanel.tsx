@@ -27,7 +27,9 @@ import {
   FileSpreadsheet,
   Power,
   ShieldCheck,
+  Archive,
 } from 'lucide-react';
+import ArchiveAndCleanModal from './ArchiveAndCleanModal';
 import {
   LiveAttendanceConfig,
   LiveAttendanceRecord,
@@ -110,6 +112,7 @@ export default function LiveAttendanceTelegramPanel({
   }>({ loaded: false, hasBotToken: true });
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [showArchiveModal, setShowArchiveModal] = useState(false);
 
   // Local draft inputs to prevent per-keystroke Firestore writes
   const [draftProgramFilter, setDraftProgramFilter] = useState(
@@ -1304,19 +1307,30 @@ export default function LiveAttendanceTelegramPanel({
             {showAttendanceSheetBox ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
           </button>
 
-          <button
-            type="button"
-            disabled={isSyncingAttendanceSheet}
-            onClick={handleManualSyncAttendanceSheet}
-            className="px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            {isSyncingAttendanceSheet ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
-            )}
-            <span>تهيئة / مزامنة ورقة (الحضور)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={isSyncingAttendanceSheet}
+              onClick={handleManualSyncAttendanceSheet}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {isSyncingAttendanceSheet ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>تهيئة / مزامنة ورقة (الحضور)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowArchiveModal(true)}
+              className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-black flex items-center gap-1.5 cursor-pointer transition"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>ترحيل وأرشفة وتنظيف الدورة</span>
+            </button>
+          </div>
         </div>
 
         {showAttendanceSheetBox && (
@@ -2278,6 +2292,16 @@ export default function LiveAttendanceTelegramPanel({
           </div>
         )}
       </div>
+
+      <ArchiveAndCleanModal
+        isOpen={showArchiveModal}
+        onClose={() => setShowArchiveModal(false)}
+        sessionState={sessionState}
+        spokeWebhookUrl={webhookUrl}
+        onCompleted={({ courseLabel }) => {
+          onNotice?.(`تمت أرشفة وتنظيف دورة "${courseLabel}" بنجاح!`, 'success');
+        }}
+      />
     </div>
   );
 }

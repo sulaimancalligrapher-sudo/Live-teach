@@ -9,7 +9,7 @@ import {
   X, CheckCircle2, Check,
   BookOpen, Video, Captions, MessageSquare, ExternalLink,
   LogOut, KeyRound, Eye, EyeOff, Loader2, User, Hash, AlertCircle,
-  Facebook, Instagram, Youtube, Vote, Link2, Clock
+  Facebook, Instagram, Youtube, Vote, Link2, Clock, Archive
 } from 'lucide-react';
 import { HeaderConfig, LiveLessonRow, LiveSessionState, AdminSheetUser, AdminAccessConfig, VotingConfigState, LiveExerciseConfigState } from './types';
 import { 
@@ -56,6 +56,8 @@ import VotingManagerPanel from './components/VotingManagerPanel';
 import GuestVoteView from './components/GuestVoteView';
 import LiveExerciseManagerPanel from './components/LiveExerciseManagerPanel';
 import LiveAttendanceTelegramPanel from './components/LiveAttendanceTelegramPanel';
+import AttendanceArchivePage from './components/AttendanceArchivePage';
+import ArchiveAndCleanModal from './components/ArchiveAndCleanModal';
 import {
   claimAutomatedTelegramEvent,
   defaultAutoCloseConfig,
@@ -160,8 +162,10 @@ export default function App() {
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
   // Master Quick-Control Bar & Stackable Open Cards (ordered by opening)
-  type QuickPanelId = 'screen' | 'start' | 'login' | 'video-questions' | 'live-direct' | 'quiz' | 'pdf' | 'camera' | 'translation' | 'voting' | 'exercises' | 'chat';
+  type QuickPanelId = 'screen' | 'start' | 'login' | 'video-questions' | 'live-direct' | 'quiz' | 'pdf' | 'camera' | 'translation' | 'voting' | 'exercises' | 'archive' | 'chat';
   const [openPanels, setOpenPanels] = useState<QuickPanelId[]>([]);
+  const [showArchiveModal, setShowArchiveModal] = useState(false);
+  const [archiveRefreshTick, setArchiveRefreshTick] = useState(0);
   const [votingConfig, setVotingConfig] = useState<VotingConfigState | null>(null);
   const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState | null>(null);
   const [firestoreQuotaStatus, setFirestoreQuotaStatus] = useState<FirestoreQuotaStatus | null>(null);
@@ -1673,6 +1677,12 @@ export default function App() {
               ) : undefined,
             },
             {
+              id: 'archive',
+              label: 'الأرشيف',
+              renderIcon: (isOpen) => <Archive className={`w-4 h-4 ${isOpen ? 'text-slate-950' : 'text-amber-500'}`} />,
+              activeClass: 'bg-amber-500 text-slate-950 border-amber-400 shadow-md shadow-amber-500/20',
+            },
+            {
               id: 'chat',
               label: 'المحادثة',
               renderIcon: (isOpen) => (
@@ -2444,11 +2454,55 @@ export default function App() {
                   );
                 }
 
+                if (panelId === 'archive') {
+                  return (
+                    <section
+                      key="archive"
+                      className="rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden"
+                    >
+                      <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-white dark:bg-slate-900">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center shrink-0">
+                            <Archive className="w-4 h-4" />
+                          </div>
+                          <span className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                            سجل الأرشيف وتنظيف الدورة
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => closeQuickPanel('archive')}
+                          title="إغلاق"
+                          className="p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-rose-500/15 text-slate-500 hover:text-rose-500 transition cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-4">
+                        <AttendanceArchivePage
+                          refreshTrigger={archiveRefreshTick}
+                          onOpenArchiveAndCleanModal={() => setShowArchiveModal(true)}
+                        />
+                      </div>
+                    </section>
+                  );
+                }
+
                 return null;
               })}
             </>
           );
         })()}
+        <ArchiveAndCleanModal
+          isOpen={showArchiveModal}
+          onClose={() => setShowArchiveModal(false)}
+          sessionState={liveSession}
+          onCompleted={({ courseLabel }) => {
+            setArchiveRefreshTick((n) => n + 1);
+            showProgramNotice(`تمت أرشفة وتنظيف دورة "${courseLabel}" بنجاح!`, 'success');
+          }}
+        />
       </main>
       )}
 

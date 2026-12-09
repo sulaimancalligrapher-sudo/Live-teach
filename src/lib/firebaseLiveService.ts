@@ -5185,8 +5185,141 @@ export async function finalizeSessionAttendanceFirestore(params: {
   }
 }
 
+async function deleteCollectionInBatches(
+  colRef: ReturnType<typeof collection>,
+  maxBatches = 10
+): Promise<number> {
+  let totalDeleted = 0;
+  for (let round = 0; round < maxBatches; round++) {
+    if (isFirestoreWriteQuotaBlocked()) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore.');
+    }
+    const snap = await getDocs(query(colRef, limit(400)));
+    if (snap.empty) break;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    try {
+      await batch.commit();
+      totalDeleted += snap.docs.length;
+    } catch (err) {
+      if (markFirestoreWriteQuotaExceeded(err)) {
+        throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore أثناء التنظيف.');
+      }
+      throw err;
+    }
+    if (snap.docs.length < 400) break;
+  }
+  return totalDeleted;
+}
 
+export async function cleanupFirestoreForNewCourse(
+  onProgress?: (message: string) => void
+): Promise<{ success: boolean; deletedDocsCount: number; message: string }> {
+  if (isFirestoreWriteQuotaBlocked()) {
+    throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore (تتجدد منتصف الليل بتوقيت Pacific).');
+  }
 
+  const now = Date.now();
+  let deletedDocsCount = 0;
 
+  onProgress?.('جاري تصفير ذاكرة الأسئلة والرسائل والـ PDF في الجلسة...');
+  const resetMainState: Partial<LiveSessionState> = {
+    isProgramActive: false,
+    programStartedAt: null,
+    status: 'idle',
+    videoPlaying: false,
+    connectedStudents: [],
+    answersForCurrentQuestion: {},
+    allSessionAnswers: {},
+    videoAnswers: {},
+    directAnswers: {},
+    launchedDirectQuestions: {},
+    videoActivatedLessons: [],
+    pdfAnnotations: {},
+    quizState: null,
+    messages: [],
+    currentQuestion: null,
+    currentQuestionIndex: null,
+    questionTriggeredAt: null,
+    autoCloseReason: '',
+    autoClosedAt: 0,
+    lastAdminActivityAt: now,
+  };
 
+  try {
+    await setDoc(
+      LIVE_DOC_REF,
+      {
+        ...resetMainState,
+        presenceResetAt: now,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+  } catch (err: any) {
+    if (markFirestoreWriteQuotaExceeded(err)) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore.');
+    }
+    throw err;
+  }
 
+  cachedState = { ...cachedState, ...resetMainState };
+
+  // Reset lightweight auxiliary state docs (laser, live caption, voting activePoll, active live exercise)
+  await Promise.all([
+    setDoc(PDF_LASER_DOC_REF, { laser: null, updatedAt: now }, { merge: true }).catch(() => {}),
+    setDoc(
+      LIVE_CAPTION_DOC_REF,
+      { liveCaption: '', liveCaptionTh: '', liveCaptionEn: '', liveCaptionUpdatedAt: now },
+      { merge: true }
+    ).catch(() => {}),
+    setDoc(VOTING_DOC_REF, { activePoll: null, updatedAt: now }, { merge: true }).catch(() => {}),
+    (async () => {
+      try {
+        const existingEx = await getLiveExerciseConfig();
+        await setDoc(
+          LIVE_EXERCISE_DOC_REF,
+          {
+            ...existingEx,
+            activeExercise: {
+              ...existingEx.activeExercise,
+              roundId: `ex_idle_${now}`,
+              status: 'idle',
+              subjectName: '',
+              questionText: '',
+              pairs: [],
+              startedAt: null,
+              closedAt: null,
+              exitedAt: null,
+            },
+            updatedAt: now,
+            serverUpdatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch {}
+    })(),
+  ]);
+
+  // Purge accumulated subcollection records cleanly
+  const subcollections: Array<{ label: string; col: ReturnType<typeof collection> }> = [
+    { label: 'سجلات المتواجدين القديمة (presence)', col: PRESENCE_COL },
+    { label: 'سجل الحضور المؤقت (live_attendance)', col: LIVE_ATTENDANCE_COL },
+    { label: 'إجابات التمارين المؤقتة (submissions)', col: LIVE_EXERCISE_SUBMISSIONS_COL },
+    { label: 'درجات التمارين اليومية (daily_scores)', col: LIVE_DAILY_SCORES_COL },
+    { label: 'أصوات التصويت القديمة (votes)', col: VOTING_VOTES_COL },
+    { label: 'المشاركين في التصويت (participants)', col: VOTING_PARTICIPANTS_COL },
+  ];
+
+  for (const item of subcollections) {
+    onProgress?.(`جاري حذف ${item.label}...`);
+    const deleted = await deleteCollectionInBatches(item.col);
+    deletedDocsCount += deleted;
+  }
+
+  return {
+    success: true,
+    deletedDocsCount,
+    message: `تم تنظيف ذاكرة البث المباشر وحذف ${deletedDocsCount} سجل مؤقت بنجاح.`,
+  };
+}

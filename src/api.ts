@@ -6,7 +6,7 @@ import {
   LiveDirectQuestionItem, LiveDirectLessonRow, LiveDirectAnswerRecord, LivePdfItem,
   QuizQuestionItem, QuizLessonRow, QuizAnswerRecord, QuizActiveState, QuizStudentProgress,
   ScriptSubtitleLine, LiveSubtitleState, AdminSheetUser, AdminAccessConfig, HeaderHomeSection, VoteSheetRecord,
-  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeDictationExercise, SpokeDictationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, GeminiUsageReportResponse, normalizeArabicText
+  SpokeScheduleData, SpokeMatchingSubject, SpokeMatchingExercise, SpokePronunciationItem, SpokePronunciationSubject, SpokeWritingStep, SpokeWritingLesson, SpokeWritingSubject, SpokeDictationExercise, SpokeDictationSubject, SpokeRegistrant, SpokeTelegramUser, LiveExerciseSheetRecord, LiveAttendanceRecord, AttendanceArchiveRecord, GeminiUsageReportResponse, normalizeArabicText
 } from './types';
 import {
   getAdminAccessConfig,
@@ -15,7 +15,7 @@ import {
 
 // الرابط الافتراضي المعتمد حالياً — عند استخراج رابط جديد، غيّر هذا السطر فقط
 export const DEFAULT_WEB_APP_URL =
-  'https://script.google.com/macros/s/AKfycbwf4zxiCY0-a0Q4H7rncWS0gsdvwwKLmiQKP62bmTW8dpZVxLXqPw1-9A2yLcr5DULJpA/exec';
+  'https://script.google.com/macros/s/AKfycbyWtS07G55Qq9y6wsS5giRRQlok6U4aqxf11zxGJO3WLm4Vjhk2yGK9hd93IYdQaJyZ6Q/exec';
 
 // قائمة الروابط القديمة لاستبدالها تلقائياً إذا كانت مخزنة مسبقاً في ذاكرة متصفح المستخدم
 const LEGACY_WEB_APP_URL_IDS = [
@@ -4805,6 +4805,229 @@ export async function updateGeminiUsageSettingsApi(payload: {
     };
   }
 }
+
+// ==========================================
+// COURSE ARCHIVE ('أرشيف_الحضور' / 'سجل_الحضور_المباشر') & CLEAN RESET APIS
+// ==========================================
+
+export interface PreparedAttendanceRow {
+  dateStr: string;
+  sessionId: string;
+  rosterSource: string;
+  programName: string;
+  classroomName: string;
+  studentId: string;
+  studentName: string;
+  status: 'حاضر' | 'غائب';
+  joinedTimeStr: string;
+  exercisesSolvedCount: number;
+  averageScore: number | null;
+  finalEvaluation: string;
+  answersDetails: string;
+  telegramStatus: string;
+  directQuestionsSummary: string;
+  videoQuestionsSummary: string;
+  quizSummary: string;
+  finalResultSummary: string;
+}
+
+export async function prepareAttendanceForArchiveApi(): Promise<{
+  success: boolean;
+  count: number;
+  records: PreparedAttendanceRow[];
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, count: 0, records: [], message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    let res = await fetchGas({ action: 'prepareAttendanceForArchive' }, 'POST', {
+      action: 'prepareAttendanceForArchive',
+      writeBackSummaries: true,
+    });
+    if (!res || typeof res.success !== 'boolean') {
+      res = await fetchGas({ action: 'prepareAttendanceForArchive' }, 'GET');
+    }
+    if (res && res.success === true) {
+      return {
+        success: true,
+        count: Number(res.count || (Array.isArray(res.records) ? res.records.length : 0)),
+        records: Array.isArray(res.records) ? res.records : [],
+        message: res.message,
+      };
+    }
+    return {
+      success: false,
+      count: 0,
+      records: [],
+      message:
+        res?.message && res.message !== 'الإجراء المطلوب غير معروف'
+          ? res.message
+          : 'كود Apps Script المنشور لا يدعم تجهيز الأرشفة بعد. يرجى تحديث الكود من الإعدادات ⚙️.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      count: 0,
+      records: [],
+      message: err?.message || 'تعذر تجميع وتجهيز بيانات الحضور للأرشفة',
+    };
+  }
+}
+
+export async function syncAttendanceArchiveToSpoke2Api(
+  webhookUrl: string | undefined,
+  payload: {
+    courseLabel: string;
+    archivedAt: string;
+    sheetName?: string;
+    records: PreparedAttendanceRow[];
+  }
+): Promise<{ success: boolean; count?: number; message?: string }> {
+  try {
+    const res = await fetchSpokePostJson(webhookUrl || '', {
+      action: 'archive_live_attendance',
+      sheetName: payload.sheetName || 'سجل_الحضور_المباشر',
+      courseLabel: payload.courseLabel,
+      archivedAt: payload.archivedAt,
+      records: payload.records,
+    });
+    if (res && res.success === true) {
+      return {
+        success: true,
+        count: Number(res.count ?? payload.records.length),
+        message: res.message || `تم ترحيل ${payload.records.length} سجل إلى سجل_الحضور_المباشر في spoke-2`,
+      };
+    }
+    const rawMsg = String(res?.message || res?.error || '').trim();
+    return {
+      success: false,
+      message: rawMsg || 'لم يستجب سكربت spoke-2 بالنجاح. تأكد من إضافة دالة استقبال (archive_live_attendance) ونشر التحديث في spoke-2.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'تعذر الاتصال بسكربت spoke-2 أثناء ترحيل سجل_الحضور_المباشر',
+    };
+  }
+}
+
+export async function archiveAttendanceToSheetApi(payload: {
+  courseLabel: string;
+  archivedAt?: string;
+}): Promise<{ success: boolean; archivedCount?: number; message?: string }> {
+  if (!isApiConfigured()) {
+    return { success: false, message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    const res = await fetchGas({ action: 'archiveAttendanceToSheet' }, 'POST', {
+      action: 'archiveAttendanceToSheet',
+      courseLabel: payload.courseLabel,
+      archivedAt: payload.archivedAt,
+    });
+    if (res && res.success === true) {
+      return {
+        success: true,
+        archivedCount: Number(res.archivedCount || 0),
+        message: res.message,
+      };
+    }
+    return {
+      success: false,
+      message: res?.message || 'تعذر نسخ البيانات إلى ورقة أرشيف_الحضور',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'تعذر أرشفة ورقة الحضور في الشيت',
+    };
+  }
+}
+
+export async function clearCourseSheetsAfterArchiveApi(): Promise<{
+  success: boolean;
+  clearedSheets?: string[];
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    const res = await fetchGas({ action: 'clearCourseSheetsAfterArchive' }, 'POST', {
+      action: 'clearCourseSheetsAfterArchive',
+      confirmClear: true,
+    });
+    if (res && res.success === true) {
+      clearSystemLiveAnswersHistoryT();
+      return {
+        success: true,
+        clearedSheets: Array.isArray(res.clearedSheets) ? res.clearedSheets : [],
+        message: res.message,
+      };
+    }
+    return {
+      success: false,
+      message: res?.message || 'تعذر مسح أوراق الدورة من Google Sheets',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      message: err?.message || 'تعذر تفريغ الأوراق في Google Sheets',
+    };
+  }
+}
+
+export async function fetchAttendanceArchiveRecordsApi(courseLabel?: string): Promise<{
+  success: boolean;
+  data: AttendanceArchiveRecord[];
+  courses: string[];
+  sheetMissing?: boolean;
+  message?: string;
+}> {
+  if (!isApiConfigured()) {
+    return { success: false, data: [], courses: [], message: 'لم يتم تكوين رابط Google Sheets في الإعدادات بعد' };
+  }
+  try {
+    let res = await fetchGas(
+      {
+        action: 'getAttendanceArchiveRecords',
+        ...(courseLabel && courseLabel !== 'ALL' ? { courseLabel } : {}),
+      },
+      'GET'
+    );
+    if (!res || typeof res.success !== 'boolean') {
+      res = await fetchGas({ action: 'getAttendanceArchiveRecords' }, 'POST', {
+        action: 'getAttendanceArchiveRecords',
+        ...(courseLabel && courseLabel !== 'ALL' ? { courseLabel } : {}),
+      });
+    }
+    if (res && res.success === true) {
+      return {
+        success: true,
+        data: Array.isArray(res.data) ? res.data : [],
+        courses: Array.isArray(res.courses) ? res.courses : [],
+        sheetMissing: Boolean(res.sheetMissing),
+      };
+    }
+    return {
+      success: false,
+      data: [],
+      courses: [],
+      message:
+        res?.message && res.message !== 'الإجراء المطلوب غير معروف'
+          ? res.message
+          : 'كود Apps Script المنشور لا يدعم قراءة أرشيف_الحضور بعد. يرجى تحديث الكود من الإعدادات ⚙️.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      data: [],
+      courses: [],
+      message: err?.message || 'تعذر قراءة سجل الأرشيف من Google Sheets',
+    };
+  }
+}
+
 
 
 

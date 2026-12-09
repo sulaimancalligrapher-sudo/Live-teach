@@ -4,7 +4,7 @@ import {
   RefreshCw, Save, Sparkles, Plus, Trash2, ClipboardPaste,
   FileSpreadsheet, CheckCircle2, AlertCircle, Play, Eraser,
   BookOpen, ArrowLeft, ChevronRight, ChevronLeft,
-  Radio, ListFilter
+  Radio, ListFilter, Volume2, VolumeX
 } from 'lucide-react';
 import { LiveSessionState, ScriptSubtitleLine } from '../types';
 import {
@@ -153,6 +153,7 @@ export default function ScriptPrompterPanel({
   // Active line object
   const activeLineId = sessionState?.subtitleState?.activeLineId || '';
   const showToStudents = Boolean(sessionState?.subtitleState?.showToStudents);
+  const allowStudentAudio = Boolean(sessionState?.subtitleState?.allowStudentAudio);
 
   const activeLineIndex = useMemo(() => {
     if (!activeLineId) return -1;
@@ -204,6 +205,14 @@ export default function ScriptPrompterPanel({
       await updateLiveSubtitleState({ showToStudents: !showToStudents });
     } catch {
       showToast('تعذر تحديث حالة الإظهار للطلاب', 'error');
+    }
+  };
+
+  const handleToggleStudentAudio = async () => {
+    try {
+      await updateLiveSubtitleState({ allowStudentAudio: !allowStudentAudio });
+    } catch {
+      showToast('تعذر تحديث حالة زر الصوت للطلاب', 'error');
     }
   };
 
@@ -639,6 +648,21 @@ export default function ScriptPrompterPanel({
             <span>{showToStudents ? 'الترجمة ظاهرة للطلاب' : 'الترجمة مخفية عن الطلاب'}</span>
           </button>
 
+          {/* Student Audio Playback Button Visibility Toggle (Hidden by default) */}
+          <button
+            type="button"
+            onClick={handleToggleStudentAudio}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 border transition cursor-pointer shadow-sm ${
+              allowStudentAudio
+                ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-400 shadow-sky-500/20'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+            }`}
+            title="التحكم بإظهار أو إخفاء زر سماع الترجمة بالصوت لدى الطلاب لحماية رصيد TTS"
+          >
+            {allowStudentAudio ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            <span>{allowStudentAudio ? 'زر سماع الترجمة: ظاهر' : 'زر سماع الترجمة: مخفي'}</span>
+          </button>
+
           {/* 2. Voice Speech Tracker Button */}
           <button
             type="button"
@@ -756,6 +780,21 @@ export default function ScriptPrompterPanel({
             >
               {showToStudents ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
               <span>{showToStudents ? 'الترجمة ظاهرة للطلاب' : 'الترجمة مخفية عن الطلاب'}</span>
+            </button>
+
+            {/* Student Audio Playback Button Visibility Toggle (Hidden by default) */}
+            <button
+              type="button"
+              onClick={handleToggleStudentAudio}
+              className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 border transition cursor-pointer shadow-sm ${
+                allowStudentAudio
+                  ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-400 shadow-sky-500/20'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700'
+              }`}
+              title="التحكم بإظهار أو إخفاء زر سماع الترجمة بالصوت لدى الطلاب لحماية رصيد TTS"
+            >
+              {allowStudentAudio ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              <span>{allowStudentAudio ? 'زر سماع الترجمة: ظاهر' : 'زر سماع الترجمة: مخفي'}</span>
             </button>
 
             {/* Voice Speech Tracker Button */}

@@ -144,6 +144,7 @@ export default function LivePronunciationStudentCard({
   const speechRecRef = useRef<any>(null);
   const liveTranscriptRef = useRef('');
   const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recStartMsRef = useRef<number>(0);
   const autoClosedRoundsRef = useRef<Set<string>>(new Set());
 
   const item = activeExercise.pronunciationItem;
@@ -561,7 +562,26 @@ export default function LivePronunciationStudentCard({
     setAudioNotice('تعذر تشغيل الصوت المرجعي على هذا المتصفح.');
   };
 
-  const evaluateAndPersistAudio = async (audioBlob: Blob | null, capturedSpeechText: string) => {
+  const evaluateAndPersistAudio = async (
+    audioBlob: Blob | null,
+    capturedSpeechText: string,
+    durationMs = 0
+  ) => {
+    // Guard against silent/aborted ultra-short clicks so we don't waste Gemini API quota
+    if (
+      !capturedSpeechText.trim() &&
+      ((durationMs > 0 && durationMs < 450) || !audioBlob || audioBlob.size < 950)
+    ) {
+      setEvalError(
+        language === 'th'
+          ? 'ไม่พบเสียงพูดหรือสั้นเกินไป กรุณากดบันทึกแล้วพูดให้ชัดเจน'
+          : language === 'en'
+          ? 'No speech detected or recording was too short. Please tap and speak clearly.'
+          : 'التسجيل قصير جداً أو لم يُلتقط صوت واضح — اضغط وتحدّث بوضوح ثم أوقف التسجيل.'
+      );
+      return;
+    }
+
     setIsEvaluating(true);
     setEvalError(null);
     setSyncWarning(null);
@@ -768,6 +788,8 @@ export default function LivePronunciationStudentCard({
         const usedMime = recorder.mimeType || mimeType || 'audio/webm';
         const blob = new Blob(recordedChunksRef.current, { type: usedMime });
         const transcriptCopy = liveTranscriptRef.current;
+        const durationMs = recStartMsRef.current ? Date.now() - recStartMsRef.current : 0;
+        recStartMsRef.current = 0;
         cleanupRecordingTracks();
         setIsRecording(false);
 
@@ -777,7 +799,7 @@ export default function LivePronunciationStudentCard({
             return URL.createObjectURL(blob);
           });
         }
-        void evaluateAndPersistAudio(blob, transcriptCopy);
+        void evaluateAndPersistAudio(blob, transcriptCopy, durationMs);
       };
 
       mediaRecorderRef.current = recorder;
@@ -806,6 +828,7 @@ export default function LivePronunciationStudentCard({
         }
       } catch {}
 
+      recStartMsRef.current = Date.now();
       recorder.start(250);
       setIsRecording(true);
       setCountdownSec(maxDuration);

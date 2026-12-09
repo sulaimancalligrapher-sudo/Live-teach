@@ -339,6 +339,7 @@ function sanitizeAttendanceConfig(raw: any): LiveAttendanceConfig {
 
 export const defaultSubtitleState: LiveSubtitleState = {
   showToStudents: false,
+  allowStudentAudio: false,
   trackingEnabled: false,
   filterByPdfPage: true,
   activeLineId: '',
@@ -554,6 +555,7 @@ function mapFirestoreDocToLiveState(
     } : defaultLiveStreamConfig,
     subtitleState: data.subtitleState ? {
       showToStudents: Boolean(data.subtitleState.showToStudents),
+      allowStudentAudio: Boolean(data.subtitleState.allowStudentAudio),
       trackingEnabled: Boolean(data.subtitleState.trackingEnabled),
       filterByPdfPage: data.subtitleState.filterByPdfPage !== false,
       activeLineId: data.subtitleState.activeLineId || '',

@@ -58,6 +58,8 @@ export default function LiveSubtitleBar({
   const activeLang: Language = language || 'ar';
   const labels = BAR_LABELS[activeLang] || BAR_LABELS.ar;
 
+  const allowStudentAudio = Boolean(subtitleState?.allowStudentAudio);
+
   const [audioEnabled, setAudioEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem(AUDIO_PREF_KEY) === 'true';
@@ -65,6 +67,7 @@ export default function LiveSubtitleBar({
       return false;
     }
   });
+  const effectiveAudioEnabled = allowStudentAudio && audioEnabled;
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
@@ -216,10 +219,10 @@ export default function LiveSubtitleBar({
     [suspendAudio, stopAllAudio, speakWithBrowserFallback]
   );
 
-  // Trigger TTS automatically on new subtitle line when audio mode is active
+  // Trigger TTS automatically on new subtitle line only when teacher allowed audio & student enabled it
   useEffect(() => {
-    if (!audioEnabled || !displayText || suspendAudio) {
-      if (!audioEnabled || suspendAudio) {
+    if (!allowStudentAudio || !audioEnabled || !displayText || suspendAudio) {
+      if (!allowStudentAudio || !audioEnabled || suspendAudio) {
         stopAllAudio();
       }
       return;
@@ -230,7 +233,7 @@ export default function LiveSubtitleBar({
     lastSpokenSignatureRef.current = sig;
 
     playSubtitleVoice(displayText, activeLang);
-  }, [audioEnabled, displayText, activeLang, sourceId, suspendAudio, playSubtitleVoice, stopAllAudio]);
+  }, [allowStudentAudio, audioEnabled, displayText, activeLang, sourceId, suspendAudio, playSubtitleVoice, stopAllAudio]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -240,6 +243,7 @@ export default function LiveSubtitleBar({
   }, [stopAllAudio]);
 
   const handleToggleAudioMode = () => {
+    if (!allowStudentAudio) return;
     const next = !audioEnabled;
     setAudioEnabled(next);
     try {
@@ -292,24 +296,26 @@ export default function LiveSubtitleBar({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleToggleAudioMode}
-          className={`pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border backdrop-blur-md transition cursor-pointer shadow-lg ${
-            audioEnabled
-              ? 'bg-emerald-500 text-slate-950 border-emerald-300'
-              : 'bg-black/75 text-slate-200 border-white/15 hover:bg-black/90'
-          }`}
-        >
-          {isLoadingAudio ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : audioEnabled ? (
-            <Volume2 className={`w-3.5 h-3.5 ${isSpeaking ? 'animate-pulse' : ''}`} />
-          ) : (
-            <BookOpen className="w-3.5 h-3.5" />
-          )}
-          <span>{audioEnabled ? labels.listenMode : labels.readMode}</span>
-        </button>
+        {allowStudentAudio && (
+          <button
+            type="button"
+            onClick={handleToggleAudioMode}
+            className={`pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border backdrop-blur-md transition cursor-pointer shadow-lg ${
+              audioEnabled
+                ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                : 'bg-black/75 text-slate-200 border-white/15 hover:bg-black/90'
+            }`}
+          >
+            {isLoadingAudio ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : audioEnabled ? (
+              <Volume2 className={`w-3.5 h-3.5 ${isSpeaking ? 'animate-pulse' : ''}`} />
+            ) : (
+              <BookOpen className="w-3.5 h-3.5" />
+            )}
+            <span>{audioEnabled ? labels.listenMode : labels.readMode}</span>
+          </button>
+        )}
       </div>
     );
   }
@@ -322,7 +328,7 @@ export default function LiveSubtitleBar({
             {displayText}
           </div>
         </div>
-        {!compact && (
+        {!compact && allowStudentAudio && (
           <button
             type="button"
             onClick={handleToggleAudioMode}
@@ -350,7 +356,7 @@ export default function LiveSubtitleBar({
         <div className="flex items-center gap-2 text-[11px] font-bold text-slate-400">
           <Captions className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{labels.liveTranslation}</span>
-          {audioEnabled && (isLoadingAudio || isSpeaking) && (
+          {effectiveAudioEnabled && (isLoadingAudio || isSpeaking) && (
             <span className="inline-flex items-center gap-1 text-[10px] text-emerald-400 font-bold">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
               <span>{isLoadingAudio ? labels.loadingVoice : labels.speaking}</span>
@@ -358,25 +364,27 @@ export default function LiveSubtitleBar({
           )}
         </div>
 
-        {/* Single-Tap Student Choice: Read Only vs Automated Audio */}
-        <button
-          type="button"
-          onClick={handleToggleAudioMode}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-black border transition-all cursor-pointer active:scale-95 ${
-            audioEnabled
-              ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
-              : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
-          }`}
-        >
-          {isLoadingAudio ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : audioEnabled ? (
-            <Volume2 className={`w-3.5 h-3.5 ${isSpeaking ? 'animate-pulse' : ''}`} />
-          ) : (
-            <BookOpen className="w-3.5 h-3.5 text-amber-400" />
-          )}
-          <span>{audioEnabled ? labels.listenMode : labels.readMode}</span>
-        </button>
+        {/* Single-Tap Student Choice: Read Only vs Automated Audio (visible only when enabled by teacher) */}
+        {allowStudentAudio && (
+          <button
+            type="button"
+            onClick={handleToggleAudioMode}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-black border transition-all cursor-pointer active:scale-95 ${
+              audioEnabled
+                ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+            }`}
+          >
+            {isLoadingAudio ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : audioEnabled ? (
+              <Volume2 className={`w-3.5 h-3.5 ${isSpeaking ? 'animate-pulse' : ''}`} />
+            ) : (
+              <BookOpen className="w-3.5 h-3.5 text-amber-400" />
+            )}
+            <span>{audioEnabled ? labels.listenMode : labels.readMode}</span>
+          </button>
+        )}
       </div>
 
       {/* Single-language subtitle text only (strictly matching student's selected language) */}

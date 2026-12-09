@@ -37,6 +37,7 @@ import { submitLiveExerciseStudentResult } from '../lib/firebaseLiveService';
 import {
   formatPronunciationDifficultyLabel,
   getLocalizedEvaluationGrade,
+  getPronunciationGradeLabel,
 } from '../lib/pronunciationUtils';
 import { useLanguage } from '../translations';
 
@@ -72,7 +73,7 @@ interface WritingEvaluationResult {
   feedbackLocalized?: string;
   strokeAdvice: string;
   strokeAdviceLocalized?: string;
-  engineUsed: 'ai';
+  engineUsed: 'ai' | 'local';
 }
 
 const PEN_COLORS = [
@@ -141,6 +142,95 @@ function unwrapFriendlyAiError(raw: string | undefined, lang: 'ar' | 'th' | 'en'
       : 'تم بلوغ الحد اليومي المؤقت لنموذج الذكاء الاصطناعي حالياً. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.';
   }
   return txt;
+}
+
+function buildLocalWritingFallbackEvaluation(params: {
+  targetTitle: string;
+  lang: 'ar' | 'th' | 'en';
+  stepStats: {
+    hasSteps: boolean;
+    totalSteps: number;
+    completedSteps: number;
+    startViolations: number;
+    endViolations: number;
+    stepScore: number;
+  } | null;
+  templateStats: {
+    hasTemplate: boolean;
+    coveragePct: number;
+    precisionPct: number;
+    templateScore: number;
+  } | null;
+}): WritingEvaluationResult | null {
+  const { targetTitle, lang, stepStats, templateStats } = params;
+  if (!stepStats && !templateStats) return null;
+
+  let score = 0;
+  if (stepStats && templateStats) {
+    const blended = Math.round(stepStats.stepScore * 0.55 + templateStats.templateScore * 0.45);
+    score = stepStats.completedSteps < stepStats.totalSteps ? Math.min(55, blended) : blended;
+  } else if (stepStats) {
+    score =
+      stepStats.completedSteps < stepStats.totalSteps
+        ? Math.min(55, stepStats.stepScore)
+        : stepStats.stepScore;
+  } else if (templateStats) {
+    score = templateStats.templateScore;
+  }
+
+  score = Math.max(0, Math.min(100, Math.round(score)));
+  const isMatch = score >= 65;
+  const grade = getPronunciationGradeLabel(score);
+  const gradeLocalized = getLocalizedEvaluationGrade(grade, lang);
+
+  const feedbackAr = isMatch
+    ? `تم تقييم رسم «${targetTitle}» بناءً على تتبع الخطوات والقالب المرجعي (${score}%).`
+    : `تحتاج كتابة «${targetTitle}» إلى التزام أدق بمسار الخطوات والقالب (${score}%).`;
+
+  const feedbackLocalized =
+    lang === 'th'
+      ? isMatch
+        ? `ประเมินการเขียน «${targetTitle}» ตามลำดับเส้นและแม่แบบสำเร็จ (${score}%)`
+        : `กรุณาเขียน «${targetTitle}» ให้ตรงตามลำดับเส้นและแม่แบบมากขึ้น (${score}%)`
+      : lang === 'en'
+      ? isMatch
+        ? `Evaluated "${targetTitle}" using stroke steps and template alignment (${score}%).`
+        : `Please follow the stroke steps and template guide more closely for "${targetTitle}" (${score}%).`
+      : feedbackAr;
+
+  let adviceAr = 'استمر في اتباع نقطة البداية الخضراء حتى نقطة النهاية الحمراء.';
+  if (stepStats && stepStats.completedSteps < stepStats.totalSteps) {
+    adviceAr = `أكمل جميع الخطوات (${stepStats.completedSteps} من ${stepStats.totalSteps}) بالترتيب الصحيح.`;
+  } else if (stepStats && (stepStats.startViolations > 0 || stepStats.endViolations > 0)) {
+    adviceAr = 'انتبه للبدء من الدائرة الخضراء والانتهاء عند الدائرة الحمراء بدقة.';
+  } else if (templateStats && templateStats.coveragePct < 55) {
+    adviceAr = 'حاول تغطية كامل مسار الشكل المرجعي بشكل أوضح.';
+  }
+
+  const strokeAdviceLocalized =
+    lang === 'th'
+      ? stepStats && stepStats.completedSteps < stepStats.totalSteps
+        ? `ทำขั้นตอนให้ครบทุกเส้น (${stepStats.completedSteps}/${stepStats.totalSteps})`
+        : 'เริ่มลากเส้นจากจุดสีเขียวไปยังจุดสีแดงตามแนวแม่แบบอย่างต่อเนื่อง'
+      : lang === 'en'
+      ? stepStats && stepStats.completedSteps < stepStats.totalSteps
+        ? `Complete all guided steps (${stepStats.completedSteps}/${stepStats.totalSteps}).`
+        : 'Start at the green dot and finish accurately at the red dot along the template.'
+      : adviceAr;
+
+  return {
+    score,
+    ...(stepStats ? { stepScore: stepStats.stepScore } : {}),
+    ...(templateStats ? { templateScore: templateStats.templateScore } : {}),
+    grade,
+    gradeLocalized,
+    isMatch,
+    feedback: feedbackAr,
+    feedbackLocalized,
+    strokeAdvice: adviceAr,
+    strokeAdviceLocalized,
+    engineUsed: 'local',
+  };
 }
 
 function drawStrokesOnContext(
@@ -1177,21 +1267,31 @@ export default function LiveWritingStudentCard({
         templateStats: templateStatsPayload,
       });
 
-      if (!aiRes.success || !aiRes.evaluation) {
-        setEvalError(unwrapFriendlyAiError(aiRes.error, language));
-        return;
+      let finalResult: WritingEvaluationResult | null = null;
+      if (aiRes.success && aiRes.evaluation) {
+        finalResult = {
+          ...aiRes.evaluation,
+          gradeLocalized:
+            aiRes.evaluation.gradeLocalized ||
+            getLocalizedEvaluationGrade(aiRes.evaluation.grade, language),
+          feedbackLocalized:
+            aiRes.evaluation.feedbackLocalized || aiRes.evaluation.feedback,
+          strokeAdviceLocalized:
+            aiRes.evaluation.strokeAdviceLocalized || aiRes.evaluation.strokeAdvice,
+        };
+      } else {
+        const localFallback = buildLocalWritingFallbackEvaluation({
+          targetTitle: lesson.title,
+          lang: language,
+          stepStats: stepStatsPayload,
+          templateStats: templateStatsPayload,
+        });
+        if (!localFallback) {
+          setEvalError(unwrapFriendlyAiError(aiRes.error, language));
+          return;
+        }
+        finalResult = localFallback;
       }
-
-      const finalResult: WritingEvaluationResult = {
-        ...aiRes.evaluation,
-        gradeLocalized:
-          aiRes.evaluation.gradeLocalized ||
-          getLocalizedEvaluationGrade(aiRes.evaluation.grade, language),
-        feedbackLocalized:
-          aiRes.evaluation.feedbackLocalized || aiRes.evaluation.feedback,
-        strokeAdviceLocalized:
-          aiRes.evaluation.strokeAdviceLocalized || aiRes.evaluation.strokeAdvice,
-      };
 
       // Display score, grade, feedback & thumbnail immediately to the student
       setLocalEval(finalResult);
@@ -1251,7 +1351,7 @@ export default function LiveWritingStudentCard({
             finalResult.feedbackLocalized || finalResult.feedback,
           strokeAdviceLocalized:
             finalResult.strokeAdviceLocalized || finalResult.strokeAdvice,
-          engineUsed: 'ai',
+          engineUsed: finalResult.engineUsed || 'ai',
           stepScore: finalResult.stepScore,
           templateScore: finalResult.templateScore,
           aiScore: finalResult.aiScore,

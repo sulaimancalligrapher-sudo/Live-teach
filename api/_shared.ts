@@ -348,7 +348,8 @@ export async function synthesizeSpeechWithGeminiAndFallback(params: {
 
   // 1. Primary: Gemini 3.8 Flash Lite TTS on v1beta with speechMetadata (only cleanText is spoken!)
   const ttsAi = getGeminiTtsClient();
-  if (ttsAi) {
+  const ttsCooldownUntil = model429CooldownMap.get('gemini-3.8-flash-lite-tts') || 0;
+  if (ttsAi && Date.now() >= ttsCooldownUntil) {
     try {
       const response = await ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
@@ -398,11 +399,15 @@ export async function synthesizeSpeechWithGeminiAndFallback(params: {
         };
       }
     } catch (err: any) {
+      const st = extractGeminiHttpStatus(err);
+      if (st === 429) {
+        model429CooldownMap.set('gemini-3.8-flash-lite-tts', Date.now() + 120_000);
+      }
       recordGeminiApiCall({
         model: 'gemini-3.8-flash-lite-tts',
         feature: 'tts',
         success: false,
-        statusCode: extractGeminiHttpStatus(err),
+        statusCode: st,
         errorMessage: String(err?.message || err || ''),
       });
       console.warn('Gemini TTS error (falling back cleanly):', err?.message || err);
@@ -534,10 +539,21 @@ function getLocalizedGradeLabelServer(score: number, lang: 'ar' | 'th' | 'en'): 
   return 'Needs Retry';
 }
 
-const EVAL_MODEL_CASCADE: Array<{ model: string; thinkingLevel: ThinkingLevel }> = [
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+const EVAL_MODEL_CASCADE: Array<{
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  transientRetries: number;
+}> = [
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, transientRetries: 1 },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, transientRetries: 0 },
 ];
+
+// Short in-memory cooldown when a model hits 429 RESOURCE_EXHAUSTED so we don't repeatedly hammer an exhausted quota
+const model429CooldownMap = new Map<string, number>();
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function extractGeminiHttpStatus(err: any): number {
   const direct = Number(err?.status || err?.code || err?.error?.code || 0);
@@ -555,6 +571,10 @@ function extractGeminiHttpStatus(err: any): number {
 function isRetryableGeminiCascadeError(err: any): boolean {
   const status = extractGeminiHttpStatus(err);
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function isTransientServerSpikeError(status: number): boolean {
+  return status === 500 || status === 502 || status === 503 || status === 504;
 }
 
 function formatFriendlyGeminiErrorMessage(err: any, lang: 'ar' | 'th' | 'en', fallbackAr: string): string {
@@ -596,42 +616,68 @@ async function generateWithModelCascade(
   let lastErr: any = null;
   for (let i = 0; i < EVAL_MODEL_CASCADE.length; i += 1) {
     const candidate = EVAL_MODEL_CASCADE[i];
-    try {
-      const response = await ai.models.generateContent({
-        model: candidate.model,
-        contents: requestBase.contents,
-        config: {
-          thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema: requestBase.responseSchema,
-        },
-      });
-      recordGeminiApiCall({
-        model: candidate.model,
-        feature: requestBase.feature,
-        success: true,
-        statusCode: 200,
-        usageMetadata: (response as any)?.usageMetadata || null,
-      });
-      return response;
-    } catch (err: any) {
-      const status = extractGeminiHttpStatus(err);
-      recordGeminiApiCall({
-        model: candidate.model,
-        feature: requestBase.feature,
-        success: false,
-        statusCode: status,
-        errorMessage: String(err?.message || err || ''),
-      });
-      lastErr = err;
-      const hasNext = i < EVAL_MODEL_CASCADE.length - 1;
-      if (hasNext && isRetryableGeminiCascadeError(err)) {
-        console.warn(
-          `Gemini evaluation model ${candidate.model} failed (${status}), failing over to next model...`
-        );
-        continue;
+    const cooldownUntil = model429CooldownMap.get(candidate.model) || 0;
+    if (Date.now() < cooldownUntil) {
+      if (!lastErr) {
+        const quotaErr: any = new Error(`429 RESOURCE_EXHAUSTED (cooldown active for ${candidate.model})`);
+        quotaErr.status = 429;
+        lastErr = quotaErr;
       }
-      throw err;
+      continue;
+    }
+
+    const maxAttempts = 1 + Math.max(0, candidate.transientRetries);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents: requestBase.contents,
+          config: {
+            thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema: requestBase.responseSchema,
+          },
+        });
+        recordGeminiApiCall({
+          model: candidate.model,
+          feature: requestBase.feature,
+          success: true,
+          statusCode: 200,
+          usageMetadata: (response as any)?.usageMetadata || null,
+        });
+        return response;
+      } catch (err: any) {
+        const status = extractGeminiHttpStatus(err);
+        if (status === 429) {
+          model429CooldownMap.set(candidate.model, Date.now() + 60_000);
+        }
+        recordGeminiApiCall({
+          model: candidate.model,
+          feature: requestBase.feature,
+          success: false,
+          statusCode: status,
+          errorMessage: String(err?.message || err || ''),
+        });
+        lastErr = err;
+
+        // If the high-quota primary model (flash-lite) hit a temporary 503/5xx spike, pause briefly & retry same model before touching low-quota hydrogen
+        if (attempt < maxAttempts && isTransientServerSpikeError(status)) {
+          console.warn(
+            `Gemini model ${candidate.model} transient error (${status}), retrying same model in 850ms...`
+          );
+          await sleepMs(850);
+          continue;
+        }
+
+        const hasNext = i < EVAL_MODEL_CASCADE.length - 1;
+        if (hasNext && isRetryableGeminiCascadeError(err)) {
+          console.warn(
+            `Gemini evaluation model ${candidate.model} failed (${status}), failing over to next model...`
+          );
+          break;
+        }
+        throw err;
+      }
     }
   }
   throw lastErr || new Error('All Gemini evaluation models failed');

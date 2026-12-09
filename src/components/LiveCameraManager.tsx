@@ -2,11 +2,12 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Video, Mic, Radio, Copy, Check, ExternalLink, 
   ShieldCheck, Sliders, Play, Square, Users, Sparkles, 
-  Eye, VolumeX, AlertCircle, Gauge, AlertTriangle
+  Eye, Volume2, VolumeX, AlertCircle, Gauge, AlertTriangle
 } from 'lucide-react';
 import { LiveSessionState, LiveStreamConfig, LiveStreamQuality } from '../types';
 import { 
   updateLiveStreamState, 
+  updateLiveSubtitleState,
   toggleLiveStream, 
   generateStreamToken, 
   updateLiveCaption,
@@ -302,6 +303,18 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
   };
 
   const [subtitleNotice, setSubtitleNotice] = useState<string | null>(null);
+  const allowStudentSubtitleAudio = Boolean(sessionState?.subtitleState?.allowStudentAudio);
+
+  const handleToggleStudentSubtitleAudio = async () => {
+    setIsUpdating(true);
+    try {
+      await updateLiveSubtitleState({ allowStudentAudio: !allowStudentSubtitleAudio });
+    } catch (err: any) {
+      console.error('فشل تحديث زر سماع الترجمة الصوتية:', err);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
 
   const handleToggleSubtitles = async () => {
     const nextSubtitles = !streamConfig.enableSubtitles;
@@ -599,6 +612,46 @@ export default function LiveCameraManager({ onClose, embeddedCompact = false }: 
                 <div className={`w-5.5 h-5.5 rounded-full bg-white transition-transform ${
                   streamConfig.enableSubtitles ? '-translate-x-5.5' : 'translate-x-0'
                 }`} />
+              </button>
+            </div>
+
+            {/* Teacher Toggle: Show/Hide Student Audio Playback Button in Subtitle Bar (Hidden by Default) */}
+            <div className="flex items-center justify-between pt-2 border-t border-slate-800/50">
+              <div>
+                <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                  {allowStudentSubtitleAudio ? (
+                    <Volume2 className="w-3.5 h-3.5 text-sky-400" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span>زر سماع الترجمة الصوتية للطلاب</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                      allowStudentSubtitleAudio
+                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {allowStudentSubtitleAudio ? 'ظاهر' : 'مخفي افتراضياً'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  عند إخفائه تبقى الترجمة نصية (قراءة فقط) لحماية حصة الصوت الآلي TTS
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleToggleStudentSubtitleAudio}
+                disabled={isUpdating}
+                className={`w-12 h-6.5 rounded-full transition-colors relative p-0.5 cursor-pointer disabled:opacity-50 ${
+                  allowStudentSubtitleAudio ? 'bg-sky-500' : 'bg-slate-800'
+                }`}
+              >
+                <div
+                  className={`w-5.5 h-5.5 rounded-full bg-white transition-transform ${
+                    allowStudentSubtitleAudio ? '-translate-x-5.5' : 'translate-x-0'
+                  }`}
+                />
               </button>
             </div>
 

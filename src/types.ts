@@ -302,6 +302,7 @@ export interface ScriptSubtitleLine {
 
 export interface LiveSubtitleState {
   showToStudents: boolean;
+  allowStudentAudio?: boolean; // Controls whether student audio-listening toggle appears on LiveSubtitleBar (default false/hidden)
   trackingEnabled?: boolean;
   filterByPdfPage?: boolean;
   activeLineId?: string;

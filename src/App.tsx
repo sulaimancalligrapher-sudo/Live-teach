@@ -60,8 +60,11 @@ import {
   claimAutomatedTelegramEvent,
   defaultAutoCloseConfig,
   defaultLiveAttendanceConfig,
+  FirestoreQuotaStatus,
   releaseAutomatedTelegramWarningClaim,
+  resetFirestoreWriteQuotaFlag,
   sendAdminHeartbeat,
+  subscribeToFirestoreQuotaStatus,
   subscribeToLiveExerciseConfig,
   touchAdminActivity,
   updateLiveAttendanceConfig,
@@ -161,6 +164,7 @@ export default function App() {
   const [openPanels, setOpenPanels] = useState<QuickPanelId[]>([]);
   const [votingConfig, setVotingConfig] = useState<VotingConfigState | null>(null);
   const [liveExerciseConfig, setLiveExerciseConfig] = useState<LiveExerciseConfigState | null>(null);
+  const [firestoreQuotaStatus, setFirestoreQuotaStatus] = useState<FirestoreQuotaStatus | null>(null);
   const [programTelegramNotice, setProgramTelegramNotice] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const telegramWarningBusyRef = useRef(false);
   const telegramWarningCooldownRef = useRef<{ sessionId: string; lastAttemptAt: number }>({
@@ -256,16 +260,22 @@ export default function App() {
     const unsubLiveEx = subscribeToLiveExerciseConfig((exCfg) => {
       setLiveExerciseConfig(exCfg);
     });
-    // Quietly sync ورقة أدمن from Google Sheet on load so Sheet edits apply immediately
-    fetchAdminUsersFromSheet().catch(() => {});
+    const unsubQuota = subscribeToFirestoreQuotaStatus((qStatus) => {
+      setFirestoreQuotaStatus(qStatus);
+    });
+    // Quietly sync ورقة أدمن from Google Sheet only on control/admin screens
+    if (pageMode === 'control' || pageMode === 'admin') {
+      fetchAdminUsersFromSheet().catch(() => {});
+    }
 
     return () => {
       unsub();
       unsubAdmin();
       unsubVoting();
       unsubLiveEx();
+      unsubQuota();
     };
-  }, [webAppUrl, isConfigured]);
+  }, [webAppUrl, isConfigured, pageMode]);
 
   const showProgramNotice = (text: string, type: 'success' | 'error' = 'success') => {
     setProgramTelegramNotice({ text, type });
@@ -407,28 +417,20 @@ export default function App() {
     liveSession?.attendanceConfig?.telegram?.absenceMaxWarnings,
   ]);
 
-  // Admin/Control/Display Live Heartbeat (strictly isolated from student presence/ping)
+  // Admin/Control Live Heartbeat (only on active control/admin tabs while visible, 3-minute interval to conserve Firestore write quota)
   useEffect(() => {
-    const isAdminOrDisplayMode = [
-      'control',
-      'admin',
-      'live-teacher',
-      'display',
-      'live-direct-display',
-      'quiz-arena',
-      'script-prompter',
-      'vote-teacher',
-    ].includes(pageMode);
-    if (!isAdminOrDisplayMode || !liveSession?.isProgramActive) return;
+    const isAdminControlTab = pageMode === 'control' || pageMode === 'admin';
+    if (!isAdminControlTab || !liveSession?.isProgramActive) return;
 
     const pulse = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const snap = liveSessionRef.current;
       if (!snap?.isProgramActive) return;
       void sendAdminHeartbeat();
-      // Keep lastAdminActivityAt fresh ONLY while video or live stream is actively playing on an attended screen
+      // Keep lastAdminActivityAt fresh ONLY while video or live stream is actively playing
       if (snap.videoPlaying || snap.streamState?.isActive) {
         const now = Date.now();
-        if (now - lastMediaTouchRef.current >= 120_000) {
+        if (now - lastMediaTouchRef.current >= 180_000) {
           lastMediaTouchRef.current = now;
           void touchAdminActivity(true);
         }
@@ -436,7 +438,7 @@ export default function App() {
     };
 
     pulse();
-    const hbInterval = setInterval(pulse, 60_000);
+    const hbInterval = setInterval(pulse, 180_000);
     return () => clearInterval(hbInterval);
   }, [pageMode, liveSession?.isProgramActive, liveSession?.videoPlaying, liveSession?.streamState?.isActive]);
 
@@ -1502,6 +1504,39 @@ export default function App() {
         </main>
       ) : (
       <main className="flex-grow max-w-5xl mx-auto w-full px-4 py-6 sm:py-8 space-y-4">
+        {firestoreQuotaStatus?.writeQuotaExceeded && (
+          <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-3.5 sm:p-4 text-xs text-rose-900 dark:text-rose-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-black">
+                  تم الوصول للحد اليومي المجاني للكتابة في قاعدة البيانات (Firestore Write Quota)
+                </div>
+                <p className="text-[11px] opacity-90 leading-relaxed">
+                  أُوقفت التحديثات الدورية الخلفية مؤقتاً لتخفيف الضغط. تتجدد الحصة المجانية تلقائياً منتصف الليل بتوقيت Pacific، أو يمكنك مراجعة إعدادات قاعدة البيانات:
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={firestoreQuotaStatus.upgradeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] inline-flex items-center gap-1.5 transition"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>إدارة قاعدة البيانات</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => resetFirestoreWriteQuotaFlag()}
+                className="px-2.5 py-1.5 rounded-xl bg-white/70 dark:bg-slate-900/80 border border-rose-500/30 text-[11px] font-bold hover:bg-white dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          </div>
+        )}
         {(() => {
           const connectedList = liveSession?.connectedStudents || [];
           const answersMap = liveSession?.answersForCurrentQuestion || {};

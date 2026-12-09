@@ -415,32 +415,124 @@ export function generatePinCode(): string {
 // In-memory cache for ultra-fast local access
 let cachedState: LiveSessionState = { ...defaultLiveSessionState };
 
+export const FIRESTORE_QUOTA_UPGRADE_URL =
+  'https://console.firebase.google.com/project/gen-lang-client-0425832230/firestore/databases/ai-studio-e422b54c-aa98-44e9-9b3a-034c2a6c0290/data?openUpgradeDialog=true';
+
+export interface FirestoreQuotaStatus {
+  writeQuotaExceeded: boolean;
+  blockedUntil: number;
+  lastErrorMessage: string;
+  upgradeUrl: string;
+}
+
+const quotaListeners = new Set<(status: FirestoreQuotaStatus) => void>();
+let firestoreQuotaBlockedUntil = 0;
+let firestoreQuotaLastMsg = '';
+let lastQuotaWarnLoggedAt = 0;
+
+export function isFirestoreQuotaExhaustedError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function getFirestoreQuotaStatus(): FirestoreQuotaStatus {
+  const blocked = Date.now() < firestoreQuotaBlockedUntil;
+  return {
+    writeQuotaExceeded: blocked,
+    blockedUntil: blocked ? firestoreQuotaBlockedUntil : 0,
+    lastErrorMessage: firestoreQuotaLastMsg,
+    upgradeUrl: FIRESTORE_QUOTA_UPGRADE_URL,
+  };
+}
+
+export function isFirestoreWriteQuotaBlocked(): boolean {
+  return Date.now() < firestoreQuotaBlockedUntil;
+}
+
+export function resetFirestoreWriteQuotaFlag(): void {
+  firestoreQuotaBlockedUntil = 0;
+  firestoreQuotaLastMsg = '';
+  const snap = getFirestoreQuotaStatus();
+  quotaListeners.forEach((cb) => {
+    try { cb(snap); } catch {}
+  });
+}
+
+export function markFirestoreWriteQuotaExceeded(err: any): boolean {
+  if (!isFirestoreQuotaExhaustedError(err)) return false;
+  const now = Date.now();
+  const wasBlocked = now < firestoreQuotaBlockedUntil;
+  firestoreQuotaBlockedUntil = now + 15 * 60_000;
+  firestoreQuotaLastMsg = String(err?.message || 'تم استهلاك الحصة اليومية المجانية للكتابة في Firestore');
+  if (!wasBlocked || now - lastQuotaWarnLoggedAt > 120_000) {
+    lastQuotaWarnLoggedAt = now;
+    console.warn('Firestore write quota paused periodic background writes for 15 minutes until daily reset (Midnight Pacific).');
+  }
+  if (!wasBlocked) {
+    const snap = getFirestoreQuotaStatus();
+    quotaListeners.forEach((cb) => {
+      try { cb(snap); } catch {}
+    });
+  }
+  return true;
+}
+
+export function subscribeToFirestoreQuotaStatus(
+  onUpdate: (status: FirestoreQuotaStatus) => void
+): () => void {
+  quotaListeners.add(onUpdate);
+  try {
+    onUpdate(getFirestoreQuotaStatus());
+  } catch {}
+  return () => {
+    quotaListeners.delete(onUpdate);
+  };
+}
+
 export function getCachedLiveState(): LiveSessionState {
   return cachedState;
 }
 
 let lastTouchAdminMs = 0;
+let lastAdminHeartbeatSentMs = 0;
 
 export async function touchAdminActivity(force = false): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   const now = Date.now();
-  if (!force && now - lastTouchAdminMs < 12_000) return;
+  const minCooldown = force ? 15_000 : 45_000;
+  if (now - lastTouchAdminMs < minCooldown) return;
   lastTouchAdminMs = now;
   cachedState = { ...cachedState, lastAdminActivityAt: now };
   try {
     await updateDoc(LIVE_DOC_REF, {
       lastAdminActivityAt: now,
     });
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 export async function sendAdminHeartbeat(): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   const now = Date.now();
+  if (now - lastAdminHeartbeatSentMs < 120_000) return;
+  lastAdminHeartbeatSentMs = now;
   cachedState = { ...cachedState, adminHeartbeatAt: now };
   try {
     await updateDoc(LIVE_DOC_REF, {
       adminHeartbeatAt: now,
     });
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 export async function updateLiveAutoCloseConfig(
@@ -591,17 +683,14 @@ export function subscribeToLiveSession(
         latestMainData = snapshot.data();
         emitMergedState();
       } else {
-        setDoc(LIVE_DOC_REF, {
-          ...defaultLiveSessionState,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch((e) => console.warn('Failed to seed live session doc:', e));
         cachedState = defaultLiveSessionState;
         onUpdate(defaultLiveSessionState);
       }
     },
     (error) => {
-      console.error('Firestore live stream error:', error);
+      if (!markFirestoreWriteQuotaExceeded(error)) {
+        console.warn('Firestore live stream warning:', error);
+      }
       if (onError) onError(error);
     }
   );
@@ -613,7 +702,9 @@ export function subscribeToLiveSession(
       emitMergedState();
     },
     (err) => {
-      console.warn('Presence listener warning:', err);
+      if (!markFirestoreWriteQuotaExceeded(err)) {
+        console.warn('Presence listener warning:', err);
+      }
     }
   );
 
@@ -639,15 +730,12 @@ export async function getLiveSessionState(): Promise<LiveSessionState | null> {
       cachedState = state;
       return state;
     } else {
-      await setDoc(LIVE_DOC_REF, {
-        ...defaultLiveSessionState,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
       return defaultLiveSessionState;
     }
   } catch (err) {
-    console.warn('Error fetching live session from Firestore:', err);
+    if (!markFirestoreWriteQuotaExceeded(err)) {
+      console.warn('Error fetching live session from Firestore:', err);
+    }
     return cachedState;
   }
 }
@@ -703,7 +791,10 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, pin, state: cachedState };
   } catch (error: any) {
-    console.error('Failed to start live program in Firebase:', error);
+    if (markFirestoreWriteQuotaExceeded(error)) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore (تتجدد منتصف الليل بتوقيت Pacific).');
+    }
+    console.warn('Failed to start live program in Firebase:', error);
     throw new Error('فشل بدء البرنامج في السحاب: ' + (error?.message || 'خطأ غير معروف'));
   }
 }
@@ -781,7 +872,10 @@ export async function endLiveProgram(reason = ''): Promise<{ success: boolean; s
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, state: cachedState };
   } catch (error: any) {
-    console.error('Failed to end live program in Firebase:', error);
+    if (markFirestoreWriteQuotaExceeded(error)) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore (تتجدد منتصف الليل بتوقيت Pacific).');
+    }
+    console.warn('Failed to end live program in Firebase:', error);
     throw new Error('فشل إنهاء البرنامج في السحاب: ' + (error?.message || 'خطأ غير معروف'));
   }
 }
@@ -906,35 +1000,45 @@ export async function joinLiveSession(
   }
 }
 
+const lastStudentPingSentMap = new Map<string, number>();
+
 // Student heartbeat ping on isolated per-student presence doc (zero contention, zero 400 errors)
 export async function pingLiveSession(
   username: string,
   sheetNumber?: string,
   preferredLang: 'ar' | 'th' | 'en' = 'ar'
 ): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
     const cleanSheet = String(sheetNumber || '').trim();
     const docId = getPresenceDocId(cleanUser, cleanSheet);
+    const now = Date.now();
+    const prevPing = lastStudentPingSentMap.get(docId) || 0;
+    if (now - prevPing < 45_000) return;
+    lastStudentPingSentMap.set(docId, now);
     await setDoc(
       doc(PRESENCE_COL, docId),
       {
         username: cleanUser,
         sheetNumber: cleanSheet,
         sessionId: cachedState.sessionId || 'live-main',
-        lastPing: Date.now(),
+        lastPing: now,
         pinVerified: true,
         active: true,
         preferredLang: normalizePreferredLang(preferredLang),
       },
       { merge: true }
     );
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 // Student leaves cleanly on isolated presence doc
 export async function leaveLiveSession(username: string, sheetNumber?: string): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
@@ -949,7 +1053,9 @@ export async function leaveLiveSession(username: string, sheetNumber?: string): 
       },
       { merge: true }
     );
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 // Reset / Clear all connected students manually (e.g. by teacher)
@@ -1042,23 +1148,6 @@ export async function initLiveSession(payload: {
       lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
-
-    // Also inform server of lesson init
-    try {
-      await fetch('/api/live/init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lessonTitle: payload.lessonTitle,
-          videoUrl: payload.videoUrl,
-          mode: targetMode,
-          explanationText: payload.explanationText,
-          timeLimit: payload.timeLimit,
-          showResult: payload.showResult,
-          sessionPin: pin,
-        })
-      });
-    } catch {}
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1157,21 +1246,6 @@ export async function triggerLiveQuestion(payload: {
       lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
-
-    // Notify server as well
-    try {
-      await fetch('/api/live/trigger-question', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          questionIndex: payload.questionIndex,
-          question: payload.question,
-          timeLimit: payload.timeLimit,
-          showResult: payload.showResult,
-          channel: targetChannel,
-        })
-      });
-    } catch {}
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1312,22 +1386,6 @@ export async function submitLiveAnswer(payload: {
       updatedAt: serverTimestamp(),
     });
 
-    // Also forward to server
-    try {
-      await fetch('/api/live/submit-answer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: cleanUser,
-          sheetNumber: cleanSheet,
-          answer: payload.answer,
-          questionIndex: payload.questionIndex,
-          isCorrect: payload.isCorrect,
-          channel: targetChannel,
-        })
-      });
-    } catch {}
-
     cachedState = { 
       ...state, 
       answersForCurrentQuestion: currentAnswers, 
@@ -1388,17 +1446,6 @@ export async function clearLiveDirectLessonAnswers(lessonTitle?: string): Promis
       updatedAt: serverTimestamp(),
     });
 
-    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'direct', lessonTitle: targetTitle })
-      });
-    } catch (apiErr) {
-      console.warn('Failed to call server reset-channel:', apiErr);
-    }
-
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
   } catch (error: any) {
@@ -1450,17 +1497,6 @@ export async function clearLiveVideoLessonAnswers(lessonTitle?: string): Promise
       ...update,
       updatedAt: serverTimestamp(),
     });
-
-    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'video', lessonTitle: targetTitle })
-      });
-    } catch (apiErr) {
-      console.warn('Failed to call server reset-channel for video:', apiErr);
-    }
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1552,15 +1588,6 @@ export async function resetLiveSession(): Promise<{ success: boolean; state?: Li
       ...freshState,
       updatedAt: serverTimestamp(),
     });
-
-    // ⚡ Clear server RAM and wipe backup file completely
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'all' })
-      });
-    } catch {}
 
     cachedState = freshState;
     return { success: true, state: cachedState };
@@ -2277,6 +2304,7 @@ export async function toggleShowPdfToStudents(show: boolean): Promise<{ success:
 
 // Realtime sync of laser pointer or live pen tip (debounced/throttled on caller side)
 export async function updateLivePdfLaser(laser: { x: number; y: number; active: boolean; timestamp: number; tool?: 'laser' | 'pen' | 'highlighter'; color?: string } | null): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) return { success: false };
   try {
     await updateDoc(LIVE_DOC_REF, {
       pdfLaser: laser,
@@ -2284,6 +2312,7 @@ export async function updateLivePdfLaser(laser: { x: number; y: number; active: 
     cachedState = { ...cachedState, pdfLaser: laser };
     return { success: true };
   } catch (error: any) {
+    markFirestoreWriteQuotaExceeded(error);
     return { success: false };
   }
 }
@@ -2297,6 +2326,7 @@ export async function updateLivePdfAnnotations(
     points: Array<{ x: number; y: number }>;
   }>>
 ): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) return { success: false };
   try {
     await updateDoc(LIVE_DOC_REF, {
       pdfAnnotations: annotations,
@@ -2304,7 +2334,9 @@ export async function updateLivePdfAnnotations(
     cachedState = { ...cachedState, pdfAnnotations: annotations };
     return { success: true };
   } catch (error: any) {
-    console.error('Failed to update pdfAnnotations in Firebase:', error);
+    if (!markFirestoreWriteQuotaExceeded(error)) {
+      console.warn('Failed to update pdfAnnotations in Firebase:', error);
+    }
     return { success: false };
   }
 }
@@ -2879,6 +2911,7 @@ export async function updateLiveCaption(
   caption: string,
   translations?: { th?: string; en?: string }
 ): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const currentStream = cachedState.streamState || defaultLiveStreamConfig;
     const merged = {
@@ -2894,7 +2927,9 @@ export async function updateLiveCaption(
     });
     cachedState = { ...cachedState, streamState: merged };
   } catch (error) {
-    console.warn('Failed to update live caption in Firebase:', error);
+    if (!markFirestoreWriteQuotaExceeded(error)) {
+      console.warn('Failed to update live caption in Firebase:', error);
+    }
   }
 }
 
@@ -3102,6 +3137,9 @@ export async function getAdminAccessConfig(): Promise<AdminAccessConfig> {
 export async function saveAdminAccessConfig(
   partial: Partial<AdminAccessConfig>
 ): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) {
+    return { success: false };
+  }
   try {
     const existing = await getAdminAccessConfig();
     const merged: AdminAccessConfig = {
@@ -3119,12 +3157,25 @@ export async function saveAdminAccessConfig(
           : existing.users,
       updatedAt: Date.now(),
     };
+
+    const isUnchanged =
+      existing.requireHomeLogin === merged.requireHomeLogin &&
+      existing.requireAdminLogin === merged.requireAdminLogin &&
+      JSON.stringify(existing.users) === JSON.stringify(merged.users);
+
+    if (isUnchanged) {
+      return { success: true };
+    }
+
     await setDoc(ADMIN_ACCESS_DOC_REF, {
       ...merged,
       serverUpdatedAt: serverTimestamp(),
     });
     return { success: true };
   } catch (err) {
+    if (markFirestoreWriteQuotaExceeded(err)) {
+      return { success: false };
+    }
     console.warn('Failed to save admin access config to Firestore:', err);
     throw err;
   }

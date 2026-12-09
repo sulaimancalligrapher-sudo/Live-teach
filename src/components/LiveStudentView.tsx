@@ -427,12 +427,13 @@ export default function LiveStudentView({ onBackToMain, headerConfig: propHeader
       }
     );
 
-    // Ping session periodically to keep student active in teacher's list
+    // Ping session periodically (only while visible) to keep student active in teacher's list
     let pingTimer: any = null;
     if (isJoined && isPinVerified) {
       pingTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         pingLiveSession(username, sheetNumber, language as 'ar' | 'th' | 'en');
-      }, 30000);
+      }, 60_000);
     }
 
     const handleBeforeUnload = () => {

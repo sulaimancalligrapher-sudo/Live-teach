@@ -331,9 +331,18 @@ function pcmBase64ToWavBase64(pcmBase64: string, sampleRate = 24000, channels = 
   return bufObj.concat([header, pcmBuf]).toString('base64');
 }
 
+// Short in-memory cooldown when a model hits 429 RESOURCE_EXHAUSTED so we don't repeatedly hammer an exhausted quota
+const model429CooldownMap = new Map<string, number>();
+
+export function getGroqApiKey(): string {
+  const env = (globalThis as any).process?.env || {};
+  return String(env.GROQ_API_KEY || '').trim();
+}
+
 export async function synthesizeSpeechWithGeminiAndFallback(params: {
   text: string;
   lang: 'ar' | 'th' | 'en';
+  skipGemini?: boolean;
 }): Promise<
   | { success: true; audioDataUrl: string; source: 'gemini-tts' | 'google-tts' }
   | { success: false; fallback: 'browser' }
@@ -346,8 +355,8 @@ export async function synthesizeSpeechWithGeminiAndFallback(params: {
   const langLabel =
     safeLang === 'th' ? 'Thai' : safeLang === 'en' ? 'English' : 'Arabic';
 
-  // 1. Primary: Gemini 3.8 Flash Lite TTS on v1beta with speechMetadata (only cleanText is spoken!)
-  const ttsAi = getGeminiTtsClient();
+  // 1. Primary: Gemini 3.8 Flash Lite TTS (skipped completely when skipGemini is true, e.g., student live subtitles)
+  const ttsAi = params.skipGemini ? null : getGeminiTtsClient();
   const ttsCooldownUntil = model429CooldownMap.get('gemini-3.8-flash-lite-tts') || 0;
   if (ttsAi && Date.now() >= ttsCooldownUntil) {
     try {
@@ -539,17 +548,10 @@ function getLocalizedGradeLabelServer(score: number, lang: 'ar' | 'th' | 'en'): 
   return 'Needs Retry';
 }
 
-const EVAL_MODEL_CASCADE: Array<{
-  model: string;
-  thinkingLevel: ThinkingLevel;
-  transientRetries: number;
-}> = [
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, transientRetries: 1 },
-  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, transientRetries: 0 },
-];
-
-// Short in-memory cooldown when a model hits 429 RESOURCE_EXHAUSTED so we don't repeatedly hammer an exhausted quota
-const model429CooldownMap = new Map<string, number>();
+const GROQ_CHAT_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_VISION_MODEL = 'meta-llama/llama-4-scout-17b-16e-instruct';
+const GROQ_VISION_MONITOR_KEY = 'groq/llama-4-scout-vision';
+const GROQ_WHISPER_MODEL = 'whisper-large-v3-turbo';
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -605,82 +607,447 @@ function formatFriendlyGeminiErrorMessage(err: any, lang: 'ar' | 'th' | 'en', fa
   return rawMsg;
 }
 
-async function generateWithModelCascade(
+async function generateWithGeminiModel(
   ai: GoogleGenAI,
+  candidate: { model: string; thinkingLevel: ThinkingLevel; transientRetries: number },
   requestBase: {
     contents: any;
     responseSchema: Record<string, any>;
     feature: GeminiFeatureKey;
   }
 ) {
+  const cooldownUntil = model429CooldownMap.get(candidate.model) || 0;
+  if (Date.now() < cooldownUntil) {
+    const quotaErr: any = new Error(`429 RESOURCE_EXHAUSTED (cooldown active for ${candidate.model})`);
+    quotaErr.status = 429;
+    throw quotaErr;
+  }
+
+  const maxAttempts = 1 + Math.max(0, candidate.transientRetries);
   let lastErr: any = null;
-  for (let i = 0; i < EVAL_MODEL_CASCADE.length; i += 1) {
-    const candidate = EVAL_MODEL_CASCADE[i];
-    const cooldownUntil = model429CooldownMap.get(candidate.model) || 0;
-    if (Date.now() < cooldownUntil) {
-      if (!lastErr) {
-        const quotaErr: any = new Error(`429 RESOURCE_EXHAUSTED (cooldown active for ${candidate.model})`);
-        quotaErr.status = 429;
-        lastErr = quotaErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await ai.models.generateContent({
+        model: candidate.model,
+        contents: requestBase.contents,
+        config: {
+          thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: requestBase.responseSchema,
+        },
+      });
+      recordGeminiApiCall({
+        model: candidate.model,
+        feature: requestBase.feature,
+        success: true,
+        statusCode: 200,
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
+      return response;
+    } catch (err: any) {
+      const status = extractGeminiHttpStatus(err);
+      if (status === 429) {
+        model429CooldownMap.set(candidate.model, Date.now() + 60_000);
       }
-      continue;
-    }
+      recordGeminiApiCall({
+        model: candidate.model,
+        feature: requestBase.feature,
+        success: false,
+        statusCode: status,
+        errorMessage: String(err?.message || err || ''),
+      });
+      lastErr = err;
 
-    const maxAttempts = 1 + Math.max(0, candidate.transientRetries);
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      try {
-        const response = await ai.models.generateContent({
-          model: candidate.model,
-          contents: requestBase.contents,
-          config: {
-            thinkingConfig: { thinkingLevel: candidate.thinkingLevel },
-            responseMimeType: 'application/json',
-            responseSchema: requestBase.responseSchema,
-          },
-        });
-        recordGeminiApiCall({
-          model: candidate.model,
-          feature: requestBase.feature,
-          success: true,
-          statusCode: 200,
-          usageMetadata: (response as any)?.usageMetadata || null,
-        });
-        return response;
-      } catch (err: any) {
-        const status = extractGeminiHttpStatus(err);
-        if (status === 429) {
-          model429CooldownMap.set(candidate.model, Date.now() + 60_000);
-        }
-        recordGeminiApiCall({
-          model: candidate.model,
-          feature: requestBase.feature,
-          success: false,
-          statusCode: status,
-          errorMessage: String(err?.message || err || ''),
-        });
-        lastErr = err;
-
-        // If the high-quota primary model (flash-lite) hit a temporary 503/5xx spike, pause briefly & retry same model before touching low-quota hydrogen
-        if (attempt < maxAttempts && isTransientServerSpikeError(status)) {
-          console.warn(
-            `Gemini model ${candidate.model} transient error (${status}), retrying same model in 850ms...`
-          );
-          await sleepMs(850);
-          continue;
-        }
-
-        const hasNext = i < EVAL_MODEL_CASCADE.length - 1;
-        if (hasNext && isRetryableGeminiCascadeError(err)) {
-          console.warn(
-            `Gemini evaluation model ${candidate.model} failed (${status}), failing over to next model...`
-          );
-          break;
-        }
-        throw err;
+      if (attempt < maxAttempts && isTransientServerSpikeError(status)) {
+        console.warn(
+          `Gemini model ${candidate.model} transient error (${status}), retrying same model in 850ms...`
+        );
+        await sleepMs(850);
+        continue;
       }
+      throw err;
     }
   }
-  throw lastErr || new Error('All Gemini evaluation models failed');
+  throw lastErr;
+}
+
+async function callGroqChatCompletion(params: {
+  apiModel: string;
+  monitorKey: string;
+  messages: any[];
+  responseFormatJson?: boolean;
+  feature: GeminiFeatureKey;
+  maxTokens?: number;
+}): Promise<string | null> {
+  const groqKey = getGroqApiKey();
+  if (!groqKey) return null;
+  const cooldownUntil = model429CooldownMap.get(params.monitorKey) || 0;
+  if (Date.now() < cooldownUntil) return null;
+
+  try {
+    const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${groqKey}`,
+      },
+      body: JSON.stringify({
+        model: params.apiModel,
+        messages: params.messages,
+        temperature: 0.2,
+        max_tokens: params.maxTokens || 700,
+        ...(params.responseFormatJson ? { response_format: { type: 'json_object' } } : {}),
+      }),
+    });
+
+    const json: any = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const st = Number(resp.status || 500);
+      if (st === 429) {
+        model429CooldownMap.set(params.monitorKey, Date.now() + 60_000);
+      }
+      recordGeminiApiCall({
+        model: params.monitorKey,
+        feature: params.feature,
+        success: false,
+        statusCode: st,
+        errorMessage: String(json?.error?.message || `Groq HTTP ${st}`),
+      });
+      return null;
+    }
+
+    const content = String(json?.choices?.[0]?.message?.content || '').trim();
+    const usage = json?.usage;
+    recordGeminiApiCall({
+      model: params.monitorKey,
+      feature: params.feature,
+      success: Boolean(content),
+      statusCode: content ? 200 : 500,
+      usageMetadata: usage
+        ? {
+            promptTokenCount: Number(usage.prompt_tokens || 0),
+            candidatesTokenCount: Number(usage.completion_tokens || 0),
+            totalTokenCount: Number(usage.total_tokens || 0),
+          }
+        : null,
+    });
+    return content || null;
+  } catch (err: any) {
+    recordGeminiApiCall({
+      model: params.monitorKey,
+      feature: params.feature,
+      success: false,
+      statusCode: 500,
+      errorMessage: String(err?.message || err || 'Groq network error'),
+    });
+    return null;
+  }
+}
+
+async function transcribeAudioWithGroqWhisper(params: {
+  audioBase64: string;
+  audioMimeType: string;
+  promptWord?: string;
+  feature: GeminiFeatureKey;
+}): Promise<string> {
+  const groqKey = getGroqApiKey();
+  const monitorKey = `groq/${GROQ_WHISPER_MODEL}`;
+  if (!groqKey || !params.audioBase64) return '';
+  const cooldownUntil = model429CooldownMap.get(monitorKey) || 0;
+  if (Date.now() < cooldownUntil) return '';
+
+  const bufObj = (globalThis as any).Buffer;
+  if (!bufObj) return '';
+
+  try {
+    const audioBuf: Buffer = bufObj.from(params.audioBase64, 'base64');
+    if (!audioBuf || audioBuf.length < 128) return '';
+
+    const ext = params.audioMimeType.includes('mp4')
+      ? 'm4a'
+      : params.audioMimeType.includes('ogg')
+      ? 'ogg'
+      : params.audioMimeType.includes('wav')
+      ? 'wav'
+      : 'webm';
+
+    const form = new FormData();
+    const audioBytes = new Uint8Array(audioBuf);
+    form.append('file', new Blob([audioBytes], { type: params.audioMimeType || 'audio/webm' }), `speech.${ext}`);
+    form.append('model', GROQ_WHISPER_MODEL);
+    form.append('language', 'ar');
+    form.append('temperature', '0');
+    if (params.promptWord) {
+      form.append('prompt', `كلمة عربية: ${params.promptWord}`);
+    }
+
+    const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${groqKey}`,
+      },
+      body: form,
+    });
+
+    const json: any = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const st = Number(resp.status || 500);
+      if (st === 429) {
+        model429CooldownMap.set(monitorKey, Date.now() + 60_000);
+      }
+      recordGeminiApiCall({
+        model: monitorKey,
+        feature: params.feature,
+        success: false,
+        statusCode: st,
+        errorMessage: String(json?.error?.message || `Groq Whisper HTTP ${st}`),
+      });
+      return '';
+    }
+
+    const txt = String(json?.text || '').trim();
+    recordGeminiApiCall({
+      model: monitorKey,
+      feature: params.feature,
+      success: true,
+      statusCode: 200,
+    });
+    return txt;
+  } catch (err: any) {
+    recordGeminiApiCall({
+      model: monitorKey,
+      feature: params.feature,
+      success: false,
+      statusCode: 500,
+      errorMessage: String(err?.message || err || 'Groq Whisper error'),
+    });
+    return '';
+  }
+}
+
+// Unified Translation Router: 1) gemini-3.1-flash-lite -> 2) Groq (silent backup) -> 3) Google Free -> MyMemory
+export async function translateTextWithAiRouter(
+  text: string,
+  targetLang: 'th' | 'en'
+): Promise<{ translated: string; engine: string } | null> {
+  const safeLang: 'th' | 'en' = targetLang === 'th' ? 'th' : 'en';
+  const langName = safeLang === 'th' ? 'Thai' : 'English';
+  const prompt = `Translate the following educational text from Arabic to natural, idiomatic ${langName}. Return ONLY the direct translation text with no markdown, quotes, or conversational explanations:\n\n${text}`;
+
+  const ai = getGeminiClient();
+  const geminiCooldownUntil = model429CooldownMap.get('gemini-3.1-flash-lite') || 0;
+  if (ai && Date.now() >= geminiCooldownUntil) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+      });
+      const translated = (response.text || '').trim().replace(/^["']|["']$/g, '');
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: true,
+        statusCode: 200,
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
+      if (translated && translated !== text) {
+        return { translated, engine: 'gemini' };
+      }
+    } catch (apiErr: any) {
+      const stCode = extractGeminiHttpStatus(apiErr);
+      if (stCode === 429) {
+        model429CooldownMap.set('gemini-3.1-flash-lite', Date.now() + 60_000);
+      }
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: false,
+        statusCode: stCode,
+        errorMessage: String(apiErr?.message || apiErr || ''),
+      });
+      console.warn('Gemini translate error, trying backup:', apiErr?.message || apiErr);
+    }
+  }
+
+  // Silent 2nd Backup: Groq (only when Gemini failed or exhausted)
+  const groqOut = await callGroqChatCompletion({
+    apiModel: GROQ_CHAT_MODEL,
+    monitorKey: `groq/${GROQ_CHAT_MODEL}`,
+    feature: 'translation',
+    messages: [{ role: 'user', content: prompt }],
+    maxTokens: 400,
+  });
+  if (groqOut) {
+    const clean = groqOut.replace(/^["']|["']$/g, '').trim();
+    if (clean && clean !== text) {
+      return { translated: clean, engine: 'groq' };
+    }
+  }
+
+  const httpFallback = await translateWithHttpFallbacks(text, safeLang);
+  if (httpFallback) {
+    return { translated: httpFallback, engine: 'http-fallback' };
+  }
+  return null;
+}
+
+export async function translateLiveCaptionWithAiRouter(
+  text: string
+): Promise<{ th: string; en: string; engine: string } | null> {
+  const prompt = `Translate this spoken Arabic educational sentence into natural, idiomatic Thai and English. Return ONLY a strict JSON object with keys "th" and "en" without markdown formatting or conversational text. Example: {"th": "...", "en": "..."}\n\nArabic: "${text}"`;
+
+  const ai = getGeminiClient();
+  const geminiCooldownUntil = model429CooldownMap.get('gemini-3.1-flash-lite') || 0;
+  if (ai && Date.now() >= geminiCooldownUntil) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+        config: { responseMimeType: 'application/json' },
+      });
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: true,
+        statusCode: 200,
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
+      const parsed = JSON.parse(cleanJsonText(response.text || '{}'));
+      if (parsed.th || parsed.en) {
+        return {
+          th: String(parsed.th || '').trim(),
+          en: String(parsed.en || '').trim(),
+          engine: 'gemini',
+        };
+      }
+    } catch (apiErr: any) {
+      const stCode = extractGeminiHttpStatus(apiErr);
+      if (stCode === 429) {
+        model429CooldownMap.set('gemini-3.1-flash-lite', Date.now() + 60_000);
+      }
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: false,
+        statusCode: stCode,
+        errorMessage: String(apiErr?.message || apiErr || ''),
+      });
+      console.warn('Gemini live caption error, trying backup:', apiErr?.message || apiErr);
+    }
+  }
+
+  // Silent 2nd Backup: Groq
+  const groqRaw = await callGroqChatCompletion({
+    apiModel: GROQ_CHAT_MODEL,
+    monitorKey: `groq/${GROQ_CHAT_MODEL}`,
+    feature: 'translation',
+    messages: [{ role: 'user', content: prompt }],
+    responseFormatJson: true,
+    maxTokens: 350,
+  });
+  if (groqRaw) {
+    try {
+      const parsed = JSON.parse(cleanJsonText(groqRaw));
+      if (parsed?.th || parsed?.en) {
+        return {
+          th: String(parsed.th || '').trim(),
+          en: String(parsed.en || '').trim(),
+          engine: 'groq',
+        };
+      }
+    } catch {}
+  }
+
+  const [th, en] = await Promise.all([
+    translateWithHttpFallbacks(text, 'th'),
+    translateWithHttpFallbacks(text, 'en'),
+  ]);
+  if (th || en) {
+    return { th, en, engine: 'http-fallback' };
+  }
+  return null;
+}
+
+export async function translateBatchWithAiRouter(
+  items: Array<{ key: string; ar: string }>
+): Promise<{ translations: Record<string, { th: string; en: string }>; engine: string }> {
+  const prompt = `Translate each of the following Arabic educational phrases into natural Thai (th) and English (en).
+Return ONLY a valid JSON object matching this exact schema (use the exact "key" values provided):
+{
+  "keyName": { "th": "Thai translation", "en": "English translation" }
+}
+
+Input items:
+${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar || '') })))}
+`;
+
+  const ai = getGeminiClient();
+  const geminiCooldownUntil = model429CooldownMap.get('gemini-3.1-flash-lite') || 0;
+  if (ai && Date.now() >= geminiCooldownUntil) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+        config: { responseMimeType: 'application/json' },
+      });
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: true,
+        statusCode: 200,
+        usageMetadata: (response as any)?.usageMetadata || null,
+      });
+      const parsed = JSON.parse(cleanJsonText(response.text || '{}'));
+      if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+        return { translations: parsed, engine: 'gemini' };
+      }
+    } catch (apiErr: any) {
+      const stCode = extractGeminiHttpStatus(apiErr);
+      if (stCode === 429) {
+        model429CooldownMap.set('gemini-3.1-flash-lite', Date.now() + 60_000);
+      }
+      recordGeminiApiCall({
+        model: 'gemini-3.1-flash-lite',
+        feature: 'translation',
+        success: false,
+        statusCode: stCode,
+        errorMessage: String(apiErr?.message || apiErr || ''),
+      });
+      console.warn('Gemini batch translation error, trying backup:', apiErr?.message || apiErr);
+    }
+  }
+
+  // Silent 2nd Backup: Groq
+  const groqRaw = await callGroqChatCompletion({
+    apiModel: GROQ_CHAT_MODEL,
+    monitorKey: `groq/${GROQ_CHAT_MODEL}`,
+    feature: 'translation',
+    messages: [{ role: 'user', content: prompt }],
+    responseFormatJson: true,
+    maxTokens: 1600,
+  });
+  if (groqRaw) {
+    try {
+      const parsed = JSON.parse(cleanJsonText(groqRaw));
+      if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+        return { translations: parsed, engine: 'groq' };
+      }
+    } catch {}
+  }
+
+  const fallbackTranslations: Record<string, { th: string; en: string }> = {};
+  await Promise.all(
+    items.map(async (item: any) => {
+      const src = String(item.ar || item.key || '').trim();
+      if (!src) return;
+      const [th, en] = await Promise.all([
+        translateWithHttpFallbacks(src, 'th'),
+        translateWithHttpFallbacks(src, 'en'),
+      ]);
+      fallbackTranslations[String(item.key)] = { th, en };
+    })
+  );
+  return { translations: fallbackTranslations, engine: 'http-fallback' };
 }
 
 export async function evaluatePronunciationWithGemini(params: {
@@ -735,7 +1102,8 @@ export async function evaluatePronunciationWithGemini(params: {
   if (!rawMime || rawMime === 'audio/*') rawMime = 'audio/webm';
 
   const ai = getGeminiClient();
-  if (!ai) {
+  const groqAvailable = Boolean(getGroqApiKey());
+  if (!ai && !groqAvailable) {
     return {
       success: false,
       statusCode: 503,
@@ -808,17 +1176,89 @@ ${spokenText ? `نص أولي من المتصفح (للاستئناس فقط): $
       requiredFields.push('feedbackLocalized', 'makhrajAdviceLocalized');
     }
 
-    const response = await generateWithModelCascade(ai, {
-      feature: 'pronunciation',
-      contents: { parts },
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: schemaProps,
-        required: requiredFields,
-      },
-    });
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: schemaProps,
+      required: requiredFields,
+    };
 
-    const rawJson = cleanJsonText(response.text || '{}');
+    let rawJsonText = '';
+    let primaryErr: any = null;
+
+    // 1. Primary: gemini-3.1-flash-lite
+    if (ai) {
+      try {
+        const res1 = await generateWithGeminiModel(
+          ai,
+          { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, transientRetries: 1 },
+          { feature: 'pronunciation', contents: { parts }, responseSchema }
+        );
+        rawJsonText = res1.text || '';
+      } catch (err1: any) {
+        primaryErr = err1;
+      }
+    }
+
+    // 2. Silent 2nd Backup: Groq Whisper (Audio -> Arabic text) + Llama 3.3 (protects iOS & free quota when Gemini hits 1,500 limit)
+    if (!rawJsonText && groqAvailable) {
+      const whisperTranscript = audioBase64
+        ? await transcribeAudioWithGroqWhisper({
+            audioBase64,
+            audioMimeType: rawMime,
+            promptWord: targetWord,
+            feature: 'pronunciation',
+          })
+        : '';
+      const effectiveTranscript = whisperTranscript || spokenText;
+      if (effectiveTranscript) {
+        const groqPrompt = `أنت معلم لغة عربية وتجويد. قيّم نطق الطالب بناءً على النص الملتقط صوتياً:
+المطلوب نطقه: «${targetWord}»
+التصنيف: ${category} | مستوى الصعوبة: ${difficultyLevel} | التكرار المطلوب: ${requiredRepetitions}
+ما سُمع من الطالب: «${effectiveTranscript}»
+${makhrajTip ? `ملاحظة المخرج: ${makhrajTip}` : ''}
+
+أعد كائن JSON فقط بالحقول التالية:
+{
+  "transcript": "${effectiveTranscript.replace(/"/g, '\\"')}",
+  "score": 0-100,
+  "isMatch": true/false (true إذا score >= 65),
+  "repetitionsDetected": عدد التكرارات الظاهرة,
+  "feedback": "تعليق مشجع ومختصر بالعربية",
+  "makhrajAdvice": "نصيحة مخرج صوتي مختصرة بالعربية"${
+          studentLang !== 'ar'
+            ? `,\n  "feedbackLocalized": "Feedback in ${studentLang === 'th' ? 'Thai' : 'English'}",\n  "makhrajAdviceLocalized": "Articulation advice in ${studentLang === 'th' ? 'Thai' : 'English'}"`
+            : ''
+        }
+}`;
+        const groqOut = await callGroqChatCompletion({
+          apiModel: GROQ_CHAT_MODEL,
+          monitorKey: `groq/${GROQ_CHAT_MODEL}`,
+          feature: 'pronunciation',
+          messages: [{ role: 'user', content: groqPrompt }],
+          responseFormatJson: true,
+          maxTokens: 450,
+        });
+        if (groqOut) {
+          rawJsonText = groqOut;
+        }
+      }
+    }
+
+    // 3. Last AI Fallback: gemini-4-hydrogen (only if both flash-lite and Groq failed)
+    if (!rawJsonText && ai && (!primaryErr || isRetryableGeminiCascadeError(primaryErr))) {
+      const resLast = await generateWithGeminiModel(
+        ai,
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, transientRetries: 0 },
+        { feature: 'pronunciation', contents: { parts }, responseSchema }
+      );
+      rawJsonText = resLast.text || '';
+    }
+
+    if (!rawJsonText) {
+      throw primaryErr || new Error('No AI evaluation response returned');
+    }
+
+    const rawJson = cleanJsonText(rawJsonText || '{}');
     const parsed = JSON.parse(rawJson || '{}');
     const score = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
     const reps = Math.max(0, Math.round(Number(parsed.repetitionsDetected ?? 0)));
@@ -960,7 +1400,8 @@ export async function evaluateWritingWithGemini(params: {
   if (!ALLOWED_WRITING_MIME.has(rawMime)) rawMime = 'image/png';
 
   const ai = getGeminiClient();
-  if (!ai) {
+  const groqAvailable = Boolean(getGroqApiKey());
+  if (!ai && !groqAvailable) {
     return {
       success: false,
       statusCode: 503,
@@ -1054,27 +1495,82 @@ ${difficulty ? `المستوى والضوابط: ${difficulty}` : ''}
       requiredFields.push('feedbackLocalized', 'strokeAdviceLocalized');
     }
 
-    const response = await generateWithModelCascade(ai, {
-      feature: 'writing',
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: rawMime,
-              data: imageBase64,
-            },
-          },
-          { text: promptText },
-        ],
-      },
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: schemaProps,
-        required: requiredFields,
-      },
-    });
+    const responseSchema = {
+      type: Type.OBJECT,
+      properties: schemaProps,
+      required: requiredFields,
+    };
 
-    const rawJson = cleanJsonText(response.text || '{}');
+    const contentsPayload = {
+      parts: [
+        {
+          inlineData: {
+            mimeType: rawMime,
+            data: imageBase64,
+          },
+        },
+        { text: promptText },
+      ],
+    };
+
+    let rawJsonText = '';
+    let primaryErr: any = null;
+
+    // 1. Primary: gemini-3.1-flash-lite
+    if (ai) {
+      try {
+        const res1 = await generateWithGeminiModel(
+          ai,
+          { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, transientRetries: 1 },
+          { feature: 'writing', contents: contentsPayload, responseSchema }
+        );
+        rawJsonText = res1.text || '';
+      } catch (err1: any) {
+        primaryErr = err1;
+      }
+    }
+
+    // 2. Silent 2nd Backup: Groq Vision (only if Gemini primary failed/exhausted)
+    if (!rawJsonText && groqAvailable) {
+      const groqPrompt = `${promptText}\n\nأعد كائن JSON صالح فقط يحتوي على الحقول: score (رقم 0-100), isMatch (boolean), feedback (نص عربي), strokeAdvice (نص عربي)${
+        studentLang !== 'ar' ? ', feedbackLocalized, strokeAdviceLocalized' : ''
+      }.`;
+      const groqOut = await callGroqChatCompletion({
+        apiModel: GROQ_VISION_MODEL,
+        monitorKey: GROQ_VISION_MONITOR_KEY,
+        feature: 'writing',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: groqPrompt },
+              { type: 'image_url', image_url: { url: `data:${rawMime};base64,${imageBase64}` } },
+            ],
+          },
+        ],
+        responseFormatJson: true,
+        maxTokens: 500,
+      });
+      if (groqOut) {
+        rawJsonText = groqOut;
+      }
+    }
+
+    // 3. Last AI Fallback: gemini-4-hydrogen
+    if (!rawJsonText && ai && (!primaryErr || isRetryableGeminiCascadeError(primaryErr))) {
+      const resLast = await generateWithGeminiModel(
+        ai,
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, transientRetries: 0 },
+        { feature: 'writing', contents: contentsPayload, responseSchema }
+      );
+      rawJsonText = resLast.text || '';
+    }
+
+    if (!rawJsonText) {
+      throw primaryErr || new Error('No AI writing evaluation response returned');
+    }
+
+    const rawJson = cleanJsonText(rawJsonText || '{}');
     const parsed = JSON.parse(rawJson || '{}');
     const aiScore = Math.max(0, Math.min(100, Math.round(Number(parsed.score ?? 0))));
     let score = aiScore;

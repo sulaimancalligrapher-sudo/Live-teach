@@ -3066,10 +3066,15 @@ export async function setupLiveSubtitlesSheetApi(): Promise<{ success: boolean; 
 
 export async function fetchTtsAudio(
   text: string,
-  lang: 'ar' | 'th' | 'en'
+  lang: 'ar' | 'th' | 'en',
+  options?: { skipGemini?: boolean }
 ): Promise<{ success: boolean; audioDataUrl?: string; fallback?: 'browser'; source?: string }> {
   try {
-    const data = await safePostJson('/api/tts', { text, lang });
+    const data = await safePostJson('/api/tts', {
+      text,
+      lang,
+      skipGemini: Boolean(options?.skipGemini),
+    });
     if (data?.success && data?.audioDataUrl) {
       return { success: true, audioDataUrl: data.audioDataUrl, source: data.source };
     }

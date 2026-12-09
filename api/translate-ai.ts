@@ -1,8 +1,7 @@
 import {
   setCorsHeaders,
   parseBody,
-  getGeminiClient,
-  translateWithHttpFallbacks,
+  translateTextWithAiRouter,
 } from './_shared.ts';
 
 export default async function handler(req: any, res: any) {
@@ -19,27 +18,13 @@ export default async function handler(req: any, res: any) {
     }
 
     const safeLang: 'th' | 'en' = targetLang === 'th' ? 'th' : 'en';
-    const langName = safeLang === 'th' ? 'Thai' : 'English';
-    const ai = getGeminiClient();
-
-    if (ai) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-3.1-flash-lite',
-          contents: `Translate the following educational text from Arabic to natural, idiomatic ${langName}. Return ONLY the direct translation text with no markdown, quotes, or conversational explanations:\n\n${text}`,
-        });
-        const translated = (response.text || '').trim().replace(/^["']|["']$/g, '');
-        if (translated && translated !== text) {
-          return res.status(200).json({ success: true, translated, engine: 'gemini' });
-        }
-      } catch (err: any) {
-        console.warn('Vercel translate-ai Gemini error:', err?.message || err);
-      }
-    }
-
-    const fallback = await translateWithHttpFallbacks(text, safeLang);
-    if (fallback) {
-      return res.status(200).json({ success: true, translated: fallback, engine: 'http-fallback' });
+    const result = await translateTextWithAiRouter(text, safeLang);
+    if (result?.translated) {
+      return res.status(200).json({
+        success: true,
+        translated: result.translated,
+        engine: result.engine,
+      });
     }
 
     return res.status(200).json({ success: false, error: 'Translation unavailable' });

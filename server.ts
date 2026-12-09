@@ -14,9 +14,11 @@ import {
   evaluatePronunciationWithGemini,
   evaluateWritingWithGemini,
   synthesizeSpeechWithGeminiAndFallback,
+  translateTextWithAiRouter,
+  translateLiveCaptionWithAiRouter,
+  translateBatchWithAiRouter,
 } from "./api/_shared.ts";
 import {
-  recordGeminiApiCall,
   recordGeminiCacheHit,
   getGeminiUsageReport,
   updateGeminiUsageSettings,
@@ -1393,7 +1395,7 @@ async function startServer() {
       .trim();
   }
 
-  // AI Single Translation Endpoint using @google/genai
+  // AI Single Translation Endpoint (Gemini 3.1 Flash Lite primary -> Groq silent backup -> Google/MyMemory/Dictionary)
   app.post("/api/translate-ai", async (req, res) => {
     try {
       const { text, targetLang } = req.body;
@@ -1402,50 +1404,11 @@ async function startServer() {
       }
 
       const safeLang: 'th' | 'en' = targetLang === 'th' ? 'th' : 'en';
-      const langName = safeLang === 'th' ? 'Thai' : 'English';
-      const ai = await getGeminiClient();
-
-      if (ai) {
-        try {
-          const response = await ai.models.generateContent({
-            model: "gemini-3.1-flash-lite",
-            contents: `Translate the following educational text from Arabic to natural, idiomatic ${langName}. Return ONLY the direct translation text with no markdown, quotes, or conversational explanations:\n\n${text}`
-          });
-          const translated = (response.text || "").trim().replace(/^["']|["']$/g, '');
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: true,
-            statusCode: 200,
-            usageMetadata: (response as any)?.usageMetadata || null,
-          });
-          if (translated && translated !== text) {
-            return res.json({ success: true, translated, engine: 'gemini' });
-          }
-        } catch (apiErr: any) {
-          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: false,
-            statusCode: stCode,
-            errorMessage: String(apiErr?.message || apiErr || ''),
-          });
-          console.warn("Gemini translate error, using fallback:", apiErr.message);
-        }
+      const routed = await translateTextWithAiRouter(text, safeLang);
+      if (routed?.translated) {
+        return res.json({ success: true, translated: routed.translated, engine: routed.engine });
       }
 
-      const gFallback = await translateViaGoogleFree(text, safeLang);
-      if (gFallback) {
-        return res.json({ success: true, translated: gFallback, engine: 'google-free' });
-      }
-
-      const mmFallback = await translateViaMyMemory(text, safeLang);
-      if (mmFallback) {
-        return res.json({ success: true, translated: mmFallback, engine: 'mymemory' });
-      }
-
-      // Dictionary fallback
       const fallback = lookupFallbackTranslation(text, safeLang);
       return res.json({ success: true, translated: fallback, engine: 'dictionary' });
     } catch (err: any) {
@@ -1461,53 +1424,12 @@ async function startServer() {
         return res.status(400).json({ success: false, error: "Text is required" });
       }
 
-      const ai = await getGeminiClient();
-      if (ai) {
-        try {
-          const response = await ai.models.generateContent({
-            model: "gemini-3.1-flash-lite",
-            contents: `Translate this spoken Arabic educational sentence into natural, idiomatic Thai and English. Return ONLY a strict JSON object with keys "th" and "en" without markdown formatting or conversational text. Example: {"th": "...", "en": "..."}\n\nArabic: "${text}"`,
-            config: {
-              responseMimeType: "application/json"
-            }
-          });
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: true,
-            statusCode: 200,
-            usageMetadata: (response as any)?.usageMetadata || null,
-          });
-          const parsed = JSON.parse(cleanJsonText(response.text || "{}"));
-          if (parsed.th || parsed.en) {
-            return res.json({
-              success: true,
-              th: String(parsed.th || '').trim(),
-              en: String(parsed.en || '').trim()
-            });
-          }
-        } catch (apiErr: any) {
-          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: false,
-            statusCode: stCode,
-            errorMessage: String(apiErr?.message || apiErr || ''),
-          });
-          console.warn("Gemini live caption translation error:", apiErr.message);
-        }
-      }
-
-      // HTTP translation fallbacks
-      const [gTh, gEn] = await Promise.all([
-        translateViaGoogleFree(text, 'th').then((r) => r || translateViaMyMemory(text, 'th')),
-        translateViaGoogleFree(text, 'en').then((r) => r || translateViaMyMemory(text, 'en')),
-      ]);
+      const routed = await translateLiveCaptionWithAiRouter(text);
       return res.json({
         success: true,
-        th: gTh || lookupFallbackTranslation(text, 'th'),
-        en: gEn || lookupFallbackTranslation(text, 'en')
+        th: routed?.th || lookupFallbackTranslation(text, 'th'),
+        en: routed?.en || lookupFallbackTranslation(text, 'en'),
+        engine: routed?.engine || 'dictionary',
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -1522,63 +1444,19 @@ async function startServer() {
         return res.status(400).json({ success: false, error: "Items array required" });
       }
 
-      const ai = await getGeminiClient();
-      if (ai) {
-        try {
-          const prompt = `Translate each of the following Arabic educational phrases into natural Thai (th) and English (en).
-Return ONLY a valid JSON object matching this exact schema (use the exact "key" values provided):
-{
-  "keyName": { "th": "Thai translation", "en": "English translation" }
-}
-
-Input items:
-${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar || '') })))}
-`;
-          const response = await ai.models.generateContent({
-            model: "gemini-3.1-flash-lite",
-            contents: prompt,
-            config: { responseMimeType: "application/json" }
-          });
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: true,
-            statusCode: 200,
-            usageMetadata: (response as any)?.usageMetadata || null,
-          });
-          const parsed = JSON.parse(cleanJsonText(response.text || "{}"));
-          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-            return res.json({ success: true, translations: parsed, engine: 'gemini' });
-          }
-        } catch (apiErr: any) {
-          const stCode = Number(apiErr?.status || apiErr?.code || 0) || (String(apiErr?.message || '').includes('429') ? 429 : 500);
-          recordGeminiApiCall({
-            model: "gemini-3.1-flash-lite",
-            feature: "translation",
-            success: false,
-            statusCode: stCode,
-            errorMessage: String(apiErr?.message || apiErr || ''),
-          });
-          console.warn("Gemini batch translation error:", apiErr.message);
+      const routed = await translateBatchWithAiRouter(items);
+      const out = { ...(routed.translations || {}) };
+      for (const item of items) {
+        const key = String(item.key);
+        const src = String(item.ar || key || '').trim();
+        if (!out[key] || (!out[key].th && !out[key].en)) {
+          out[key] = {
+            th: lookupFallbackTranslation(src, 'th'),
+            en: lookupFallbackTranslation(src, 'en'),
+          };
         }
       }
-
-      // Real HTTP translation fallback for each item if Gemini fails
-      const fallbackTranslations: Record<string, { th: string; en: string }> = {};
-      await Promise.all(
-        items.map(async (item: any) => {
-          const src = String(item.ar || item.key || '').trim();
-          const [gTh, gEn] = await Promise.all([
-            translateViaGoogleFree(src, 'th').then((r) => r || translateViaMyMemory(src, 'th')),
-            translateViaGoogleFree(src, 'en').then((r) => r || translateViaMyMemory(src, 'en')),
-          ]);
-          fallbackTranslations[String(item.key)] = {
-            th: gTh || lookupFallbackTranslation(src, 'th'),
-            en: gEn || lookupFallbackTranslation(src, 'en')
-          };
-        })
-      );
-      return res.json({ success: true, translations: fallbackTranslations, engine: 'http-fallback' });
+      return res.json({ success: true, translations: out, engine: routed.engine });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -1601,7 +1479,7 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
   // Server-side Text-to-Speech Endpoint (Arabic / Thai / English)
   app.post("/api/tts", async (req, res) => {
     try {
-      const { text, lang } = req.body || {};
+      const { text, lang, skipGemini } = req.body || {};
       if (!text || typeof text !== 'string' || !text.trim()) {
         return res.status(400).json({ success: false, error: "Text is required" });
       }
@@ -1609,27 +1487,29 @@ ${JSON.stringify(items.map((i: any) => ({ key: String(i.key), ar: String(i.ar ||
       const safeLang: 'ar' | 'th' | 'en' =
         lang === 'th' ? 'th' : lang === 'en' ? 'en' : 'ar';
       const cleanText = text.trim().slice(0, 600);
-      const cacheKey = `${safeLang}:${cleanText}`;
+      const freeOnly = Boolean(skipGemini);
+      const cacheKey = `${freeOnly ? 'free:' : ''}${safeLang}:${cleanText}`;
 
       const cached = ttsCache.get(cacheKey);
       if (cached) {
-        // Refresh LRU order & count saved Gemini TTS request
         setTtsCache(cacheKey, cached);
-        recordGeminiCacheHit('tts');
+        if (!freeOnly) {
+          recordGeminiCacheHit('tts');
+        }
         return res.json({ success: true, audioDataUrl: cached.audioDataUrl, source: cached.source, cached: true });
       }
 
-      // 1-2. Shared v1beta Gemini TTS (speechMetadata only, no English instruction spoken) + Google TTS fallback
       const result = await synthesizeSpeechWithGeminiAndFallback({
         text: cleanText,
         lang: safeLang,
+        skipGemini: freeOnly,
       });
       if (result.success) {
         setTtsCache(cacheKey, { audioDataUrl: result.audioDataUrl, source: result.source });
         return res.json({ success: true, audioDataUrl: result.audioDataUrl, source: result.source });
       }
 
-      // 3. Final fallback hint for browser SpeechSynthesis
+      // Final fallback hint for browser SpeechSynthesis
       return res.json({ success: false, fallback: 'browser' });
     } catch (err: any) {
       console.error("/api/tts unexpected error:", err);

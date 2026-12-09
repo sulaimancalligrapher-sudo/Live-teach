@@ -1363,6 +1363,7 @@ export interface GeminiUsageReportResponse {
   config?: GeminiUsageLimitsConfig;
   msUntilReset?: number;
   hasApiKeyConfigured?: boolean;
+  hasGroqKeyConfigured?: boolean;
   error?: string;
 }
 

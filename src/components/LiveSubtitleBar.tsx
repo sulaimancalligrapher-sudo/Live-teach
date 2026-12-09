@@ -146,14 +146,23 @@ export default function LiveSubtitleBar({
     setIsSpeaking(false);
   }, []);
 
-  const speakWithBrowserFallback = useCallback((text: string, lang: Language, seq: number) => {
+  const speakWithBrowserFallback = useCallback((text: string, lang: Language, seq: number, onFail?: () => void) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
       setIsSpeaking(false);
+      if (onFail) onFail();
       return;
     }
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
+      const targetPrefix = lang === 'th' ? 'th' : lang === 'en' ? 'en' : 'ar';
+      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+      const matchedVoice = voices.find((v) =>
+        String(v.lang || '').toLowerCase().startsWith(targetPrefix)
+      );
+      if (matchedVoice) {
+        utter.voice = matchedVoice;
+      }
       utter.lang = lang === 'th' ? 'th-TH' : lang === 'en' ? 'en-US' : 'ar-SA';
       utter.rate = 0.96;
       utter.onstart = () => {
@@ -163,28 +172,29 @@ export default function LiveSubtitleBar({
         if (playbackSeqRef.current === seq) setIsSpeaking(false);
       };
       utter.onerror = () => {
-        if (playbackSeqRef.current === seq) setIsSpeaking(false);
+        if (playbackSeqRef.current === seq) {
+          setIsSpeaking(false);
+          if (onFail) onFail();
+        }
       };
       window.speechSynthesis.speak(utter);
     } catch {
       setIsSpeaking(false);
+      if (onFail) onFail();
     }
   }, []);
 
-  const playSubtitleVoice = useCallback(
-    async (textToSpeak: string, lang: Language) => {
-      if (!textToSpeak || suspendAudio) return;
-
-      stopAllAudio();
-      const seq = playbackSeqRef.current;
+  const playFreeServerTts = useCallback(
+    async (textToSpeak: string, lang: Language, seq: number) => {
+      if (playbackSeqRef.current !== seq) return;
       setIsLoadingAudio(true);
 
-      // Prepare shared audio element
       if (!audioElRef.current) {
         audioElRef.current = new Audio();
       }
 
-      const res = await fetchTtsAudio(textToSpeak, lang);
+      // Strictly skip Gemini TTS so live subtitles consume 0 Gemini points (free Google TTS + cache only)
+      const res = await fetchTtsAudio(textToSpeak, lang, { skipGemini: true });
       if (playbackSeqRef.current !== seq) {
         setIsLoadingAudio(false);
         return;
@@ -216,7 +226,35 @@ export default function LiveSubtitleBar({
         speakWithBrowserFallback(textToSpeak, lang, seq);
       }
     },
-    [suspendAudio, stopAllAudio, speakWithBrowserFallback]
+    [speakWithBrowserFallback]
+  );
+
+  const playSubtitleVoice = useCallback(
+    async (textToSpeak: string, lang: Language) => {
+      if (!textToSpeak || suspendAudio) return;
+
+      stopAllAudio();
+      const seq = playbackSeqRef.current;
+
+      // 1. Zero-server local device voice when the student's browser explicitly has a matching voice installed
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        const targetPrefix = lang === 'th' ? 'th' : lang === 'en' ? 'en' : 'ar';
+        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+        const hasLocalVoice = voices.some((v) =>
+          String(v.lang || '').toLowerCase().startsWith(targetPrefix)
+        );
+        if (hasLocalVoice) {
+          speakWithBrowserFallback(textToSpeak, lang, seq, () => {
+            void playFreeServerTts(textToSpeak, lang, seq);
+          });
+          return;
+        }
+      }
+
+      // 2. Fallback to free server Google TTS MP3 (with skipGemini: true => 0 Gemini points)
+      await playFreeServerTts(textToSpeak, lang, seq);
+    },
+    [suspendAudio, stopAllAudio, speakWithBrowserFallback, playFreeServerTts]
   );
 
   // Trigger TTS automatically on new subtitle line only when teacher allowed audio & student enabled it

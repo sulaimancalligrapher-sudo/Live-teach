@@ -12,7 +12,7 @@ export default async function handler(req: any, res: any) {
   }
 
   try {
-    const { text, lang } = parseBody(req);
+    const { text, lang, skipGemini } = parseBody(req);
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({ success: false, error: 'Text is required' });
     }
@@ -23,6 +23,7 @@ export default async function handler(req: any, res: any) {
     const result = await synthesizeSpeechWithGeminiAndFallback({
       text: text.trim().slice(0, 600),
       lang: safeLang,
+      skipGemini: Boolean(skipGemini),
     });
 
     if (result.success) {

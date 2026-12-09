@@ -29,26 +29,44 @@ const DEFAULT_FREE_LIMITS: Record<string, number> = {
   'gemini-3.1-flash-lite': 1500,
   'gemini-4-hydrogen': 20,
   'gemini-3.8-flash-lite-tts': 100,
+  'groq/whisper-large-v3-turbo': 2000,
+  'groq/llama-3.3-70b-versatile': 1000,
+  'groq/llama-4-scout-vision': 1000,
 };
 
 const DEFAULT_PAID_LIMITS: Record<string, number> = {
   'gemini-3.1-flash-lite': 10000,
   'gemini-4-hydrogen': 10000,
   'gemini-3.8-flash-lite-tts': 5000,
+  'groq/whisper-large-v3-turbo': 10000,
+  'groq/llama-3.3-70b-versatile': 10000,
+  'groq/llama-4-scout-vision': 10000,
 };
 
 const MODEL_DESCRIPTIONS: Record<string, { title: string; role: string }> = {
   'gemini-3.1-flash-lite': {
     title: 'Gemini 3.1 Flash Lite',
-    role: 'النطق التفاعلي، تقييم الرسم والكتابة، والترجمة الفورية',
+    role: 'المحرك الأساسي الوحيد: النطق التفاعلي، تقييم الرسم والكتابة، والترجمة الفورية',
   },
   'gemini-4-hydrogen': {
     title: 'Gemini 4 Hydrogen',
-    role: 'الاحتياطي المتقدم لتقييم الكتابة والنطق عند الطلب',
+    role: 'الاحتياطي المتقدم لتقييم الكتابة والنطق عند الطلب (بعد تعذّر الأساسي والاحتياطي)',
   },
   'gemini-3.8-flash-lite-tts': {
     title: 'Gemini 3.8 Flash Lite TTS',
-    role: 'توليد الصوت الآلي العربي للتمارين',
+    role: 'توليد الصوت الآلي العربي للتمارين فقط (صوت الترجمة المباشرة مجاني 100%)',
+  },
+  'groq/whisper-large-v3-turbo': {
+    title: 'Groq Whisper Large v3 Turbo',
+    role: 'الاحتياطي الثاني الصامت لتفريغ الصوت (يحمي طلاب الآيفون في النطق عند نفاد Gemini)',
+  },
+  'groq/llama-3.3-70b-versatile': {
+    title: 'Groq Llama 3.3 70B',
+    role: 'الاحتياطي الثاني الصامت للترجمة الفورية وتقييم النطق عند نفاد Gemini',
+  },
+  'groq/llama-4-scout-vision': {
+    title: 'Groq Llama 4 Scout Vision',
+    role: 'الاحتياطي الثاني الصامت لتقييم السبورة والكتابة بالصور عند نفاد Gemini',
   },
 };
 
@@ -90,6 +108,9 @@ export default function GeminiUsageMonitorPanel() {
     'gemini-3.1-flash-lite': '1500',
     'gemini-4-hydrogen': '20',
     'gemini-3.8-flash-lite-tts': '100',
+    'groq/whisper-large-v3-turbo': '2000',
+    'groq/llama-3.3-70b-versatile': '1000',
+    'groq/llama-4-scout-vision': '1000',
   });
 
   const loadReport = async (silent = false) => {
@@ -189,7 +210,14 @@ export default function GeminiUsageMonitorPanel() {
   const daily = report?.daily;
   const modelsList = useMemo<GeminiModelUsageStats[]>(() => {
     if (!daily?.models) return [];
-    const order = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen', 'gemini-3.8-flash-lite-tts'];
+    const order = [
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash-lite-tts',
+      'groq/whisper-large-v3-turbo',
+      'groq/llama-3.3-70b-versatile',
+      'groq/llama-4-scout-vision',
+    ];
     return Object.values(daily.models).sort((a, b) => {
       const ia = order.indexOf(a.model);
       const ib = order.indexOf(b.model);
@@ -230,7 +258,7 @@ export default function GeminiUsageMonitorPanel() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base sm:text-lg font-black text-white">
-                مراقب استهلاك وحصص Gemini API
+                مراقب استهلاك وحصص الذكاء الاصطناعي (Gemini + Groq الاحتياطي)
               </h2>
               <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[11px] font-mono text-slate-300 tabular-nums">
                 {daily?.dateKey || 'Pacific Quota Day'}
@@ -238,17 +266,28 @@ export default function GeminiUsageMonitorPanel() {
               {report?.hasApiKeyConfigured ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
                   <CheckCircle2 className="w-3 h-3" />
-                  <span>المفتاح متاح في الخادم</span>
+                  <span>مفتاح Gemini متاح</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/15 border border-rose-500/30 text-rose-300 text-[11px] font-bold">
                   <ShieldAlert className="w-3 h-3" />
-                  <span>مفتاح الخادم غير مضبوط</span>
+                  <span>مفتاح Gemini غير مضبوط</span>
+                </span>
+              )}
+              {report?.hasGroqKeyConfigured ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>مفتاح Groq الاحتياطي متاح</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold">
+                  <AlertTriangle className="w-3 h-3 text-amber-400" />
+                  <span>Groq الاحتياطي: غير مضبوط (اختياري)</span>
                 </span>
               )}
             </div>
             <p className="text-xs text-slate-400 mt-1">
-              قياس فعلي لعدد الطلبات والتوكنز ووفورات الكاش وأخطاء ضغط الحصة (429) بتوقيت التصفير اليومي (Pacific Midnight).
+              قياس فعلي لطلبات Gemini الأساسي واحتياطي Groq الصامت ووفورات الكاش وأخطاء الحصة (429) بتوقيت التصفير اليومي (Pacific Midnight).
             </p>
           </div>
         </div>

@@ -60,12 +60,18 @@ export const DEFAULT_FREE_MODEL_LIMITS: Record<string, number> = {
   'gemini-3.1-flash-lite': 1500,
   'gemini-4-hydrogen': 20,
   'gemini-3.8-flash-lite-tts': 100,
+  'groq/whisper-large-v3-turbo': 2000,
+  'groq/llama-3.3-70b-versatile': 1000,
+  'groq/llama-4-scout-vision': 1000,
 };
 
 export const DEFAULT_PAID_MODEL_LIMITS: Record<string, number> = {
   'gemini-3.1-flash-lite': 10000,
   'gemini-4-hydrogen': 10000,
   'gemini-3.8-flash-lite-tts': 5000,
+  'groq/whisper-large-v3-turbo': 10000,
+  'groq/llama-3.3-70b-versatile': 10000,
+  'groq/llama-4-scout-vision': 10000,
 };
 
 interface FirebaseAppletCfg {
@@ -554,11 +560,13 @@ export async function getGeminiUsageReport(): Promise<{
   config: GeminiUsageLimitsConfig;
   msUntilReset: number;
   hasApiKeyConfigured: boolean;
+  hasGroqKeyConfigured: boolean;
 }> {
   await ensureUsageStateLoaded();
   const daily = ensureDailyBucketSync();
   const env = (globalThis as any).process?.env || {};
   const hasKey = Boolean(String(env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY || '').trim());
+  const hasGroqKey = Boolean(String(env.GROQ_API_KEY || '').trim());
 
   // Ensure known core models always exist in the returned model map for clear UI display
   const mergedModels: Record<string, GeminiModelUsageStats> = { ...daily.models };
@@ -589,6 +597,7 @@ export async function getGeminiUsageReport(): Promise<{
     config: inMemoryConfig,
     msUntilReset: getMsUntilPacificMidnight(),
     hasApiKeyConfigured: hasKey,
+    hasGroqKeyConfigured: hasGroqKey,
   };
 }
 

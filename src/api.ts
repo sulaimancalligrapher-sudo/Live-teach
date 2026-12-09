@@ -23,6 +23,7 @@ const LEGACY_WEB_APP_URL_IDS = [
   'AKfycbwNv7aLBgsQ72d9SCVA1tfW-kdglU_e8D_Dicfgii1wEaXQquA0zkq2y01JsuYvxr1arQ',
   'AKfycbwakS_2H_RJGQSy6tUhWQ17S8gpoidY1fFc_Id234ubTFKuzA0k6_qa-DaeCGdbvYpwWg',
   'AKfycbyBL4Qjs9PgKVHuO9lLv-IriRtblaqw_Hrlie4-BProdWidMUyEdKu61GQalCsBfXYL',
+  'AKfycbyknTX-0c1ruEMyHwIgEz7Iyoe2Qlg63f2MM1zHf2TSAfC-r-Ch-K1imfNasgj944FAaQ',
 ];
 
 // Helper to get Web App URL from localStorage or environment variables
@@ -90,7 +91,7 @@ async function fetchGas(params: Record<string, string>, method: 'GET' | 'POST' =
     const data = await response.json();
     return data;
   } catch (error: any) {
-    console.error('GAS API Fetch Error:', error);
+    console.warn('GAS API Fetch Warning:', error?.message || error);
     throw new Error(error.message || 'فشل الاتصال بخادم Google Sheets. يرجى التحقق من الرابط والاتصال.');
   }
 }

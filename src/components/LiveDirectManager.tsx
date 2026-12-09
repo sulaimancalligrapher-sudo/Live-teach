@@ -241,6 +241,7 @@ export default function LiveDirectManager({
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [driveFolderId, setDriveFolderId] = useState('');
   const laserThrottleRef = useRef<number>(0);
+  const lastLaserSentRef = useRef<{ x: number; y: number; active: boolean; isDrawing?: boolean } | null>(null);
 
   // Script Subtitles quick catalog for active PDF page
   const [scriptLines, setScriptLines] = useState<ScriptSubtitleLine[]>([]);
@@ -288,14 +289,28 @@ export default function LiveDirectManager({
       } catch {}
     }
 
-    // 2. Firebase cloud update (throttled to ~50ms to protect network)
+    // 2. Firebase cloud update (throttled & deduplicated to conserve Firestore write units)
     const now = Date.now();
     if (!laser) {
+      lastLaserSentRef.current = null;
       await updateLivePdfLaser(null);
       return;
     }
-    if (now - laserThrottleRef.current > 220) {
+    const prev = lastLaserSentRef.current;
+    const movedEnough =
+      !prev ||
+      prev.active !== laser.active ||
+      prev.isDrawing !== laser.isDrawing ||
+      Math.abs(prev.x - laser.x) > 0.015 ||
+      Math.abs(prev.y - laser.y) > 0.015;
+    if (movedEnough && now - laserThrottleRef.current > 450) {
       laserThrottleRef.current = now;
+      lastLaserSentRef.current = {
+        x: laser.x,
+        y: laser.y,
+        active: laser.active,
+        isDrawing: laser.isDrawing,
+      };
       await updateLivePdfLaser(laser);
     }
   }, []);

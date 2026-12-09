@@ -85,16 +85,14 @@ export default function LiveDirectDisplayRoom({}: LiveDirectDisplayRoomProps = {
     } catch {}
   };
 
-  // Connect to Live Session via Firebase WebSockets with instant initial fetch + polling fallback
+  // Connect to Live Session via Firebase Real-time listener with instant initial fetch
   useEffect(() => {
     let isMounted = true;
-    const syncState = () => {
-      getLiveSessionState().then((state) => {
+    getLiveSessionState()
+      .then((state) => {
         if (state && isMounted) setSessionState(state);
-      }).catch(() => {});
-    };
-
-    syncState();
+      })
+      .catch(() => {});
 
     const unsubscribe = subscribeToLiveSession((state) => {
       if (state && isMounted) {
@@ -102,12 +100,8 @@ export default function LiveDirectDisplayRoom({}: LiveDirectDisplayRoomProps = {
       }
     });
 
-    // Fallback sync every 2.5 seconds to guarantee 100% synchronization even during network stutters
-    const interval = setInterval(syncState, 2500);
-
     return () => {
       isMounted = false;
-      clearInterval(interval);
       unsubscribe();
     };
   }, []);

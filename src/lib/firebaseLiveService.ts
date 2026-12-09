@@ -61,6 +61,8 @@ import {
 
 const LIVE_DOC_REF = doc(db, 'live_sessions', 'main');
 const PRESENCE_COL = collection(db, 'live_sessions', 'main', 'presence');
+const PDF_LASER_DOC_REF = doc(db, 'live_sessions', 'pdf_laser');
+const LIVE_CAPTION_DOC_REF = doc(db, 'live_sessions', 'live_caption');
 const SUBTITLES_DOC_REF = doc(db, 'live_sessions', 'subtitles');
 const ADMIN_ACCESS_DOC_REF = doc(db, 'live_sessions', 'admin_access');
 const VOTING_DOC_REF = doc(db, 'live_sessions', 'voting');
@@ -71,7 +73,7 @@ const LIVE_EXERCISE_SUBMISSIONS_COL = collection(db, 'live_sessions', 'live_exer
 const LIVE_DAILY_SCORES_COL = collection(db, 'live_sessions', 'live_exercise', 'daily_scores');
 export const LIVE_ATTENDANCE_COL = collection(db, 'live_sessions', 'live_attendance', 'records');
 
-const PRESENCE_ACTIVE_WINDOW_MS = 90_000;
+const PRESENCE_ACTIVE_WINDOW_MS = 150_000;
 
 function getPresenceDocId(username: string, sheetNumber?: string): string {
   const normUser = normalizeArabicText(String(username || '')) || String(username || '').trim().toLowerCase();
@@ -415,32 +417,177 @@ export function generatePinCode(): string {
 // In-memory cache for ultra-fast local access
 let cachedState: LiveSessionState = { ...defaultLiveSessionState };
 
+export const FIRESTORE_QUOTA_UPGRADE_URL =
+  'https://console.firebase.google.com/project/gen-lang-client-0425832230/firestore/databases/ai-studio-e422b54c-aa98-44e9-9b3a-034c2a6c0290/data?openUpgradeDialog=true';
+
+export interface FirestoreQuotaStatus {
+  writeQuotaExceeded: boolean;
+  blockedUntil: number;
+  lastErrorMessage: string;
+  upgradeUrl: string;
+}
+
+const QUOTA_STORAGE_KEY = 'firestore_quota_guard_v1';
+
+function getPacificQuotaDayKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function loadPersistedQuotaCooldown(): number {
+  if (typeof localStorage === 'undefined') return 0;
+  try {
+    const raw = localStorage.getItem(QUOTA_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    if (parsed?.dayKey !== getPacificQuotaDayKey()) {
+      localStorage.removeItem(QUOTA_STORAGE_KEY);
+      return 0;
+    }
+    const until = Number(parsed?.blockedUntil || 0);
+    if (Date.now() >= until) {
+      localStorage.removeItem(QUOTA_STORAGE_KEY);
+      return 0;
+    }
+    return until;
+  } catch {
+    return 0;
+  }
+}
+
+function savePersistedQuotaCooldown(blockedUntil: number): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (!blockedUntil) {
+      localStorage.removeItem(QUOTA_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      QUOTA_STORAGE_KEY,
+      JSON.stringify({ dayKey: getPacificQuotaDayKey(), blockedUntil })
+    );
+  } catch {}
+}
+
+const quotaListeners = new Set<(status: FirestoreQuotaStatus) => void>();
+let firestoreQuotaBlockedUntil = loadPersistedQuotaCooldown();
+let firestoreQuotaLastMsg = '';
+let lastQuotaWarnLoggedAt = 0;
+
+export function isFirestoreQuotaExhaustedError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('free daily write units') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function getFirestoreQuotaStatus(): FirestoreQuotaStatus {
+  const blocked = isFirestoreWriteQuotaBlocked();
+  return {
+    writeQuotaExceeded: blocked,
+    blockedUntil: blocked ? firestoreQuotaBlockedUntil : 0,
+    lastErrorMessage: firestoreQuotaLastMsg,
+    upgradeUrl: FIRESTORE_QUOTA_UPGRADE_URL,
+  };
+}
+
+export function isFirestoreWriteQuotaBlocked(): boolean {
+  if (!firestoreQuotaBlockedUntil) return false;
+  if (Date.now() >= firestoreQuotaBlockedUntil) {
+    firestoreQuotaBlockedUntil = 0;
+    savePersistedQuotaCooldown(0);
+    return false;
+  }
+  return true;
+}
+
+export function resetFirestoreWriteQuotaFlag(): void {
+  firestoreQuotaBlockedUntil = 0;
+  firestoreQuotaLastMsg = '';
+  savePersistedQuotaCooldown(0);
+  const snap = getFirestoreQuotaStatus();
+  quotaListeners.forEach((cb) => {
+    try { cb(snap); } catch {}
+  });
+}
+
+export function markFirestoreWriteQuotaExceeded(err: any): boolean {
+  if (!isFirestoreQuotaExhaustedError(err)) return false;
+  const now = Date.now();
+  const wasBlocked = now < firestoreQuotaBlockedUntil;
+  firestoreQuotaBlockedUntil = now + 15 * 60_000;
+  savePersistedQuotaCooldown(firestoreQuotaBlockedUntil);
+  firestoreQuotaLastMsg = String(err?.message || 'تم استهلاك الحصة اليومية المجانية للكتابة في Firestore');
+  if (!wasBlocked || now - lastQuotaWarnLoggedAt > 120_000) {
+    lastQuotaWarnLoggedAt = now;
+    console.warn('Firestore write quota paused periodic background writes for 15 minutes until daily reset (Midnight Pacific).');
+  }
+  if (!wasBlocked) {
+    const snap = getFirestoreQuotaStatus();
+    quotaListeners.forEach((cb) => {
+      try { cb(snap); } catch {}
+    });
+  }
+  return true;
+}
+
+export function subscribeToFirestoreQuotaStatus(
+  onUpdate: (status: FirestoreQuotaStatus) => void
+): () => void {
+  quotaListeners.add(onUpdate);
+  try {
+    onUpdate(getFirestoreQuotaStatus());
+  } catch {}
+  return () => {
+    quotaListeners.delete(onUpdate);
+  };
+}
+
 export function getCachedLiveState(): LiveSessionState {
   return cachedState;
 }
 
 let lastTouchAdminMs = 0;
+let lastAdminHeartbeatSentMs = 0;
 
 export async function touchAdminActivity(force = false): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   const now = Date.now();
-  if (!force && now - lastTouchAdminMs < 12_000) return;
+  const minCooldown = force ? 15_000 : 45_000;
+  if (now - lastTouchAdminMs < minCooldown) return;
   lastTouchAdminMs = now;
   cachedState = { ...cachedState, lastAdminActivityAt: now };
   try {
     await updateDoc(LIVE_DOC_REF, {
       lastAdminActivityAt: now,
     });
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 export async function sendAdminHeartbeat(): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   const now = Date.now();
+  if (now - lastAdminHeartbeatSentMs < 120_000) return;
+  lastAdminHeartbeatSentMs = now;
   cachedState = { ...cachedState, adminHeartbeatAt: now };
   try {
     await updateDoc(LIVE_DOC_REF, {
       adminHeartbeatAt: now,
     });
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 export async function updateLiveAutoCloseConfig(
@@ -469,7 +616,9 @@ export async function updateLiveAutoCloseConfig(
 
 function mapFirestoreDocToLiveState(
   data: any,
-  presenceDocs: PresenceDocRecord[]
+  presenceDocs: PresenceDocRecord[],
+  laserData?: any,
+  captionData?: any
 ): LiveSessionState {
   const sessionId = data.sessionId || 'live-main';
   const presenceResetAt = Number(data.presenceResetAt || 0);
@@ -480,6 +629,15 @@ function mapFirestoreDocToLiveState(
     sessionId,
     presenceResetAt
   );
+
+  const mainCaptionTs = Number(data.streamState?.liveCaptionUpdatedAt || 0);
+  const isolatedCaptionTs = Number(captionData?.liveCaptionUpdatedAt || 0);
+  const useIsolatedCaption = captionData && isolatedCaptionTs >= mainCaptionTs;
+
+  const resolvedLaser =
+    laserData && Object.prototype.hasOwnProperty.call(laserData, 'pdfLaser')
+      ? laserData.pdfLaser || null
+      : data.pdfLaser || null;
 
   return {
     sessionId,
@@ -513,7 +671,7 @@ function mapFirestoreDocToLiveState(
     pdfTitle: data.pdfTitle || '',
     pdfPage: typeof data.pdfPage === 'number' ? data.pdfPage : 1,
     pdfTotalPages: typeof data.pdfTotalPages === 'number' ? data.pdfTotalPages : undefined,
-    pdfLaser: data.pdfLaser || null,
+    pdfLaser: resolvedLaser,
     pdfFitMode: data.pdfFitMode === 'width' ? 'width' : 'contain',
     pdfZoom: typeof data.pdfZoom === 'number' ? data.pdfZoom : 1.0,
     pdfAnnotations: data.pdfAnnotations || {},
@@ -547,10 +705,10 @@ function mapFirestoreDocToLiveState(
       quality: sanitizeStreamQuality(data.streamState.quality),
       useMeshcast: data.streamState.useMeshcast !== false,
       enableSubtitles: Boolean(data.streamState.enableSubtitles),
-      liveCaption: data.streamState.liveCaption || '',
-      liveCaptionTh: data.streamState.liveCaptionTh || '',
-      liveCaptionEn: data.streamState.liveCaptionEn || '',
-      liveCaptionUpdatedAt: data.streamState.liveCaptionUpdatedAt || 0,
+      liveCaption: useIsolatedCaption ? (captionData.liveCaption || '') : (data.streamState.liveCaption || ''),
+      liveCaptionTh: useIsolatedCaption ? (captionData.liveCaptionTh || '') : (data.streamState.liveCaptionTh || ''),
+      liveCaptionEn: useIsolatedCaption ? (captionData.liveCaptionEn || '') : (data.streamState.liveCaptionEn || ''),
+      liveCaptionUpdatedAt: useIsolatedCaption ? isolatedCaptionTs : (data.streamState.liveCaptionUpdatedAt || 0),
       startedAt: data.streamState.startedAt || 0,
     } : defaultLiveStreamConfig,
     subtitleState: data.subtitleState ? {
@@ -569,17 +727,24 @@ function mapFirestoreDocToLiveState(
   };
 }
 
-// Subscribe to real-time live session updates + per-student presence subcollection
+// Subscribe to real-time live session updates + per-student presence subcollection + tiny isolated laser/caption docs
 export function subscribeToLiveSession(
   onUpdate: (state: LiveSessionState) => void,
   onError?: (err: any) => void
 ): () => void {
   let latestMainData: any = null;
   let latestPresenceDocs: PresenceDocRecord[] = [];
+  let latestLaserData: any = null;
+  let latestCaptionData: any = null;
 
   const emitMergedState = () => {
     if (!latestMainData) return;
-    const state = mapFirestoreDocToLiveState(latestMainData, latestPresenceDocs);
+    const state = mapFirestoreDocToLiveState(
+      latestMainData,
+      latestPresenceDocs,
+      latestLaserData,
+      latestCaptionData
+    );
     cachedState = state;
     onUpdate(state);
   };
@@ -591,17 +756,14 @@ export function subscribeToLiveSession(
         latestMainData = snapshot.data();
         emitMergedState();
       } else {
-        setDoc(LIVE_DOC_REF, {
-          ...defaultLiveSessionState,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch((e) => console.warn('Failed to seed live session doc:', e));
         cachedState = defaultLiveSessionState;
         onUpdate(defaultLiveSessionState);
       }
     },
     (error) => {
-      console.error('Firestore live stream error:', error);
+      if (!markFirestoreWriteQuotaExceeded(error)) {
+        console.warn('Firestore live stream warning:', error);
+      }
       if (onError) onError(error);
     }
   );
@@ -613,41 +775,68 @@ export function subscribeToLiveSession(
       emitMergedState();
     },
     (err) => {
-      console.warn('Presence listener warning:', err);
+      if (!markFirestoreWriteQuotaExceeded(err)) {
+        console.warn('Presence listener warning:', err);
+      }
     }
+  );
+
+  const unsubLaser = onSnapshot(
+    PDF_LASER_DOC_REF,
+    (snap) => {
+      if (snap.exists()) {
+        latestLaserData = snap.data();
+        emitMergedState();
+      }
+    },
+    () => {}
+  );
+
+  const unsubCaption = onSnapshot(
+    LIVE_CAPTION_DOC_REF,
+    (snap) => {
+      if (snap.exists()) {
+        latestCaptionData = snap.data();
+        emitMergedState();
+      }
+    },
+    () => {}
   );
 
   return () => {
     unsubMain();
     unsubPresence();
+    unsubLaser();
+    unsubCaption();
   };
 }
 
 // Fetch current session state once
 export async function getLiveSessionState(): Promise<LiveSessionState | null> {
   try {
-    const [snap, presenceSnap] = await Promise.all([
+    const [snap, presenceSnap, laserSnap, captionSnap] = await Promise.all([
       getDoc(LIVE_DOC_REF),
       getDocs(query(PRESENCE_COL, limit(250))).catch(() => null),
+      getDoc(PDF_LASER_DOC_REF).catch(() => null),
+      getDoc(LIVE_CAPTION_DOC_REF).catch(() => null),
     ]);
     if (snap.exists()) {
       const data = snap.data() as any;
       const presenceDocs: PresenceDocRecord[] = presenceSnap
         ? presenceSnap.docs.map((d) => d.data() as PresenceDocRecord)
         : [];
-      const state = mapFirestoreDocToLiveState(data, presenceDocs);
+      const laserData = laserSnap?.exists() ? laserSnap.data() : undefined;
+      const captionData = captionSnap?.exists() ? captionSnap.data() : undefined;
+      const state = mapFirestoreDocToLiveState(data, presenceDocs, laserData, captionData);
       cachedState = state;
       return state;
     } else {
-      await setDoc(LIVE_DOC_REF, {
-        ...defaultLiveSessionState,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
       return defaultLiveSessionState;
     }
   } catch (err) {
-    console.warn('Error fetching live session from Firestore:', err);
+    if (!markFirestoreWriteQuotaExceeded(err)) {
+      console.warn('Error fetching live session from Firestore:', err);
+    }
     return cachedState;
   }
 }
@@ -703,7 +892,10 @@ export async function startLiveProgram(): Promise<{ success: boolean; pin?: stri
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, pin, state: cachedState };
   } catch (error: any) {
-    console.error('Failed to start live program in Firebase:', error);
+    if (markFirestoreWriteQuotaExceeded(error)) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore (تتجدد منتصف الليل بتوقيت Pacific).');
+    }
+    console.warn('Failed to start live program in Firebase:', error);
     throw new Error('فشل بدء البرنامج في السحاب: ' + (error?.message || 'خطأ غير معروف'));
   }
 }
@@ -781,7 +973,10 @@ export async function endLiveProgram(reason = ''): Promise<{ success: boolean; s
     cachedState = { ...cachedState, ...updatedState };
     return { success: true, state: cachedState };
   } catch (error: any) {
-    console.error('Failed to end live program in Firebase:', error);
+    if (markFirestoreWriteQuotaExceeded(error)) {
+      throw new Error('تم استنفاد حصة الكتابة اليومية المجانية في Firestore (تتجدد منتصف الليل بتوقيت Pacific).');
+    }
+    console.warn('Failed to end live program in Firebase:', error);
     throw new Error('فشل إنهاء البرنامج في السحاب: ' + (error?.message || 'خطأ غير معروف'));
   }
 }
@@ -906,35 +1101,45 @@ export async function joinLiveSession(
   }
 }
 
+const lastStudentPingSentMap = new Map<string, number>();
+
 // Student heartbeat ping on isolated per-student presence doc (zero contention, zero 400 errors)
 export async function pingLiveSession(
   username: string,
   sheetNumber?: string,
   preferredLang: 'ar' | 'th' | 'en' = 'ar'
 ): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
     const cleanSheet = String(sheetNumber || '').trim();
     const docId = getPresenceDocId(cleanUser, cleanSheet);
+    const now = Date.now();
+    const prevPing = lastStudentPingSentMap.get(docId) || 0;
+    if (now - prevPing < 75_000) return;
+    lastStudentPingSentMap.set(docId, now);
     await setDoc(
       doc(PRESENCE_COL, docId),
       {
         username: cleanUser,
         sheetNumber: cleanSheet,
         sessionId: cachedState.sessionId || 'live-main',
-        lastPing: Date.now(),
+        lastPing: now,
         pinVerified: true,
         active: true,
         preferredLang: normalizePreferredLang(preferredLang),
       },
       { merge: true }
     );
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 // Student leaves cleanly on isolated presence doc
 export async function leaveLiveSession(username: string, sheetNumber?: string): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const cleanUser = String(username || '').trim();
     if (!cleanUser) return;
@@ -949,7 +1154,9 @@ export async function leaveLiveSession(username: string, sheetNumber?: string): 
       },
       { merge: true }
     );
-  } catch {}
+  } catch (err) {
+    markFirestoreWriteQuotaExceeded(err);
+  }
 }
 
 // Reset / Clear all connected students manually (e.g. by teacher)
@@ -1042,23 +1249,6 @@ export async function initLiveSession(payload: {
       lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
-
-    // Also inform server of lesson init
-    try {
-      await fetch('/api/live/init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lessonTitle: payload.lessonTitle,
-          videoUrl: payload.videoUrl,
-          mode: targetMode,
-          explanationText: payload.explanationText,
-          timeLimit: payload.timeLimit,
-          showResult: payload.showResult,
-          sessionPin: pin,
-        })
-      });
-    } catch {}
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1157,21 +1347,6 @@ export async function triggerLiveQuestion(payload: {
       lastAdminActivityAt: Date.now(),
       updatedAt: serverTimestamp(),
     });
-
-    // Notify server as well
-    try {
-      await fetch('/api/live/trigger-question', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          questionIndex: payload.questionIndex,
-          question: payload.question,
-          timeLimit: payload.timeLimit,
-          showResult: payload.showResult,
-          channel: targetChannel,
-        })
-      });
-    } catch {}
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1312,22 +1487,6 @@ export async function submitLiveAnswer(payload: {
       updatedAt: serverTimestamp(),
     });
 
-    // Also forward to server
-    try {
-      await fetch('/api/live/submit-answer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: cleanUser,
-          sheetNumber: cleanSheet,
-          answer: payload.answer,
-          questionIndex: payload.questionIndex,
-          isCorrect: payload.isCorrect,
-          channel: targetChannel,
-        })
-      });
-    } catch {}
-
     cachedState = { 
       ...state, 
       answersForCurrentQuestion: currentAnswers, 
@@ -1388,17 +1547,6 @@ export async function clearLiveDirectLessonAnswers(lessonTitle?: string): Promis
       updatedAt: serverTimestamp(),
     });
 
-    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'direct', lessonTitle: targetTitle })
-      });
-    } catch (apiErr) {
-      console.warn('Failed to call server reset-channel:', apiErr);
-    }
-
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
   } catch (error: any) {
@@ -1450,17 +1598,6 @@ export async function clearLiveVideoLessonAnswers(lessonTitle?: string): Promise
       ...update,
       updatedAt: serverTimestamp(),
     });
-
-    // ⚡ CALL SERVER TO PURGE RAM & DISK BACKUP COMPLETELY!
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'video', lessonTitle: targetTitle })
-      });
-    } catch (apiErr) {
-      console.warn('Failed to call server reset-channel for video:', apiErr);
-    }
 
     cachedState = { ...cachedState, ...update };
     return { success: true, state: cachedState };
@@ -1552,15 +1689,6 @@ export async function resetLiveSession(): Promise<{ success: boolean; state?: Li
       ...freshState,
       updatedAt: serverTimestamp(),
     });
-
-    // ⚡ Clear server RAM and wipe backup file completely
-    try {
-      await fetch('/api/live/reset-channel', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: 'all' })
-      });
-    } catch {}
 
     cachedState = freshState;
     return { success: true, state: cachedState };
@@ -2275,15 +2403,18 @@ export async function toggleShowPdfToStudents(show: boolean): Promise<{ success:
   return updateLivePdfState({ showPdfToStudents: show });
 }
 
-// Realtime sync of laser pointer or live pen tip (debounced/throttled on caller side)
+// Realtime sync of laser pointer or live pen tip on tiny 1-KiB isolated doc (saves 98%+ Firestore write units)
 export async function updateLivePdfLaser(laser: { x: number; y: number; active: boolean; timestamp: number; tool?: 'laser' | 'pen' | 'highlighter'; color?: string } | null): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) return { success: false };
   try {
-    await updateDoc(LIVE_DOC_REF, {
+    await setDoc(PDF_LASER_DOC_REF, {
       pdfLaser: laser,
+      updatedAt: Date.now(),
     });
     cachedState = { ...cachedState, pdfLaser: laser };
     return { success: true };
   } catch (error: any) {
+    markFirestoreWriteQuotaExceeded(error);
     return { success: false };
   }
 }
@@ -2297,6 +2428,7 @@ export async function updateLivePdfAnnotations(
     points: Array<{ x: number; y: number }>;
   }>>
 ): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) return { success: false };
   try {
     await updateDoc(LIVE_DOC_REF, {
       pdfAnnotations: annotations,
@@ -2304,7 +2436,9 @@ export async function updateLivePdfAnnotations(
     cachedState = { ...cachedState, pdfAnnotations: annotations };
     return { success: true };
   } catch (error: any) {
-    console.error('Failed to update pdfAnnotations in Firebase:', error);
+    if (!markFirestoreWriteQuotaExceeded(error)) {
+      console.warn('Failed to update pdfAnnotations in Firebase:', error);
+    }
     return { success: false };
   }
 }
@@ -2879,22 +3013,30 @@ export async function updateLiveCaption(
   caption: string,
   translations?: { th?: string; en?: string }
 ): Promise<void> {
+  if (isFirestoreWriteQuotaBlocked()) return;
   try {
     const currentStream = cachedState.streamState || defaultLiveStreamConfig;
+    const ts = Date.now();
+    const nextTh = translations?.th !== undefined ? translations.th : (currentStream.liveCaptionTh || '');
+    const nextEn = translations?.en !== undefined ? translations.en : (currentStream.liveCaptionEn || '');
     const merged = {
       ...currentStream,
       liveCaption: caption,
-      liveCaptionTh: translations?.th !== undefined ? translations.th : (currentStream.liveCaptionTh || ''),
-      liveCaptionEn: translations?.en !== undefined ? translations.en : (currentStream.liveCaptionEn || ''),
-      liveCaptionUpdatedAt: Date.now(),
+      liveCaptionTh: nextTh,
+      liveCaptionEn: nextEn,
+      liveCaptionUpdatedAt: ts,
     };
-    await updateDoc(LIVE_DOC_REF, {
-      streamState: merged,
-      updatedAt: serverTimestamp(),
+    await setDoc(LIVE_CAPTION_DOC_REF, {
+      liveCaption: caption,
+      liveCaptionTh: nextTh,
+      liveCaptionEn: nextEn,
+      liveCaptionUpdatedAt: ts,
     });
     cachedState = { ...cachedState, streamState: merged };
   } catch (error) {
-    console.warn('Failed to update live caption in Firebase:', error);
+    if (!markFirestoreWriteQuotaExceeded(error)) {
+      console.warn('Failed to update live caption in Firebase:', error);
+    }
   }
 }
 
@@ -3102,6 +3244,9 @@ export async function getAdminAccessConfig(): Promise<AdminAccessConfig> {
 export async function saveAdminAccessConfig(
   partial: Partial<AdminAccessConfig>
 ): Promise<{ success: boolean }> {
+  if (isFirestoreWriteQuotaBlocked()) {
+    return { success: false };
+  }
   try {
     const existing = await getAdminAccessConfig();
     const merged: AdminAccessConfig = {
@@ -3119,12 +3264,25 @@ export async function saveAdminAccessConfig(
           : existing.users,
       updatedAt: Date.now(),
     };
+
+    const isUnchanged =
+      existing.requireHomeLogin === merged.requireHomeLogin &&
+      existing.requireAdminLogin === merged.requireAdminLogin &&
+      JSON.stringify(existing.users) === JSON.stringify(merged.users);
+
+    if (isUnchanged) {
+      return { success: true };
+    }
+
     await setDoc(ADMIN_ACCESS_DOC_REF, {
       ...merged,
       serverUpdatedAt: serverTimestamp(),
     });
     return { success: true };
   } catch (err) {
+    if (markFirestoreWriteQuotaExceeded(err)) {
+      return { success: false };
+    }
     console.warn('Failed to save admin access config to Firestore:', err);
     throw err;
   }
@@ -4897,9 +5055,28 @@ export async function syncSessionAttendanceRosterFirestore(params: {
     }
   });
 
+  if (isFirestoreWriteQuotaBlocked()) {
+    return { count: desiredDocs.size, records: Array.from(desiredDocs.values()) };
+  }
+
+  const changedDesiredEntries = Array.from(desiredDocs.entries()).filter(([id, data]) => {
+    const prev = existingMap.get(id);
+    if (!prev) return true;
+    return (
+      prev.status !== data.status ||
+      prev.studentName !== data.studentName ||
+      prev.studentId !== data.studentId ||
+      prev.preferredLang !== data.preferredLang ||
+      prev.programId !== data.programId ||
+      prev.classroomId !== data.classroomId ||
+      (prev.joinedAt ?? null) !== (data.joinedAt ?? null) ||
+      (prev.joinedTimeStr || '') !== (data.joinedTimeStr || '')
+    );
+  });
+
   const ops: Array<{ type: 'set'; id: string; data: LiveAttendanceRecord } | { type: 'del'; id: string }> = [
     ...deleteIds.map((id) => ({ type: 'del' as const, id })),
-    ...Array.from(desiredDocs.entries()).map(([id, data]) => ({ type: 'set' as const, id, data })),
+    ...changedDesiredEntries.map(([id, data]) => ({ type: 'set' as const, id, data })),
   ];
 
   for (let i = 0; i < ops.length; i += 400) {
@@ -4913,7 +5090,12 @@ export async function syncSessionAttendanceRosterFirestore(params: {
         batch.set(ref, op.data, { merge: true });
       }
     }
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (batchErr) {
+      if (markFirestoreWriteQuotaExceeded(batchErr)) break;
+      throw batchErr;
+    }
   }
 
   const allRecords = Array.from(desiredDocs.values());

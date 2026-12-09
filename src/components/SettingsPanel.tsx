@@ -12,8 +12,6 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
   const [url, setUrl] = useState(getWebAppUrl());
   const [corrSheetId, setCorrSheetId] = useState(() => localStorage.getItem('correctionSheetId') || '14x9TWKZ3LUjyhHiw9tWVua7r3mbt1WGsM-vQ0a06EL4');
   const [copied, setCopied] = useState(false);
-  const [copiedSpoke2, setCopiedSpoke2] = useState(false);
-  const [showSpoke2Code, setShowSpoke2Code] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
@@ -59,74 +57,6 @@ export default function SettingsPanel({ onClose, onSave }: SettingsPanelProps) {
     navigator.clipboard.writeText(code);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
-  };
-
-  const spoke2ArchiveCode = `// أضف هذا الشرط داخل doPost(e) في مشروع spoke-2:
-// if (action === 'archive_live_attendance') {
-//   return ContentService.createTextOutput(JSON.stringify(receiveLiveAttendanceArchive(payload)))
-//     .setMimeType(ContentService.MimeType.JSON);
-// }
-
-function receiveLiveAttendanceArchive(payload) {
-  try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var targetName = String((payload && payload.sheetName) || 'سجل_الحضور_المباشر').trim();
-    var sheet = ss.getSheetByName(targetName);
-    var headers = [
-      'تاريخ الترحيل', 'اسم الدورة', 'التاريخ', 'معرف الجلسة', 'المصدر',
-      'البرنامج', 'الفصل', 'رقم الطالب', 'اسم الطالب', 'حالة الحضور',
-      'وقت الحضور', 'عدد التمارين المحلولة', 'متوسط الدرجة (%)', 'التقييم النهائي',
-      'تفاصيل الدرجات والإجابات', 'حالة إرسال تيليغرام',
-      'الأسئلة المباشرة', 'أسئلة الفيديو', 'تحدي الكويز', 'الناتج النهائي'
-    ];
-    if (!sheet) {
-      sheet = ss.insertSheet(targetName);
-      sheet.setRightToLeft(true);
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold').setBackground('#e0f2fe');
-      sheet.setFrozenRows(1);
-    }
-    var records = (payload && Array.isArray(payload.records)) ? payload.records : [];
-    var archivedAt = String((payload && payload.archivedAt) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd HH:mm:ss'));
-    var courseLabel = String((payload && payload.courseLabel) || '');
-    if (records.length === 0) {
-      return { success: true, count: 0, sheetName: targetName, message: 'لا توجد صفوف للترحيل' };
-    }
-    var rows = records.map(function(r) {
-      return [
-        archivedAt,
-        courseLabel,
-        String(r.dateStr || ''),
-        String(r.sessionId || ''),
-        String(r.rosterSource || ''),
-        String(r.programName || ''),
-        String(r.classroomName || ''),
-        String(r.studentId || ''),
-        String(r.studentName || ''),
-        String(r.status || 'غائب'),
-        String(r.joinedTimeStr || ''),
-        Number(r.exercisesSolvedCount || 0),
-        (r.averageScore !== null && r.averageScore !== undefined && r.averageScore !== '') ? Number(r.averageScore) : '',
-        String(r.finalEvaluation || ''),
-        String(r.answersDetails || ''),
-        String(r.telegramStatus || ''),
-        String(r.directQuestionsSummary || ''),
-        String(r.videoQuestionsSummary || ''),
-        String(r.quizSummary || ''),
-        String(r.finalResultSummary || '')
-      ];
-    });
-    var startRow = Math.max(2, sheet.getLastRow() + 1);
-    sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
-    return { success: true, count: rows.length, sheetName: targetName, message: 'تم ترحيل ' + rows.length + ' سجل إلى ' + targetName };
-  } catch (err) {
-    return { success: false, message: err.message };
-  }
-}`;
-
-  const copySpoke2Code = () => {
-    navigator.clipboard.writeText(spoke2ArchiveCode);
-    setCopiedSpoke2(true);
-    setTimeout(() => setCopiedSpoke2(false), 2000);
   };
 
   return (
@@ -300,49 +230,6 @@ function receiveLiveAttendanceArchive(payload) {
                 </>
               )}
             </button>
-          </div>
-
-          {/* Spoke-2 Receiver Snippet Card */}
-          <div className="mt-3 bg-slate-950 border border-sky-500/30 rounded-2xl p-4 space-y-3">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-              <div className="text-right">
-                <h4 className="text-xs font-bold text-sky-300">
-                  كود استقبال الترحيل في مشروع spoke-2 (ورقة: سجل_الحضور_المباشر)
-                </h4>
-                <p className="text-[10px] text-slate-400 mt-0.5">
-                  أضفه داخل ملف Apps Script في مشروع spoke-2 لإنشاء ورقة سجل_الحضور_المباشر واستقبال الصفوف تلقائياً.
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
-                <button
-                  type="button"
-                  onClick={() => setShowSpoke2Code((v) => !v)}
-                  className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold cursor-pointer"
-                >
-                  {showSpoke2Code ? 'إخفاء الكود' : 'عرض الكود'}
-                </button>
-                <button
-                  type="button"
-                  onClick={copySpoke2Code}
-                  className={`flex-1 sm:flex-none px-4 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
-                    copiedSpoke2
-                      ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-400'
-                      : 'bg-sky-500 text-slate-950 hover:bg-sky-400 active:scale-95'
-                  }`}
-                >
-                  {copiedSpoke2 ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  <span>{copiedSpoke2 ? 'تم نسخ كود spoke-2!' : 'نسخ كود spoke-2'}</span>
-                </button>
-              </div>
-            </div>
-            {showSpoke2Code && (
-              <pre
-                dir="ltr"
-                className="text-[11px] font-mono bg-slate-900/90 border border-slate-800 rounded-xl p-3 text-slate-200 overflow-x-auto max-h-56 leading-relaxed"
-              >
-                {spoke2ArchiveCode}
-              </pre>
-            )}
           </div>
         </div>
       </motion.div>

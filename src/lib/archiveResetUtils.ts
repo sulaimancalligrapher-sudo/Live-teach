@@ -6,76 +6,12 @@ import {
 } from '../types';
 import {
   PreparedAttendanceRow,
-  SPOKE2_DEFAULT_WEBHOOK_URL,
   archiveAttendanceToSheetApi,
   clearCourseSheetsAfterArchiveApi,
   prepareAttendanceForArchiveApi,
-  syncAttendanceArchiveToSpoke2Api,
 } from '../api';
 import { cleanupFirestoreForNewCourse } from './firebaseLiveService';
 import { finalizeAttendanceAndSendEndTelegram } from './attendanceTelegramUtils';
-
-export const SPOKE2_ATTENDANCE_RECEIVER_SNIPPET = `// أضف هذا الشرط داخل doPost(e) في مشروع spoke-2:
-// if (action === 'archive_live_attendance') {
-//   return ContentService.createTextOutput(JSON.stringify(receiveLiveAttendanceArchive(payload)))
-//     .setMimeType(ContentService.MimeType.JSON);
-// }
-
-function receiveLiveAttendanceArchive(payload) {
-  try {
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var targetName = String((payload && payload.sheetName) || 'سجل_الحضور_المباشر').trim();
-    var sheet = ss.getSheetByName(targetName);
-    var headers = [
-      'تاريخ الترحيل', 'اسم الدورة', 'التاريخ', 'معرف الجلسة', 'المصدر',
-      'البرنامج', 'الفصل', 'رقم الطالب', 'اسم الطالب', 'حالة الحضور',
-      'وقت الحضور', 'عدد التمارين المحلولة', 'متوسط الدرجة (%)', 'التقييم النهائي',
-      'تفاصيل الدرجات والإجابات', 'حالة إرسال تيليغرام',
-      'الأسئلة المباشرة', 'أسئلة الفيديو', 'تحدي الكويز', 'الناتج النهائي'
-    ];
-    if (!sheet) {
-      sheet = ss.insertSheet(targetName);
-      sheet.setRightToLeft(true);
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold').setBackground('#e0f2fe');
-      sheet.setFrozenRows(1);
-    }
-    var records = (payload && Array.isArray(payload.records)) ? payload.records : [];
-    var archivedAt = String((payload && payload.archivedAt) || Utilities.formatDate(new Date(), Session.getScriptTimeZone() || 'Asia/Riyadh', 'yyyy-MM-dd HH:mm:ss'));
-    var courseLabel = String((payload && payload.courseLabel) || '');
-    if (records.length === 0) {
-      return { success: true, count: 0, sheetName: targetName, message: 'لا توجد صفوف للترحيل' };
-    }
-    var rows = records.map(function(r) {
-      return [
-        archivedAt,
-        courseLabel,
-        String(r.dateStr || ''),
-        String(r.sessionId || ''),
-        String(r.rosterSource || ''),
-        String(r.programName || ''),
-        String(r.classroomName || ''),
-        String(r.studentId || ''),
-        String(r.studentName || ''),
-        String(r.status || 'غائب'),
-        String(r.joinedTimeStr || ''),
-        Number(r.exercisesSolvedCount || 0),
-        (r.averageScore !== null && r.averageScore !== undefined && r.averageScore !== '') ? Number(r.averageScore) : '',
-        String(r.finalEvaluation || ''),
-        String(r.answersDetails || ''),
-        String(r.telegramStatus || ''),
-        String(r.directQuestionsSummary || ''),
-        String(r.videoQuestionsSummary || ''),
-        String(r.quizSummary || ''),
-        String(r.finalResultSummary || '')
-      ];
-    });
-    var startRow = Math.max(2, sheet.getLastRow() + 1);
-    sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
-    return { success: true, count: rows.length, sheetName: targetName, message: 'تم ترحيل ' + rows.length + ' سجل إلى ' + targetName };
-  } catch (err) {
-    return { success: false, message: err.message };
-  }
-}`;
 
 export function formatArchiveTimestamp(): string {
   const now = new Date();
@@ -89,11 +25,6 @@ export function buildInitialArchiveSteps(options: ArchiveCourseOptions): Archive
       key: 'prepare_summaries',
       label: 'تجميع خلاصة الإجابات الثلاث (Answers-T / Live / Qui) داخل الحضور',
       status: 'pending',
-    },
-    {
-      key: 'sync_spoke2',
-      label: 'ترحيل بيانات الحضور إلى spoke-2 (ورقة: سجل_الحضور_المباشر)',
-      status: options.enableSpoke2Sync ? 'pending' : 'skipped',
     },
     {
       key: 'archive_sheet',
@@ -115,7 +46,6 @@ export function buildInitialArchiveSteps(options: ArchiveCourseOptions): Archive
 
 const STEP_ORDER: ArchiveCourseStepKey[] = [
   'prepare_summaries',
-  'sync_spoke2',
   'archive_sheet',
   'clear_sheets',
   'cleanup_firestore',
@@ -124,7 +54,6 @@ const STEP_ORDER: ArchiveCourseStepKey[] = [
 export async function runArchiveAndCleanCourseWorkflow(params: {
   options: ArchiveCourseOptions;
   sessionState: LiveSessionState | null;
-  spokeWebhookUrl?: string;
   cachedPreparedRecords?: PreparedAttendanceRow[];
   onStepUpdate: (
     stepKey: ArchiveCourseStepKey,
@@ -138,7 +67,7 @@ export async function runArchiveAndCleanCourseWorkflow(params: {
   preparedRecords: PreparedAttendanceRow[];
   archivedAt: string;
 }> {
-  const { options, sessionState, spokeWebhookUrl, onStepUpdate } = params;
+  const { options, sessionState, onStepUpdate } = params;
   const archivedAt = formatArchiveTimestamp();
   const startIdx = options.startFromStep ? Math.max(0, STEP_ORDER.indexOf(options.startFromStep)) : 0;
   let preparedRecords: PreparedAttendanceRow[] = params.cachedPreparedRecords || [];
@@ -154,7 +83,6 @@ export async function runArchiveAndCleanCourseWorkflow(params: {
       detail: 'جاري تثبيت خلاصة الحصة وتجميع إجابات الأوراق الثلاث...',
     });
     try {
-      // Quietly ensure any in-memory session activity is finalized into 'الحضور' first (without sending Telegram)
       if (sessionState && sessionState.sessionId) {
         await finalizeAttendanceAndSendEndTelegram({
           stateSnapshot: sessionState,
@@ -189,43 +117,8 @@ export async function runArchiveAndCleanCourseWorkflow(params: {
     }
   }
 
-  // Step 2: Export to spoke-2 ('سجل_الحضور_المباشر') — FAIL-STOP BEFORE ANY DELETE!
+  // Step 2: Archive 'الحضور' into local 'أرشيف_الحضور' — FAIL-STOP BEFORE ANY DELETE!
   if (startIdx <= 1) {
-    if (!options.enableSpoke2Sync) {
-      updateStep('sync_spoke2', { status: 'skipped', detail: 'تم التخطي حسب اختيارك' });
-    } else if (preparedRecords.length === 0) {
-      updateStep('sync_spoke2', { status: 'done', detail: 'لا توجد صفوف في الحضور للترحيل إلى spoke-2' });
-    } else {
-      updateStep('sync_spoke2', {
-        status: 'running',
-        detail: `جاري ترحيل ${preparedRecords.length} سجل إلى سجل_الحضور_المباشر في spoke-2...`,
-      });
-      const targetWebhook = spokeWebhookUrl || sessionState?.attendanceConfig?.spokeWebhookUrl || SPOKE2_DEFAULT_WEBHOOK_URL;
-      const spokeRes = await syncAttendanceArchiveToSpoke2Api(targetWebhook, {
-        courseLabel: options.courseLabel,
-        archivedAt,
-        sheetName: 'سجل_الحضور_المباشر',
-        records: preparedRecords,
-      });
-      if (!spokeRes.success) {
-        updateStep('sync_spoke2', { status: 'error', detail: spokeRes.message });
-        return {
-          success: false,
-          failedStep: 'sync_spoke2',
-          errorMessage: spokeRes.message || 'فشل الترحيل إلى spoke-2 — تم إيقاف العملية لحماية البيانات.',
-          preparedRecords,
-          archivedAt,
-        };
-      }
-      updateStep('sync_spoke2', {
-        status: 'done',
-        detail: spokeRes.message || `تم الترحيل إلى سجل_الحضور_المباشر (${preparedRecords.length} سجل)`,
-      });
-    }
-  }
-
-  // Step 3: Archive 'الحضور' into local 'أرشيف_الحضور' — FAIL-STOP BEFORE ANY DELETE!
-  if (startIdx <= 2) {
     if (!options.enableSheetArchive) {
       updateStep('archive_sheet', { status: 'skipped', detail: 'تم التخطي حسب اختيارك' });
     } else {
@@ -254,8 +147,8 @@ export async function runArchiveAndCleanCourseWorkflow(params: {
     }
   }
 
-  // Step 4: Clear rows 2+ of the 6 sheets
-  if (startIdx <= 3) {
+  // Step 3: Clear rows 2+ of the 6 sheets
+  if (startIdx <= 2) {
     if (!options.enableSheetClear) {
       updateStep('clear_sheets', { status: 'skipped', detail: 'تم التخطي حسب اختيارك' });
     } else {
@@ -285,8 +178,8 @@ export async function runArchiveAndCleanCourseWorkflow(params: {
     }
   }
 
-  // Step 5: Clean Firestore accumulated session data & subcollections
-  if (startIdx <= 4) {
+  // Step 4: Clean Firestore accumulated session data & subcollections
+  if (startIdx <= 3) {
     if (!options.enableFirestoreCleanup) {
       updateStep('cleanup_firestore', { status: 'skipped', detail: 'تم التخطي حسب اختيارك' });
     } else {

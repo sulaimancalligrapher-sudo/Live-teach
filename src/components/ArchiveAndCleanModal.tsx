@@ -2,9 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
-  Check,
   CheckCircle2,
-  Copy,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -19,7 +17,6 @@ import {
 } from '../types';
 import { PreparedAttendanceRow } from '../api';
 import {
-  SPOKE2_ATTENDANCE_RECEIVER_SNIPPET,
   buildInitialArchiveSteps,
   runArchiveAndCleanCourseWorkflow,
 } from '../lib/archiveResetUtils';
@@ -28,7 +25,6 @@ interface ArchiveAndCleanModalProps {
   isOpen: boolean;
   onClose: () => void;
   sessionState: LiveSessionState | null;
-  spokeWebhookUrl?: string;
   onCompleted?: (summary: { courseLabel: string; clearedSheets: boolean }) => void;
 }
 
@@ -36,7 +32,6 @@ export default function ArchiveAndCleanModal({
   isOpen,
   onClose,
   sessionState,
-  spokeWebhookUrl,
   onCompleted,
 }: ArchiveAndCleanModalProps) {
   const defaultLabel = useMemo(() => {
@@ -46,10 +41,11 @@ export default function ArchiveAndCleanModal({
   }, [sessionState?.attendanceConfig?.programName]);
 
   const [courseLabel, setCourseLabel] = useState(defaultLabel);
-  const [enableSpoke2Sync, setEnableSpoke2Sync] = useState(true);
   const [enableSheetArchive, setEnableSheetArchive] = useState(true);
   const [enableSheetClear, setEnableSheetClear] = useState(true);
   const [enableFirestoreCleanup, setEnableFirestoreCleanup] = useState(true);
+
+  const [spoke2TransferConfirmed, setSpoke2TransferConfirmed] = useState(false);
   const [confirmWord, setConfirmWord] = useState('');
 
   const [isRunning, setIsRunning] = useState(false);
@@ -57,12 +53,10 @@ export default function ArchiveAndCleanModal({
   const [finishedOk, setFinishedOk] = useState(false);
   const [failedStep, setFailedStep] = useState<ArchiveCourseStepKey | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [copiedSpokeSnippet, setCopiedSpokeSnippet] = useState(false);
   const [cachedPrepared, setCachedPrepared] = useState<PreparedAttendanceRow[]>([]);
 
   const currentOptions: ArchiveCourseOptions = {
     courseLabel: courseLabel.trim() || defaultLabel,
-    enableSpoke2Sync,
     enableSheetArchive,
     enableSheetClear,
     enableFirestoreCleanup,
@@ -76,11 +70,13 @@ export default function ArchiveAndCleanModal({
 
   const needsConfirmText = enableSheetClear || enableFirestoreCleanup;
   const trimmedConfirm = confirmWord.trim();
-  const isConfirmed =
+  const isWordConfirmed =
     !needsConfirmText ||
     trimmedConfirm === 'تأكيد' ||
     trimmedConfirm === 'أرشفة' ||
     trimmedConfirm === 'ارشفة';
+
+  const canStart = isWordConfirmed && spoke2TransferConfirmed;
 
   const handleToggleOption = (
     setter: React.Dispatch<React.SetStateAction<boolean>>,
@@ -94,7 +90,6 @@ export default function ArchiveAndCleanModal({
     if (isRunning) return;
     const opts: ArchiveCourseOptions = {
       courseLabel: courseLabel.trim() || defaultLabel,
-      enableSpoke2Sync,
       enableSheetArchive,
       enableSheetClear,
       enableFirestoreCleanup,
@@ -117,7 +112,6 @@ export default function ArchiveAndCleanModal({
     const result = await runArchiveAndCleanCourseWorkflow({
       options: opts,
       sessionState,
-      spokeWebhookUrl,
       cachedPreparedRecords: startFromStep ? cachedPrepared : undefined,
       onStepUpdate: (stepKey, patch, extra) => {
         if (extra?.preparedRecords) {
@@ -145,12 +139,6 @@ export default function ArchiveAndCleanModal({
     }
   };
 
-  const handleCopySpokeSnippet = () => {
-    navigator.clipboard.writeText(SPOKE2_ATTENDANCE_RECEIVER_SNIPPET);
-    setCopiedSpokeSnippet(true);
-    setTimeout(() => setCopiedSpokeSnippet(false), 2000);
-  };
-
   const displaySteps = hasStarted ? steps : buildInitialArchiveSteps(currentOptions);
 
   return (
@@ -167,10 +155,10 @@ export default function ArchiveAndCleanModal({
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-black text-slate-900 dark:text-white">
-                ترحيل وأرشفة وتنظيف الدورة
+                أرشفة وتنظيف الدورة الجديدة
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                لا يتم مسح أي ورقة قبل نجاح الترحيل إلى spoke-2 والأرشفة أولاً
+                تُنسخ البيانات أولاً إلى (أرشيف_الحضور) ولا يُمسح أي صف قبل نجاح الأرشفة
               </p>
             </div>
           </div>
@@ -213,33 +201,16 @@ export default function ArchiveAndCleanModal({
                 <label className="flex items-start gap-3 px-3.5 py-3 cursor-pointer hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition">
                   <input
                     type="checkbox"
-                    checked={enableSpoke2Sync}
-                    onChange={(e) => handleToggleOption(setEnableSpoke2Sync, e.target.checked)}
-                    className="mt-0.5 w-4 h-4 accent-sky-500 rounded cursor-pointer"
-                  />
-                  <div className="text-xs space-y-0.5">
-                    <div className="font-bold text-slate-900 dark:text-slate-100">
-                      1. ترحيل الحضور والدرجات إلى spoke-2
-                    </div>
-                    <div className="text-slate-500 dark:text-slate-400">
-                      حفظ صفوف ورقة الحضور مع خلاصة الأوراق الثلاث في ورقة (سجل_الحضور_المباشر) بـ spoke-2
-                    </div>
-                  </div>
-                </label>
-
-                <label className="flex items-start gap-3 px-3.5 py-3 cursor-pointer hover:bg-slate-100/70 dark:hover:bg-slate-900/70 transition">
-                  <input
-                    type="checkbox"
                     checked={enableSheetArchive}
                     onChange={(e) => handleToggleOption(setEnableSheetArchive, e.target.checked)}
                     className="mt-0.5 w-4 h-4 accent-amber-500 rounded cursor-pointer"
                   />
                   <div className="text-xs space-y-0.5">
                     <div className="font-bold text-slate-900 dark:text-slate-100">
-                      2. نسخ ورقة الحضور إلى (أرشيف_الحضور)
+                      1. تجميع الأوراق الثلاث ونسخ الحضور إلى (أرشيف_الحضور)
                     </div>
                     <div className="text-slate-500 dark:text-slate-400">
-                      حفظ نسخة كاملة للعرض في صفحة سجل الأرشيف داخل النظام
+                      حفظ جميع صفوف الحضور مع تفاصيل (Answers-Live / Answers-T / Answers-Qui) لعرضها في سجل الأرشيف وجلبها من spoke-2 في أي وقت
                     </div>
                   </div>
                 </label>
@@ -253,7 +224,7 @@ export default function ArchiveAndCleanModal({
                   />
                   <div className="text-xs space-y-0.5">
                     <div className="font-bold text-slate-900 dark:text-slate-100">
-                      3. مسح أوراق الدورة من الصف الثاني فما فوق
+                      2. مسح أوراق الدورة من الصف الثاني فما فوق
                     </div>
                     <div className="text-slate-500 dark:text-slate-400">
                       تنظيف: الحضور · Live-Exercises-Results · Votes-Results · Answers-T · Answers-Live · Answers-Qui (مع إبقاء الأسئلة والإعدادات وصف العناوين سليمة)
@@ -270,7 +241,7 @@ export default function ArchiveAndCleanModal({
                   />
                   <div className="text-xs space-y-0.5">
                     <div className="font-bold text-slate-900 dark:text-slate-100">
-                      4. تنظيف ذاكرة البث المباشر (Firestore)
+                      3. تنظيف ذاكرة البث المباشر (Firestore)
                     </div>
                     <div className="text-slate-500 dark:text-slate-400">
                       حذف الإجابات المتراكمة، رسومات الـ PDF، الرسائل، وسجلات المتواجدين القديمة لبدء دروس جديدة بسرعة
@@ -343,28 +314,13 @@ export default function ArchiveAndCleanModal({
             </div>
           </div>
 
-          {/* Error Helper (with Spoke-2 Snippet Copy if sync_spoke2 failed) */}
+          {/* Error Helper */}
           {errorMessage && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 space-y-2.5 text-xs">
+            <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs">
               <div className="flex items-start gap-2 text-rose-700 dark:text-rose-300 font-bold">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{errorMessage}</span>
               </div>
-              {failedStep === 'sync_spoke2' && (
-                <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-rose-500/20">
-                  <span className="text-[11px] text-slate-600 dark:text-slate-300">
-                    لم تُمسح أي بيانات في الشيت. تأكد من إضافة دالة استقبال (سجل_الحضور_المباشر) في مشروع spoke-2 ثم أعد المحاولة:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopySpokeSnippet}
-                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {copiedSpokeSnippet ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedSpokeSnippet ? 'تم نسخ كود spoke-2' : 'نسخ كود spoke-2'}</span>
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
@@ -376,19 +332,41 @@ export default function ArchiveAndCleanModal({
             </div>
           )}
 
-          {/* Confirmation Safety Input */}
-          {!hasStarted && needsConfirmText && (
-            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2">
-              <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
-                لتفعيل زر التنفيذ، اكتب كلمة <span className="font-mono underline">تأكيد</span> في المربع أدناه:
+          {/* Mandatory Spoke-2 Transfer Verification + Confirmation Input */}
+          {!hasStarted && (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5 space-y-2.5">
+                <div className="flex items-start gap-2 text-xs font-black text-sky-900 dark:text-sky-200">
+                  <AlertTriangle className="w-4 h-4 text-sky-500 shrink-0 mt-0.5" />
+                  <span>هل قمت بترحيل / جلب بيانات ورقة الحضور إلى مشروع spoke-2؟</span>
+                </div>
+                <label className="flex items-start gap-2.5 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={spoke2TransferConfirmed}
+                    onChange={(e) => setSpoke2TransferConfirmed(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-sky-600 rounded cursor-pointer shrink-0"
+                  />
+                  <span className="font-semibold leading-relaxed">
+                    نعم، تأكدت من ترحيل / جلب البيانات إلى spoke-2 (أو أكتفي بنسخة ورقة أرشيف_الحضور المحفوظة هنا لجلبها لاحقاً).
+                  </span>
+                </label>
               </div>
-              <input
-                type="text"
-                value={confirmWord}
-                onChange={(e) => setConfirmWord(e.target.value)}
-                placeholder="اكتب: تأكيد"
-                className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-amber-500/40 focus:border-amber-500 outline-none text-sm font-bold text-slate-900 dark:text-white"
-              />
+
+              {needsConfirmText && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2">
+                  <div className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                    لتفعيل زر التنفيذ، اكتب كلمة <span className="font-mono underline">تأكيد</span> في المربع أدناه:
+                  </div>
+                  <input
+                    type="text"
+                    value={confirmWord}
+                    onChange={(e) => setConfirmWord(e.target.value)}
+                    placeholder="اكتب: تأكيد"
+                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-amber-500/40 focus:border-amber-500 outline-none text-sm font-bold text-slate-900 dark:text-white"
+                  />
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -419,7 +397,7 @@ export default function ArchiveAndCleanModal({
             {!finishedOk && !failedStep && (
               <button
                 type="button"
-                disabled={isRunning || !isConfirmed}
+                disabled={isRunning || !canStart}
                 onClick={() => executeWorkflow()}
                 className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-2 cursor-pointer transition disabled:opacity-40"
               >
@@ -431,7 +409,7 @@ export default function ArchiveAndCleanModal({
                 ) : (
                   <>
                     <RefreshCw className="w-3.5 h-3.5" />
-                    <span>بدء الترحيل والأرشفة والتنظيف</span>
+                    <span>بدء الأرشفة والتنظيف</span>
                   </>
                 )}
               </button>

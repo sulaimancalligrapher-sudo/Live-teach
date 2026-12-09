@@ -4875,43 +4875,6 @@ export async function prepareAttendanceForArchiveApi(): Promise<{
   }
 }
 
-export async function syncAttendanceArchiveToSpoke2Api(
-  webhookUrl: string | undefined,
-  payload: {
-    courseLabel: string;
-    archivedAt: string;
-    sheetName?: string;
-    records: PreparedAttendanceRow[];
-  }
-): Promise<{ success: boolean; count?: number; message?: string }> {
-  try {
-    const res = await fetchSpokePostJson(webhookUrl || '', {
-      action: 'archive_live_attendance',
-      sheetName: payload.sheetName || 'سجل_الحضور_المباشر',
-      courseLabel: payload.courseLabel,
-      archivedAt: payload.archivedAt,
-      records: payload.records,
-    });
-    if (res && res.success === true) {
-      return {
-        success: true,
-        count: Number(res.count ?? payload.records.length),
-        message: res.message || `تم ترحيل ${payload.records.length} سجل إلى سجل_الحضور_المباشر في spoke-2`,
-      };
-    }
-    const rawMsg = String(res?.message || res?.error || '').trim();
-    return {
-      success: false,
-      message: rawMsg || 'لم يستجب سكربت spoke-2 بالنجاح. تأكد من إضافة دالة استقبال (archive_live_attendance) ونشر التحديث في spoke-2.',
-    };
-  } catch (err: any) {
-    return {
-      success: false,
-      message: err?.message || 'تعذر الاتصال بسكربت spoke-2 أثناء ترحيل سجل_الحضور_المباشر',
-    };
-  }
-}
-
 export async function archiveAttendanceToSheetApi(payload: {
   courseLabel: string;
   archivedAt?: string;

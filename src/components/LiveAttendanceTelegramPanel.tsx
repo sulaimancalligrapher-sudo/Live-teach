@@ -1328,7 +1328,7 @@ export default function LiveAttendanceTelegramPanel({
               className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-black flex items-center gap-1.5 cursor-pointer transition"
             >
               <Archive className="w-3.5 h-3.5" />
-              <span>ترحيل وأرشفة وتنظيف الدورة</span>
+              <span>أرشفة وتنظيف الدورة</span>
             </button>
           </div>
         </div>
@@ -2297,7 +2297,6 @@ export default function LiveAttendanceTelegramPanel({
         isOpen={showArchiveModal}
         onClose={() => setShowArchiveModal(false)}
         sessionState={sessionState}
-        spokeWebhookUrl={webhookUrl}
         onCompleted={({ courseLabel }) => {
           onNotice?.(`تمت أرشفة وتنظيف دورة "${courseLabel}" بنجاح!`, 'success');
         }}

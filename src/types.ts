@@ -1398,7 +1398,6 @@ export interface AttendanceArchiveRecord {
 
 export type ArchiveCourseStepKey =
   | 'prepare_summaries'
-  | 'sync_spoke2'
   | 'archive_sheet'
   | 'clear_sheets'
   | 'cleanup_firestore';
@@ -1414,7 +1413,6 @@ export interface ArchiveCourseStepProgress {
 
 export interface ArchiveCourseOptions {
   courseLabel: string;
-  enableSpoke2Sync: boolean;
   enableSheetArchive: boolean;
   enableSheetClear: boolean;
   enableFirestoreCleanup: boolean;
